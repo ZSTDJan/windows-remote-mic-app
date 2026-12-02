@@ -43,6 +43,38 @@ class DoubaoRpcTests(unittest.TestCase):
     def tearDown(self):
         doubao_rpc.clear_cached_api()
 
+    @unittest.skipUnless(
+        Path(r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe").is_file(),
+        "Doubao v1.1.1.13 is not installed on this machine",
+    )
+    def test_installed_11113_module_matches_verified_hook_bytes(self):
+        import pefile
+
+        path = Path(r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe")
+        self.assertEqual(
+            doubao_rpc._module_sha256(str(path)),
+            "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2",
+        )
+        self.assertEqual(
+            doubao_rpc.DoubaoPhysicalizer._verified_hook_layout(str(path)),
+            doubao_rpc._DOUBAO_11113_HOOK_LAYOUT,
+        )
+        pe = pefile.PE(str(path), fast_load=False)
+        text = next(
+            section for section in pe.sections
+            if section.Name.rstrip(b"\x00") == b".text"
+        )
+        data = text.get_data()
+
+        def at(rva, size):
+            return data[rva - text.VirtualAddress:rva - text.VirtualAddress + size]
+
+        callback_sig, forward_sig = doubao_rpc._VERIFIED_FORWARD_ONLY_SIGNATURES[
+            doubao_rpc._DOUBAO_11113_HOOK_LAYOUT
+        ]
+        self.assertEqual(at(0x7ED413, len(callback_sig)), callback_sig)
+        self.assertEqual(at(0x7EE81D, len(forward_sig)), forward_sig)
+
     def test_voice_stop_requires_matching_modules_for_each_verified_build(self):
         path = Path(r"C:\Program Files\DoubaoIME\rpc.dll")
         builds = tuple(doubao_rpc._VERIFIED_VOICE_STOP_BUILDS.items())
@@ -440,6 +472,51 @@ class DoubaoPhysicalizerTests(unittest.TestCase):
         self.assertIn("hasBytes(callback, [0x4C, 0x8B, 0xDC, 0x53", source)
         self.assertIn("hasBytes(earlyForward, [0xFF, 0x15, 0x7D, 0x72", source)
         self.assertIn("forwardSlot.readPointer().equals(nextHook)", source)
+        self.assertNotIn("consumedStackOffset", source)
+        self.assertNotIn("this.context.rsp", source)
+        self.assertNotIn("this.context.pc", source)
+        self.assertEqual(physicalizer.status, "active")
+        physicalizer.stop()
+        script.unload.assert_called_once()
+        session.detach.assert_called_once()
+
+    def test_11113_checks_new_entry_and_forward_before_installing_hooks(self):
+        source = doubao_rpc._physicalizer_source(
+            (0xA3, 0x4C), 0x7ED413, 0x7EE81D, 0x7EE823, 0, 0)
+        self.assertIn("hasBytes(callback, [0x53, 0x56, 0x57, 0x41", source)
+        self.assertIn("hasBytes(earlyForward, [0xFF, 0x15, 0xC5, 0xAB", source)
+        self.assertLess(source.index("throw new Error('verified Doubao hook layout changed')"),
+                        source.index("Interceptor.attach(callback"))
+        self.assertEqual(source.count("Interceptor.attach("), 1)
+        self.assertEqual(source.count("Interceptor.replace("), 1)
+        self.assertNotIn("decisionGate", source)
+        self.assertNotIn("consumedStackOffset", source)
+        self.assertNotIn("this.context.rsp", source)
+        self.assertNotIn("this.context.pc", source)
+        self.assertIn("this.returnAddress.equals(earlyContinue)", source)
+        self.assertIn("forwardSlot.readPointer().equals(nextHook)", source)
+        self.assertIn("callback_path = 'native_forward'", source)
+        self.assertIn("const suppressVks = new Set([0x4C])", source)
+
+    def test_11113_start_uses_verified_callback_and_forward_without_stack_writes(self):
+        script = _ready_script()
+        session = mock.Mock()
+        session.create_script.return_value = script
+        self.processes.return_value = [types.SimpleNamespace(pid=46500, name="ImeService.exe")]
+        fake_frida = types.SimpleNamespace(attach=mock.Mock(return_value=session))
+        physicalizer = doubao_rpc.DoubaoPhysicalizer()
+        with mock.patch.dict(sys.modules, {"frida": fake_frida}), mock.patch.object(
+            physicalizer, "_probe_module",
+            return_value=r"C:\Program Files\DoubaoIME\versions\v1.1.1.13\ImeService.exe",
+        ), mock.patch.object(doubao_rpc, "_module_sha256",
+            return_value="18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2",
+        ):
+            self.assertTrue(physicalizer.start((0xA3, 0x4C)))
+        source = session.create_script.call_args.args[0]
+        for address in ("7ED413", "7EE81D", "7EE823"):
+            self.assertIn(f"module.base.add(0x{address})", source)
+        self.assertIn("hasBytes(callback, [0x53, 0x56, 0x57, 0x41", source)
+        self.assertIn("hasBytes(earlyForward, [0xFF, 0x15, 0xC5, 0xAB", source)
         self.assertNotIn("consumedStackOffset", source)
         self.assertNotIn("this.context.rsp", source)
         self.assertNotIn("this.context.pc", source)
