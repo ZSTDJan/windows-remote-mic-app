@@ -904,7 +904,8 @@ class BridgeStartupWiringTests(unittest.TestCase):
                             mock.patch.object(manager, 'launch_configured_at_bridge_start',
                                 return_value=manager.VoiceProgramLaunchResult(provider, False, True, 'already_running')) as launch,
                         ):
-                            app.RC003App(launch_voice_program_on_start=normal_start)
+                            bridge = app.RC003App(launch_voice_program_on_start=normal_start)
+                            bridge._diagnostic_trace.close()
                         self.assertEqual(launch.call_count, int(expected))
             finally:
                 logger = logging.getLogger(logging_setup.LOGGER_NAME)
@@ -933,7 +934,8 @@ class BridgeStartupWiringTests(unittest.TestCase):
                         return_value=result,
                     ) as launch,
                 ):
-                    app.RC003App()
+                    bridge = app.RC003App()
+                    bridge._diagnostic_trace.close()
                 launch.assert_called_once()
             finally:
                 logger = logging.getLogger(logging_setup.LOGGER_NAME)
@@ -956,7 +958,8 @@ class BridgeStartupWiringTests(unittest.TestCase):
                         "launch_configured_at_bridge_start",
                     ) as launch,
                 ):
-                    app.RC003App(launch_voice_program_on_start=False)
+                    bridge = app.RC003App(launch_voice_program_on_start=False)
+                    bridge._diagnostic_trace.close()
                 launch.assert_not_called()
             finally:
                 logger = logging.getLogger(logging_setup.LOGGER_NAME)

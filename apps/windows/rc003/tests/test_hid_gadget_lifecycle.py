@@ -14,6 +14,7 @@ from ovb_rc003 import frida_hid_tap_runtime as runtime
 
 
 @unittest.skipUnless(os.name == "nt", "Windows Gadget runtime")
+@unittest.skipIf(os.environ.get("RC003_NATIVE_STAGE"), "Retired Gadget is excluded from the candidate")
 class GadgetLifecycleTests(unittest.TestCase):
     def test_real_script_reconnects_after_eof_and_reloads_twice_in_same_host(self):
         archive = runtime.gadget_archive_path()

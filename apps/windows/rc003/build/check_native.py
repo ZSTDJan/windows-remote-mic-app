@@ -14,7 +14,10 @@ import sys
 import tempfile
 import unittest
 
-from native_inventory import module_sources, NAVIGATION_MODULES, MAIN_BOOTSTRAP, LEGACY_MODULES
+from native_inventory import (
+    LEGACY_MODULES, MAIN_BOOTSTRAP, NAVIGATION_MODULES, RETIRED_INPUT_MODULES,
+    is_retired_runtime_entry, module_sources,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -73,7 +76,17 @@ def verify_artifact(directory: Path, receipt: dict) -> None:
     identity_spec.loader.exec_module(identity)
     runtime = directory / identity.WINDOWS_RUNTIME_DIRECTORY_NAME
     helper = runtime / "RemoteMicRC003HidHelper.exe"
-    for name, record in receipt["modules"].items():
+    required = {name: record for name, record in receipt["modules"].items()
+                if name not in RETIRED_INPUT_MODULES}
+    for file in runtime.rglob("*"):
+        if file.is_file() and is_retired_runtime_entry(file.relative_to(runtime).as_posix()):
+            raise RuntimeError(f"retired input component included in frozen runtime: {file.name}")
+    keyboard = runtime / "keyboard-runtime"
+    for path in ("VoiceKeyboard.dll", "VoiceKeyboard.runtimeconfig.json", "HIDMaestro.Core.dll",
+                 "LICENSE", "THIRD-PARTY-NOTICES.txt", "dotnet/dotnet.exe"):
+        if not (keyboard / path).is_file():
+            raise RuntimeError(f"voice keyboard runtime file missing: {path}")
+    for name, record in required.items():
         parent = runtime / ("element_navigation" if name in NAVIGATION_MODULES else "ovb_rc003")
         matches = [parent / (name.split(".")[-1] + suffix)
                    for suffix in importlib.machinery.EXTENSION_SUFFIXES
@@ -87,9 +100,12 @@ def verify_artifact(directory: Path, receipt: dict) -> None:
     for executable in (*executables, helper):
         archive = CArchiveReader(str(executable))
         for entry, value in archive.toc.items():
+            if is_retired_runtime_entry(entry):
+                raise RuntimeError(f"retired input component in {executable.name}: {entry}")
             if value[-1] == "z":
                 pyz = archive.open_embedded_archive(entry)
-                forbidden = set(pyz.toc) & set(receipt["modules"])
+                forbidden = ((set(pyz.toc) & set(receipt["modules"]))
+                             | {name for name in pyz.toc if is_retired_runtime_entry(name)})
                 if forbidden:
                     raise RuntimeError(f"Python business bytecode leaked in {executable.name}: {sorted(forbidden)}")
         if executable == helper:
@@ -107,7 +123,7 @@ def verify_artifact(directory: Path, receipt: dict) -> None:
                             hashlib.sha256(archive.extract(entry)).hexdigest()
                             != receipt["modules"][name]["sha256"]):
                         raise RuntimeError(f"helper native module changed: {name}")
-    print(f"verified frozen native modules and both EXE archives: {len(receipt['modules'])}", flush=True)
+    print(f"verified frozen native modules and both EXE archives: {len(required)}", flush=True)
 
 
 def verify_imports(stage: Path, receipt: dict) -> None:

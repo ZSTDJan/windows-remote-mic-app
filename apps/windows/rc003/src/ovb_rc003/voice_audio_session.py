@@ -186,13 +186,16 @@ class VoiceAudioSession:
     def flush(
         self,
         reason: str,
+        *,
+        timeout: float | None = None,
     ) -> audio_playback_worker.PlaybackFlushResult:
         writer = self.writer
         if writer is None:
             self.observe('flush_no_writer', phase=reason)
             return audio_playback_worker.PlaybackFlushResult(True)
-        self.observe('flush_begin', phase=reason, budget_ms=5000)
-        result = writer.flush()
+        budget = audio_playback_worker.DEFAULT_FLUSH_TIMEOUT_SECONDS if timeout is None else timeout
+        self.observe('flush_begin', phase=reason, budget_ms=round(budget * 1000))
+        result = writer.flush() if timeout is None else writer.flush(timeout)
         self.observe('flush_done' if result.ok else 'flush_failed', phase=reason,
                      failure=not result.ok, error=result.error, completed=result.completed)
         if not result.completed:

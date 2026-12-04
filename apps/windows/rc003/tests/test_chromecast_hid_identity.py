@@ -1,9 +1,10 @@
 """The HID tap accepts only the two named Chromecast PnP identities."""
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from types import SimpleNamespace
 import sys
 import unittest
 from unittest import mock
+import uuid
 
 from ovb_rc003 import chromecast_hid_tap_windows as tap
 
@@ -50,6 +51,55 @@ def resolve(services):
 
 
 class SelectedHidIdentityTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "requires Windows registry")
+    def test_missing_host_key_and_value_report_distinct_calls(self):
+        import winreg
+
+        # Redirect only the scan root. Open, enumerate and query real disposable keys.
+        open_key = winreg.OpenKey
+        scan_root = r"SYSTEM\CurrentControlSet\Enum\BTHLEDevice"
+        address = "aabbccddeeff"
+        container = str(uuid.uuid4())
+        entity = tap.remote_selection.container_key(container)
+        with ExitStack() as stack:
+            def create(parent, name):
+                handle = winreg.CreateKey(parent, name)
+                stack.callback(winreg.DeleteKey, parent, name)
+                return stack.enter_context(handle)
+
+            root = create(winreg.HKEY_CURRENT_USER, rf"Software\RemoteMic-Test-{uuid.uuid4().hex}")
+            service = create(root, f"{tap._HID_SERVICE}#{OLD}_{address}")
+            instance = create(service, "PRIVATE-instance")
+            winreg.SetValueEx(instance, "ContainerID", 0, winreg.REG_SZ, container)
+            params = create(instance, "Device Parameters")
+
+            def open_test_key(parent, path):
+                if parent == winreg.HKEY_LOCAL_MACHINE and path == scan_root:
+                    return open_key(root, "")
+                return open_key(parent, path)
+
+            stack.enter_context(mock.patch.object(winreg, "OpenKey", open_test_key))
+            hid = tap.HidTap(entity)
+            token = tap._startup_sink.set(hid._startup_record)
+            stack.callback(tap._startup_sink.reset, token)
+            def check_missing(call):
+                with self.subTest(call=call):
+                    with self.assertRaisesRegex(tap.TapError, "hid_source_unconfirmed"):
+                        tap.selected_host_and_address(entity)
+                    begin, failure = hid.poll_startup()
+                    self.assertEqual(begin["state"], "begin")
+                    self.assertEqual((failure["step"], failure["state"], failure["reason"]),
+                                     ("host_scan", "failed", "registry_read"))
+                    self.assertEqual((failure["cause_code"], failure["details"]["registry_call"]), (2, call))
+            check_missing("open_host_diagnostic")
+            info = create(params, "WUDFDiagnosticInfo")
+            check_missing("read_host_pid")
+            winreg.SetValueEx(info, "HostPid", 0, winreg.REG_DWORD, 42)
+            self.assertEqual(tap.selected_host_and_address(entity), (42, address))
+            begin, success = hid.poll_startup()
+            self.assertEqual((begin["state"], success["state"]), ("begin", "success"))
+            self.assertNotIn("registry_call", success["details"])
+
     def test_existing_and_b_revision_resolve_selected_host(self):
         for hardware in (OLD, NEW):
             with self.subTest(hardware=hardware):

@@ -416,6 +416,13 @@ class BridgeRuntimeStatusTests(unittest.TestCase):
 
         self.assertFalse(bridge_runtime_status.input_channels_ready(status))
 
+    def test_system_key_mode_follows_the_windows_receiver(self):
+        for raw, ready in (("ready", True), ("no_device", False), ("recovering", False)):
+            with self.subTest(raw=raw):
+                self.assertEqual(bridge_runtime_status.button_receiver_usable(
+                    "xiaomi-rc003", raw_input_state=raw, hid_tap_state="system_keys",
+                    voice_key_physicalizer_state="not_required"), ready)
+
     def test_complete_button_receiver_readiness_is_profile_aware(self):
         self.assertTrue(
             bridge_runtime_status.button_receiver_usable(

@@ -244,6 +244,7 @@ class DiscoveryEvidenceTests(unittest.TestCase):
         owner._raw_input_stopping, owner._accept_input_events = False, True
         owner._hid_listener, owner._raw_input_generation = None, 0
         owner._remote_profile = selection.RC003_PROFILE
+        owner._runtime_raw_input_state = "starting"
         owner._set_runtime_input_state = mock.Mock()
         owner._schedule_raw_input_recovery_locked = mock.Mock()
         def enumerate_paths(*, diagnostic):

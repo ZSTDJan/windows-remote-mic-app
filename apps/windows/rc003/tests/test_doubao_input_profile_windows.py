@@ -11,6 +11,36 @@ PROFILE = controls._InputProfileSnapshot(1, 0x804, b'a' * 16, b'b' * 16)
 OTHER = controls._InputProfileSnapshot(1, 0x804, b'c' * 16, b'd' * 16)
 
 
+class ForegroundTargetTests(unittest.TestCase):
+    def test_bind_absent_focus_only_after_successful_query_and_recheck_before_use(self):
+        user = mock.Mock()
+        user.GetForegroundWindow.return_value = TARGET.hwnd
+        def thread_for(hwnd, pid):
+            pid._obj.value = TARGET.pid
+            return TARGET.thread_id if hwnd == TARGET.hwnd else TARGET.focus_thread_id
+        user.GetWindowThreadProcessId.side_effect = thread_for
+        user.GetGUIThreadInfo.return_value = True
+        with mock.patch.object(directed, "_user32", return_value=user):
+            with self.assertRaises(OSError):
+                directed.current_target()
+            original = directed.current_target(allow_unfocused=True)
+            self.assertEqual(original, directed.InputTarget(TARGET.hwnd, TARGET.pid, TARGET.thread_id, 0, 0, 0))
+            self.assertTrue(directed.target_is_current(original))
+            user.GetGUIThreadInfo.return_value = False
+            self.assertFalse(directed.target_is_current(original))
+            def focus_appears(thread, info):
+                info._obj.focus = TARGET.focus_hwnd
+                return True
+            user.GetGUIThreadInfo.side_effect = focus_appears
+            self.assertFalse(directed.target_is_current(original))
+            self.assertTrue(directed.target_is_current(TARGET))
+            user.GetGUIThreadInfo.side_effect = None
+            user.GetGUIThreadInfo.return_value = True
+            user.GetForegroundWindow.side_effect = [TARGET.hwnd, TARGET.hwnd + 1]
+            with self.assertRaises(OSError):
+                directed.current_target(allow_unfocused=True)
+
+
 class Proxy:
     def __init__(self):
         self.now = 0.
@@ -85,10 +115,18 @@ class TargetSwitchTests(unittest.TestCase):
 
     def test_unconfirmed_profile_times_out_without_retry_or_rollback(self):
         self.proxy.confirm = False
-        with self.assertRaises(TimeoutError):
+        with self.assertRaises(directed.ProfileConfirmationTimeout):
             self.run_switch()
         self.assertEqual(self.proxy.requests, [PROFILE])
         self.assertTrue(self.proxy.closed)
+
+    def test_unfocused_gesture_switches_only_for_its_foreground_window(self):
+        window = directed.InputTarget(TARGET.hwnd, TARGET.pid, TARGET.thread_id, 0, 0, 0)
+        self.proxy.context_value = (TARGET.thread_id, TARGET.hwnd)
+        with mock.patch.object(directed, "current_target", return_value=window):
+            self.assertEqual(directed.activate_for_target(PROFILE, cancelled=self.cancel.is_set,
+                             trace=self.trace, expected=window), (True, window))
+        self.assertEqual(self.proxy.requests, [PROFILE])
 
     def test_wrong_system_target_never_receives_switch(self):
         self.proxy.context_value = (999, 999)

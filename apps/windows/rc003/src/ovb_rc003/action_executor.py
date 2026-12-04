@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, Iterable, Optional, Sequence, Tuple
 
-from . import key_mapping, product_identity
+from . import key_mapping, product_identity, shell_targets
 
 
 Command = Tuple[str, ...]
@@ -87,6 +87,8 @@ def _shell_open_program(path: str) -> None:
         raise OSError("Windows program launch is unavailable")
     if not Path(path).is_file():
         raise FileNotFoundError("Configured program file is unavailable")
+    if shell_targets.open_through_desktop_shell(path, directory=str(Path(path).parent)):
+        return
 
     class ShellExecuteInfo(ctypes.Structure):
         _fields_ = [
@@ -433,10 +435,16 @@ def _launch_uri(uri: str) -> None:
         raise OSError("Windows URI protocol launch is unavailable")
     # Passing the URI directly to Windows' registered protocol handler avoids
     # cmd.exe/PowerShell reinterpreting action parameters as shell syntax.
-    os.startfile(uri)  # type: ignore[attr-defined]
+    if not shell_targets.open_through_desktop_shell(uri):
+        os.startfile(uri)  # type: ignore[attr-defined]
 
 
 def _launch_command(command: Sequence[str]) -> None:
+    is_remote_mic = bool(getattr(sys, "frozen", False)) and Path(command[0]) == Path(sys.executable)
+    if not is_remote_mic and shell_targets.open_through_desktop_shell(
+        command[0], arguments=subprocess.list2cmdline(command[1:])
+    ):
+        return
     if len(command) == 1 and Path(command[0]).suffix.casefold() == ".lnk":
         os.startfile(command[0])  # type: ignore[attr-defined]
         return
@@ -456,6 +464,10 @@ def _launch_command(command: Sequence[str]) -> None:
 def _launch_cmux_command(command: Sequence[str]) -> None:
     # The Windows cmux build is a terminal program. It needs its own visible
     # console and standard handles; _launch_command would discard its UI.
+    if shell_targets.open_through_desktop_shell(
+        command[0], arguments=subprocess.list2cmdline(command[1:])
+    ):
+        return
     if len(command) == 1 and Path(command[0]).suffix.casefold() == ".lnk":
         os.startfile(command[0])  # type: ignore[attr-defined]
         return

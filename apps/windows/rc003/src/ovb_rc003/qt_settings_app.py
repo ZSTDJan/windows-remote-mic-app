@@ -104,11 +104,17 @@ import time
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+if getattr(sys, "frozen", False):
+    from . import xiaomi_input_reports as frida_compat
+else:
+    from . import frida_compat
+
 from . import (
     __version__,
     action_executor,
     remote_selection,
     application_update,
+    wetype_catalog,
     audio_playback,
     audio_output,
     bridge_control_windows,
@@ -118,7 +124,6 @@ from . import (
     device_catalog,
     element_navigation_control_windows,
     element_navigation_runtime,
-    frida_compat,
     hid_elevation_windows,
     hid_helper_consumers,
     hotkey,
@@ -414,6 +419,12 @@ class _VbCableTestWorkflowResult:
 
 
 @dataclass(frozen=True)
+class _PageFeedback:
+    status: str = ""
+    error: str = ""
+
+
+@dataclass(frozen=True)
 class _InputStartResult:
     kind: str
     ok: bool
@@ -422,7 +433,6 @@ class _InputStartResult:
     bridge_request: object = None
     listener: object = None
     tap: object = None
-    failures: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -829,6 +839,7 @@ def _load_qt_classes() -> dict:
             self._text_content: Dict[str, Dict[str, str]] = {
                 bid: {} for bid in self._button_ids
             }
+            self._text_input_modes: Dict[str, Dict[str, str]] = {bid: {} for bid in self._button_ids}
             self._secondary_action_text: Dict[str, Dict[str, str]] = {
                 bid: {
                     key_mapping.ButtonTrigger.DOUBLE_CLICK.value: (
@@ -934,6 +945,7 @@ def _load_qt_classes() -> dict:
             display_note_map: Optional[Dict[str, Dict[str, str]]] = None,
             text_content_map: Optional[Dict[str, Dict[str, str]]] = None,
             program_path_map: Optional[Dict[str, Dict[str, str]]] = None,
+            text_input_mode_map: Optional[Dict[str, Dict[str, str]]] = None,
         ) -> None:
             """Apply persisted values without rebuilding QML delegates.
 
@@ -945,6 +957,7 @@ def _load_qt_classes() -> dict:
             for row, button_id in enumerate(self._button_ids):
                 changed_roles = []
                 self._text_content[button_id] = dict((text_content_map or {}).get(button_id, {}))
+                self._text_input_modes[button_id] = dict((text_input_mode_map or {}).get(button_id, {}))
                 self._program_paths[button_id] = dict((program_path_map or {}).get(button_id, {}))
                 primary_text = display_map.get(button_id, "")
                 if primary_text != self._action_text[button_id]:
@@ -1058,6 +1071,15 @@ def _load_qt_classes() -> dict:
         def to_text_content_map(self) -> Dict[str, Dict[str, str]]:
             return {button: dict(contents) for button, contents in self._text_content.items()}
 
+        def to_text_input_mode_map(self) -> Dict[str, Dict[str, str]]:
+            return {button: dict(modes) for button, modes in self._text_input_modes.items()}
+
+        @Slot(int, str, result=str)
+        def textInputModeAt(self, row: int, trigger: str) -> str:
+            if not 0 <= row < len(self._button_ids):
+                return "typing"
+            return self._text_input_modes[self._button_ids[row]].get(trigger, "typing")
+
         @Slot(int, str, result=str)
         def textContentAt(self, row: int, trigger: str) -> str:
             if not 0 <= row < len(self._button_ids):
@@ -1065,15 +1087,26 @@ def _load_qt_classes() -> dict:
             return self._text_content[self._button_ids[row]].get(trigger, "")
 
         @Slot(int, str, str)
-        def setTextContentAt(self, row: int, trigger: str, content: str) -> None:
+        @Slot(int, str, str, str)
+        def setTextContentAt(self, row: int, trigger: str, content: str, mode: Optional[str] = None) -> None:
             if not 0 <= row < len(self._button_ids):
                 return
             if trigger not in {item.value for item in key_mapping.ButtonTrigger}:
                 return
             contents = self._text_content[self._button_ids[row]]
-            if contents.get(trigger, "") == content:
+            modes = self._text_input_modes[self._button_ids[row]]
+            mode_changed = mode is not None and modes.get(trigger, "") != mode
+            if contents.get(trigger, "") == content and not mode_changed:
                 return
-            contents[trigger] = content
+            if content:
+                contents[trigger] = content
+            else:
+                contents.pop(trigger, None)
+            if mode_changed:
+                if mode:
+                    modes[trigger] = mode
+                else:
+                    modes.pop(trigger, None)
             self.mappingEdited.emit()
 
         def index_of(self, button_id: str) -> int:
@@ -1183,11 +1216,14 @@ def _load_qt_classes() -> dict:
         bridgeConnectedChanged = Signal()
         bridgeConnectionStateChanged = Signal()
         bridgeInputStateChanged = Signal()
+        deviceButtonStateChanged = Signal()
+        deviceMicTestChanged = Signal()
         remoteBatteryChanged = Signal()
         voiceRuntimeStatusChanged = Signal()
         bridgeLaunchPhaseChanged = Signal()
         bridgeLaunchElapsedSecondsChanged = Signal()
         bridgeRestartRecommendedChanged = Signal()
+        outputEndpointRestartRequiredChanged = Signal()
         bridgeReconnectAvailableChanged = Signal()
         bridgeReconnectBusyChanged = Signal()
         desktopBehaviorChanged = Signal()
@@ -1207,11 +1243,15 @@ def _load_qt_classes() -> dict:
         mappingAutoSaveRetryAvailableChanged = Signal()
         activePageIndexChanged = Signal()
         feedbackPageIndexChanged = Signal()
+        currentPageFeedbackChanged = Signal()
         selectedButtonIdChanged = Signal()
         selectedDeviceIndexChanged = Signal()
         selectedDeviceChanged = Signal()
         remoteSelectionChanged = Signal()
+        xiaomiButtonDriverChanged = Signal()
+        _xiaomiButtonDriverFinished = Signal(object)
         _remoteDevicesReady = Signal(object)
+        _deviceBluetoothReady = Signal(object)
         _remoteSwitchReady = Signal(object)
         _chromecastSetupReady = Signal(object)
         selectedVoiceProgramIndexChanged = Signal()
@@ -1268,6 +1308,7 @@ def _load_qt_classes() -> dict:
         _DEVICE_PAGE_INDEX = 0
         _BUTTONS_PAGE_INDEX = 1
         _VOICE_PAGE_INDEX = 2
+        _SUPPORT_PAGE_INDEX = 3
         _DESKTOP_BEHAVIOR_PAGE_INDEX = _DEVICE_PAGE_INDEX
         _KEY_DETECTION_TIMEOUT_SECONDS = key_detection_bridge.STALE_AFTER_SECONDS
         _KEY_DETECTION_USAGE_TO_BUTTON = {
@@ -1313,6 +1354,7 @@ def _load_qt_classes() -> dict:
             self._input_worker_result = None
             self._hid_helper_repair_busy = False
             self._config_root = config.config_root()
+            self._wetype_catalog = wetype_catalog.store_for(self._config_root)
             application_update.cleanup_obsolete_update_downloads(
                 self._config_root / "updates",
                 __version__,
@@ -1366,7 +1408,7 @@ def _load_qt_classes() -> dict:
                 )
                 self._configuration_error = (
                     f"{details} 原文件已保留，当前仅供查看；未读出的内容使用临时显示值。"
-                    "保存和遥控器服务已暂停，可在设备页导出日志；修复配置后请重新打开。"
+                    "保存和遥控器服务已暂停，可在支持页导出日志；修复配置后请重新打开。"
                 )
                 try:
                     logger = logging_setup.get_logger(self._config_root)
@@ -1384,13 +1426,28 @@ def _load_qt_classes() -> dict:
             self._remote_devices = []
             self._remote_scan_busy = False
             self._remote_scan_valid = False
+            self._device_button_retry = False
+            self._device_button_received = False
+            self._device_retry_old_pid = None
+            self._device_status_pid = None
+            self._device_mic_request = None
+            self._device_mic_passed = False
+            self._device_status_key = ""
+            self._device_bluetooth_snapshot = ("", "")
+            self._device_bluetooth_busy = False
             self._remote_selection_busy = False
+            self._xiaomi_driver_binding = None
+            self._chromecast_backup_package_installed = False
+            self._driver_binding_key = ""
+            self._xiaomi_driver_busy = False
+            self._xiaomiButtonDriverFinished.connect(self._on_xiaomi_button_driver_finished)
             self._remote_selection_message = ""
             self._remote_switch_pending = None
             self._remote_save_uncertain = False
             self._chromecast_setup_client = None
             self._chromecast_setup_error = ""
             self._remoteDevicesReady.connect(self._on_remote_devices_ready)
+            self._deviceBluetoothReady.connect(self._on_device_bluetooth_ready)
             self._remoteSwitchReady.connect(self._on_remote_switch_ready)
             self._chromecastSetupReady.connect(self._on_chromecast_setup_ready)
             self.remoteSelectionChanged.connect(self.trayStateChanged.emit)
@@ -1550,6 +1607,9 @@ def _load_qt_classes() -> dict:
                 if runtime_status is not None
                 else "unknown"
             )
+            self._bridge_button_received = (
+                runtime_status is not None and runtime_status.last_button_at is not None
+            )
             self._voice_key_physicalizer_state = (
                 runtime_status.voice_key_physicalizer_state
                 if runtime_status is not None
@@ -1625,8 +1685,7 @@ def _load_qt_classes() -> dict:
                 self._can_reconnect_bridge_now(runtime_status)
             )
             self._has_explicit_launch_result = False
-            self._status_message = ""
-            self._error_message = ""
+            self._page_feedback = [_PageFeedback() for _ in range(self._SUPPORT_PAGE_INDEX + 1)]
             removed_windows_dictation = bool(
                 self._config.get(config.RUNTIME_REMOVED_WINDOWS_DICTATION_KEY)
             )
@@ -1647,6 +1706,7 @@ def _load_qt_classes() -> dict:
             self._application_update_download_path = ""
             self._settings_dirty = bool(self._removed_voice_bindings) and not self.configurationReadOnly
             self._mapping_dirty = bool(self._removed_voice_bindings) and not self.configurationReadOnly
+            self._mapping_legacy_only = self._mapping_dirty
             self._settings_revision = 0
             self._settings_save_busy = False
             self._mapping_preset_rows: List[dict] = []
@@ -1660,13 +1720,7 @@ def _load_qt_classes() -> dict:
                 self._run_mapping_auto_save
             )
             self._active_page_index = self._DEVICE_PAGE_INDEX
-            self._feedback_page_index = (
-                self._BUTTONS_PAGE_INDEX
-                if self._removed_voice_bindings
-                else self._VOICE_PAGE_INDEX
-                if removed_windows_dictation
-                else self._DEVICE_PAGE_INDEX
-            )
+            self._feedback_page_index = self._DEVICE_PAGE_INDEX
             self._selected_button_id = "ok"
             selected_device_id = device_catalog.normalize_device_id(
                 self._config.get("selected_device_profile")
@@ -1681,9 +1735,7 @@ def _load_qt_classes() -> dict:
             self._key_detection_started_at = 0.0
             self._key_detection_tap_usages = set()
             self._key_detection_active = False
-            self._key_detection_text = (
-                "开始检测后，按一下遥控器上的按键"
-            )
+            self._key_detection_text = ""
             self._rawKeyDetected.connect(self._on_raw_key_detected)
             self._hidTapDetectionStatus.connect(self._on_hid_tap_detection_status)
             self._hotkey_capture = None
@@ -1719,17 +1771,19 @@ def _load_qt_classes() -> dict:
             self._request_endpoint_options_refresh()
             self._request_voice_program_status_refresh()
             if removed_windows_dictation:
-                self._status_message = (
-                    "Windows 语音输入入口已取消，请在语音页重新选择实际使用的语音程序。"
+                self._set_status_message(
+                    "Windows 语音输入入口已取消，请在语音页重新选择实际使用的语音程序。",
+                    self._VOICE_PAGE_INDEX,
                 )
             if self._removed_voice_bindings:
                 affected = "、".join(
                     remote_layout.BUTTON_DISPLAY_NAMES.get(button_id, button_id)
                     for button_id in sorted(self._removed_voice_bindings)
                 )
-                self._status_message = (
+                self._set_status_message(
                     f"旧语音配置已停用（{affected}）。请重新选择动作；完成后会自动保存；"
-                    "停用前不会执行该按钮的单击、双击或长按动作。"
+                    "停用前不会执行该按钮的单击、双击或长按动作。",
+                    self._BUTTONS_PAGE_INDEX,
                 )
 
         # -- internal helpers -------------------------------------------------
@@ -2015,7 +2069,7 @@ def _load_qt_classes() -> dict:
                 self.selectedEndpointIndexChanged.emit()
             migration_message = str(payload.get("migration_message", ""))
             if migration_message:
-                self._mark_settings_dirty()
+                self._mark_settings_dirty(self._VOICE_PAGE_INDEX)
                 self._set_status_message(
                     migration_message,
                     self._VOICE_PAGE_INDEX,
@@ -2078,6 +2132,7 @@ def _load_qt_classes() -> dict:
             display_map: Dict[str, str] = {}
             secondary_display_map: Dict[str, Dict[str, str]] = {}
             text_content_map: Dict[str, Dict[str, str]] = {}
+            text_input_mode_map: Dict[str, Dict[str, str]] = {}
             program_path_map: Dict[str, Dict[str, str]] = {}
             raw_display_notes = self._bindings.get("display_notes", {})
             display_note_map = (
@@ -2093,12 +2148,15 @@ def _load_qt_classes() -> dict:
                     try:
                         action = key_mapping.ButtonAction.from_dict(action_dict)
                         display_map[button_id] = settings_ui._action_to_display(action)
-                        if action.kind == key_mapping.ActionKind.TEXT:
+                        if action.kind in key_mapping.TEXT_INPUT_MODES:
                             text_content_map.setdefault(button_id, {})["single_click"] = action.text
+                            text_input_mode_map.setdefault(button_id, {})["single_click"] = (
+                                key_mapping.TEXT_INPUT_MODES[action.kind]
+                            )
                         if action.kind == key_mapping.ActionKind.OPEN_PROGRAM:
                             program_path_map.setdefault(button_id, {})["single_click"] = action.program_path
                     except (KeyError, TypeError, ValueError):
-                        display_map[button_id] = ""
+                        display_map[button_id] = settings_ui.UNRECOGNIZED_ACTION_DISPLAY
                 else:
                     display_map[button_id] = ""
                 secondary_display_map[button_id] = {}
@@ -2116,12 +2174,18 @@ def _load_qt_classes() -> dict:
                         try:
                             action = key_mapping.ButtonAction.from_dict(action_dict)
                         except (KeyError, TypeError, ValueError):
+                            secondary_display_map[button_id][trigger_name] = (
+                                settings_ui.UNRECOGNIZED_ACTION_DISPLAY
+                            )
                             continue
                         secondary_display_map[button_id][trigger_name] = (
                             settings_ui._action_to_display(action)
                         )
-                        if action.kind == key_mapping.ActionKind.TEXT:
+                        if action.kind in key_mapping.TEXT_INPUT_MODES:
                             text_content_map.setdefault(button_id, {})[trigger_name] = action.text
+                            text_input_mode_map.setdefault(button_id, {})[trigger_name] = (
+                                key_mapping.TEXT_INPUT_MODES[action.kind]
+                            )
                         if action.kind == key_mapping.ActionKind.OPEN_PROGRAM:
                             program_path_map.setdefault(button_id, {})[trigger_name] = action.program_path
             self._model.load_display_map(
@@ -2130,6 +2194,7 @@ def _load_qt_classes() -> dict:
                 display_note_map,
                 text_content_map,
                 program_path_map,
+                text_input_mode_map,
             )
             self._model.set_selected_button(self._selected_button_id)
 
@@ -2168,6 +2233,173 @@ def _load_qt_classes() -> dict:
             from . import remote_selection
             return remote_selection.runtime_ready(self.activeRemoteProfile)
 
+        @Property(bool, notify=xiaomiButtonDriverChanged)
+        def xiaomiEnhancedKeys(self) -> bool:
+            return bool(self._driver_binding_key == self.activeRemoteKey
+                        and self._xiaomi_driver_binding and self._xiaomi_driver_binding.enhanced)
+
+        @Property(bool, notify=xiaomiButtonDriverChanged)
+        def xiaomiButtonDriverAvailable(self) -> bool:
+            binding = self._xiaomi_driver_binding
+            return bool(self._driver_binding_key == self.activeRemoteKey and binding
+                        and binding.present and (binding.system_driver or binding.enhanced))
+
+        @Property(bool, notify=xiaomiButtonDriverChanged)
+        def xiaomiButtonDriverBusy(self) -> bool:
+            return self._xiaomi_driver_busy
+
+        @Property(bool, notify=xiaomiButtonDriverChanged)
+        def chromecastEnhancedKeysOption(self) -> bool:
+            return self._chromecast_driver_selected()
+
+        @Property(bool, notify=xiaomiButtonDriverChanged)
+        def chromecastBackupPackageInstalled(self) -> bool:
+            return bool(self._driver_binding_key == self.activeRemoteKey
+                        and self._chromecast_backup_package_installed)
+
+        def _chromecast_driver_selected(self) -> bool:
+            return self.activeRemoteProfile == remote_selection.CHROMECAST_PROFILE
+
+        def _button_driver_page_index(self) -> int:
+            return self._SUPPORT_PAGE_INDEX if self._chromecast_driver_selected() else self._BUTTONS_PAGE_INDEX
+
+        @Slot()
+        def refreshXiaomiButtonDriver(self) -> None:
+            from . import remote_selection, xiaomi_button_driver
+            if self._xiaomi_driver_busy:
+                return
+            binding = None
+            package_installed = False
+            if self.activeRemoteProfile == remote_selection.RC003_PROFILE:
+                try:
+                    binding = xiaomi_button_driver.current_binding(self.activeRemoteKey)
+                except OSError:
+                    pass  # Unknown binding is not actionable. Retry on the next refresh.
+            elif self._chromecast_driver_selected():
+                try:
+                    binding = xiaomi_button_driver.current_binding(self.activeRemoteKey, chromecast=True)
+                except (OSError, ValueError):
+                    pass
+                try:
+                    package_installed = bool(xiaomi_button_driver.installed_backup_packages())
+                except OSError:
+                    pass
+            if (self._xiaomi_driver_binding != binding or self._driver_binding_key != self.activeRemoteKey
+                    or self._chromecast_backup_package_installed != package_installed):
+                self._xiaomi_driver_binding = binding
+                self._chromecast_backup_package_installed = package_installed
+                self._driver_binding_key = self.activeRemoteKey
+                self.xiaomiButtonDriverChanged.emit()
+
+        @Slot(bool)
+        def setXiaomiEnhancedKeys(self, enabled: bool) -> None:
+            from . import remote_selection, xiaomi_button_driver
+            page = self._button_driver_page_index()
+            chromecast = self._chromecast_driver_selected()
+            remove_package = chromecast and not enabled
+            if (self._xiaomi_driver_busy or self.configurationReadOnly
+                    or (not chromecast and self.activeRemoteProfile != remote_selection.RC003_PROFILE)):
+                return
+            if (self._remote_selection_busy or self._remote_scan_busy or self._remote_save_uncertain
+                    or self._get_bridge_launch_busy() or self._bridge_recovery_running
+                    or self._bridge_reconnect_busy
+                    or self.inputCaptureInUse or self._settings_save_busy or self._hid_helper_repair_busy
+                    or self._voice_hotkey_busy or self._endpoint_preflight_busy
+                    or _vb_cable_test_active_event.is_set() or _driver_action_active_event.is_set()
+                    or self._application_exit_intent.is_set()):
+                self._set_error_message("请先结束录音、按键检测或当前设备操作。", page)
+                return
+            self.refreshXiaomiButtonDriver()
+            if remove_package:
+                if not (self.chromecastBackupPackageInstalled or self.xiaomiEnhancedKeys):
+                    self._set_page_feedback(page, status="本机未检测到无线麦附带的备用驱动。", error="")
+                    return
+            elif not self.xiaomiButtonDriverAvailable:
+                self._set_error_message("请先连接所选遥控器，并确认系统按键设备已就绪。", page)
+                return
+            elif enabled == self.xiaomiEnhancedKeys:
+                return
+            running = self._refresh_bridge_status()
+            if running is None:
+                self._set_error_message("无法确认服务状态，请稍后再试。", page)
+                return
+            if self.voiceRuntimeBusy:
+                self._set_error_message("请先结束录音，再切换按键驱动。", page)
+                return
+            key = self.activeRemoteKey
+            self._xiaomi_driver_busy = True
+            self._remote_feedback("正在切换所选遥控器的按键驱动…", busy=True)
+            self.xiaomiButtonDriverChanged.emit()
+            status = "请在 Windows 提示时确认驱动操作。"
+            if remove_package:
+                status = "正在卸载备用按键驱动。请在 Windows 提示时确认。"
+            self._set_page_feedback(page, status=status, error="")
+
+            def change_driver():
+                resume = False
+                refresh_devices = False
+                message, error = "", ""
+                logger = logging_setup.get_logger(self._config_root)
+                stage = "stop_service" if running else "driver_change"
+                try:
+                    if running:
+                        if not bridge_control_windows.request_bridge_exit(reason="device_change").stopped:
+                            raise ValueError("未能停止遥控器服务，驱动未切换。")
+                        resume = True
+                    stage = "driver_change"
+                    if remove_package:
+                        result = xiaomi_button_driver.uninstall_chromecast_backup(key)
+                    elif chromecast:
+                        result = xiaomi_button_driver.change(key, enabled, chromecast=True)
+                    else:
+                        result = xiaomi_button_driver.change(key, enabled)
+                    logging_setup.log_diagnostic(
+                        logger, "xiaomi_button_driver", stage=stage, outcome=result.code,
+                        enabled_requested=enabled, installer_exit_code=result.installer_exit_code,
+                    )
+                    message = result.message
+                    refresh_devices = remove_package and (result.code == "changed" or result.binding_changed)
+                    if remove_package and result.code == "unconfirmed":
+                        error = "未确认谷歌已切回原驱动，驱动包仍保留。"
+                except (OSError, ValueError, RuntimeError) as exc:
+                    refresh_devices = remove_package and getattr(exc, "binding_changed", False)
+                    logging_setup.log_diagnostic(
+                        logger, "xiaomi_button_driver", failure=True, error=exc, outcome="failed",
+                        stage=getattr(exc, "stage", stage), enabled_requested=enabled,
+                        installer_exit_code=getattr(exc, "installer_exit_code", None),
+                    )
+                    error = (str(exc) if remove_package and isinstance(exc, xiaomi_button_driver.DriverChangeError)
+                             else "未能切换按键驱动，请连接遥控器后重试。")
+                except Exception:
+                    logger.exception("Xiaomi button driver operation failed")
+                    error = "驱动操作未完成，请重新检查所选遥控器。"
+                finally:
+                    self._emit_background_result(
+                        self._xiaomiButtonDriverFinished, (key, resume, message, error, refresh_devices))
+
+            try:
+                self._start_background_task(change_driver, "xiaomi-button-driver")
+            except RuntimeError:
+                self._on_xiaomi_button_driver_finished((key, False, "", "驱动操作未能启动。", False))
+
+        def _on_xiaomi_button_driver_finished(self, payload):
+            key, resume, message, error, refresh_devices = payload
+            self._xiaomi_driver_busy = False
+            self._remote_feedback("")
+            self.refreshXiaomiButtonDriver()
+            self.xiaomiButtonDriverChanged.emit()
+            if self.activeRemoteKey == key:
+                if resume and not self.xiaomiButtonDriverAvailable and not message:
+                    error = "请唤醒遥控器，再启动服务。"
+                self._set_page_feedback(self._button_driver_page_index(), status=message, error=error)
+                if resume:
+                    self._set_bridge_running(False)
+                    if self.xiaomiButtonDriverAvailable and not self._application_exit_intent.is_set():
+                        self.startBridge()
+                if refresh_devices:
+                    self.refreshRemoteDevices()
+            self._schedule_application_exit_poll()
+
         @Property(str, notify=remoteSelectionChanged)
         def activeRemotePairingState(self) -> str:
             if self._remote_scan_busy:
@@ -2180,8 +2412,147 @@ def _load_qt_classes() -> dict:
             ) else "selected_missing"
 
         @Property(str, notify=remoteSelectionChanged)
+        def activeRemoteBluetoothState(self) -> str:
+            key, state = self._device_bluetooth_snapshot
+            return state if key and key == self.activeRemoteKey else ""
+
+        @Slot()
+        def refreshDeviceBluetoothState(self) -> None:
+            key = self.activeRemoteKey
+            if (not key or self._device_bluetooth_busy or self._remote_scan_busy
+                    or self._remote_selection_busy or self._background_shutdown_event.is_set()):
+                return
+            self._device_bluetooth_busy = True
+            profile = self.activeRemoteProfile
+
+            def scan():
+                from . import remote_selection
+                try:
+                    rows = remote_selection.scan_paired(cancel_event=self._background_shutdown_event)
+                    matches = [row for row in rows if row["key"] == key]
+                    state = ""
+                    if len(matches) == 1:
+                        row = matches[0]
+                        connected = row.get("connected")
+                        if row["profile"] != profile:
+                            state = "conflict"
+                        elif connected is True:
+                            state = "connected"
+                        elif connected is False:
+                            state = "paired_offline"
+                except Exception:
+                    state = ""
+                self._emit_background_result(self._deviceBluetoothReady, (key, state))
+
+            try:
+                self._start_background_task(scan, "device-page-bluetooth")
+            except RuntimeError:
+                self._device_bluetooth_busy = False
+                self._on_device_bluetooth_ready((key, ""))
+
+        def _on_device_bluetooth_ready(self, payload: object) -> None:
+            self._device_bluetooth_busy = False
+            if not self._background_shutdown_event.is_set() and payload[0] == self.activeRemoteKey:
+                self._device_bluetooth_snapshot = payload
+                self.remoteSelectionChanged.emit()
+
+        @Property(bool, notify=bridgeLaunchPhaseChanged)
+        def deviceRemoteConnectionFailed(self) -> bool:
+            return self._has_explicit_launch_result and self._bridge_launch_phase == "failed"
+
+        @Property(str, notify=deviceButtonStateChanged)
+        def deviceButtonReceiptState(self) -> str:
+            if self._device_button_received:
+                return "received"
+            if self._device_retry_old_pid is not None and self._device_retry_old_pid == self._device_status_pid:
+                return "retry_pending"
+            return ""
+
+        @Property(bool, notify=deviceButtonStateChanged)
+        def deviceButtonRetryAvailable(self) -> bool:
+            return self._device_button_retry or (
+                self._bridge_connected
+                and self._raw_input_state == "chromecast_input_payload_unavailable"
+                and not self._device_button_received
+            )
+
+        @Slot()
+        def retryDeviceButtonReception(self) -> None:
+            if (not self.deviceButtonRetryAvailable or self._get_bridge_launch_busy()
+                    or self._device_mic_request is not None):
+                return
+            previous_pid = self._device_status_pid
+            self._begin_bridge_restart(automatic=False)
+            if self._get_bridge_launch_busy():
+                self._device_button_retry = True
+                self._device_button_received = False
+                self._device_retry_old_pid = previous_pid
+                self.deviceButtonStateChanged.emit()
+
+        @Property(bool, notify=deviceMicTestChanged)
+        def deviceMicTestRunning(self) -> bool:
+            return self._device_mic_request is not None
+
+        @Property(bool, notify=deviceMicTestChanged)
+        def deviceMicTestPassed(self) -> bool:
+            return self._device_mic_passed and self._bridge_connected
+
+        @Slot()
+        def startDeviceMicTest(self) -> None:
+            from . import device_mic_test
+            if (not self._bridge_connected or not self.activeRemoteKey
+                    or self._device_mic_request is not None or self._get_bridge_launch_busy()
+                    or self._get_input_capture_in_use() or self._remote_selection_busy
+                    or _vb_cable_test_active_event.is_set()):
+                return
+            status = bridge_runtime_status.read_status(self._config_root)
+            if status is None or status.voice_active:
+                return
+            self._device_mic_passed = False
+            try:
+                self._device_mic_request = device_mic_test.begin(self._config_root, self.activeRemoteKey)
+            except OSError:
+                self._device_mic_request = None
+            self.deviceMicTestChanged.emit()
+
+        @Slot()
+        def stopDeviceMicTest(self) -> None:
+            from . import device_mic_test
+            if self._device_mic_request is not None:
+                device_mic_test.cancel(self._config_root, self._device_mic_request)
+                self._device_mic_request = None
+                self.deviceMicTestChanged.emit()
+
+        def _reset_device_mic_test(self) -> None:
+            had_result = self._device_mic_passed
+            self._device_mic_passed = False
+            if self._device_mic_request is not None:
+                self.stopDeviceMicTest()
+            elif had_result:
+                self.deviceMicTestChanged.emit()
+
+        @Slot()
+        def pollDeviceMicTest(self) -> None:
+            from . import device_mic_test
+            request = self._device_mic_request
+            if request is None:
+                return
+            if not self._bridge_connected or request.device != self.activeRemoteKey:
+                self.stopDeviceMicTest()
+                return
+            result = device_mic_test.poll(self._config_root, request)
+            if result is not None or request.result_due():
+                self._device_mic_passed = result is True
+                self.stopDeviceMicTest()
+
+        @Property(str, notify=remoteSelectionChanged)
         def chromecastSetupError(self) -> str:
             return self._chromecast_setup_error
+
+        @Property(str, notify=bridgeInputStateChanged)
+        def chromecastReceiverFailureText(self) -> str:
+            from .chromecast_client import message
+            return message(self._raw_input_state.removeprefix("chromecast_"))
 
         @Property(str, notify=remoteSelectionChanged)
         def currentRemoteModelName(self) -> str:
@@ -2212,10 +2583,9 @@ def _load_qt_classes() -> dict:
             from .chromecast_voice import MODES, LIMITS
             logger = logging_setup.get_logger(self._config_root)
             if (self.isRc003Device or self._remote_selection_busy or self._settings_save_busy
-                    or self.inputCaptureInUse or self._voice_hotkey_busy or self.voiceRuntimeState in (
-                        "active", "mic_confirmed", "receiving_audio", "finishing")
+                    or self.inputCaptureInUse or self._voice_hotkey_busy or self.voiceRuntimeBusy
                     or mode_index not in range(len(MODES)) or limit_index not in range(len(LIMITS))):
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message("当前无法更改录音设置，原设置已保留；请稍后重试。", 2)
                 self.remoteSelectionChanged.emit()
                 logger.info("recording preferences rejected: mode_index=%s limit_index=%s hotkey_busy=%s voice_state=%s",
@@ -2228,7 +2598,7 @@ def _load_qt_classes() -> dict:
             try:
                 saved = config.save_config_and_load(config.config_path(self._config_root), updated)
             except Exception:
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message("录音模式保存失败，原设置已保留。", 2)
                 self.remoteSelectionChanged.emit()
                 logger.warning("recording preferences save failed: mode=%s limit=%s",
@@ -2242,7 +2612,7 @@ def _load_qt_classes() -> dict:
             self.voiceHotkeySourceChanged.emit()
             self._bump_settings_revision()
             self.remoteSelectionChanged.emit()
-            self._set_error_message("")
+            self._set_error_message("", self._VOICE_PAGE_INDEX)
             self._set_status_message("录音设置已保存，下一次录音使用新设置。", 2)
             if mode_changed:
                 # Silent providers read the newly selected mode. WeType stays
@@ -2269,6 +2639,15 @@ def _load_qt_classes() -> dict:
             if active and active not in present:
                 rows = rows + [{"key": active, "profile": saved[active]}]
             peers = {row["key"] for row in rows} | set(saved)
+            xiaomi_choices = {row["key"] for row in rows + selection["devices"]
+                              if row["profile"] == remote_selection.RC003_PROFILE}
+            can_restore = False
+            if not self.configurationReadOnly and xiaomi_choices and (active or len(xiaomi_choices) > 1):
+                try:
+                    can_restore = config.has_unassigned_remote_settings(
+                        config.config_path(self._config_root), config.key_bindings_path(self._config_root))
+                except (OSError, ValueError):
+                    pass
             choices = []
             for row in rows:
                 key, profile = row["key"], row["profile"]
@@ -2279,7 +2658,8 @@ def _load_qt_classes() -> dict:
                         "（本次未找到）" if key not in present else "")
                 choices.append(dict(key=key, profile=profile,
                     label=remote_selection.label(key, saved.get(key, profile), peers) + note,
-                    canUse=ready, isActive=key == active))
+                    canUse=ready, isActive=key == active,
+                    canRestoreLegacy=ready and can_restore and profile == remote_selection.RC003_PROFILE))
             return choices
 
         @Property(bool, notify=remoteSelectionChanged)
@@ -2331,7 +2711,8 @@ def _load_qt_classes() -> dict:
                 if any(row["profile"] for row in (rows or [])) else
                 "没有找到已配对且支持的遥控器，请先在 Windows 蓝牙设置中配对。"))
 
-        def _save_remote_selection(self, selection: dict, *, allow_legacy_binding=True) -> bool:
+        def _save_remote_selection(self, selection: dict, *, allow_legacy_binding=True,
+                                   restore_unassigned=False) -> bool:
             if self.configurationReadOnly:
                 return False
             from . import remote_selection
@@ -2340,11 +2721,11 @@ def _load_qt_classes() -> dict:
                 # save unrelated page drafts or overwrite another saved field.
                 path = config.config_path(self._config_root)
                 updated = config.load_config(path)
-                changed = remote_selection.active_key(updated) != selection["active"]
+                changed = restore_unassigned or remote_selection.active_key(updated) != selection["active"]
                 if changed:
                     saved, saved_bindings = config.switch_remote_settings(
                         path, config.key_bindings_path(self._config_root), selection,
-                        allow_legacy_binding=allow_legacy_binding)
+                        allow_legacy_binding=allow_legacy_binding, restore_unassigned=restore_unassigned)
                 else:
                     updated[remote_selection.KEY] = remote_selection.normalize(selection)
                     saved = config.save_config_and_load(path, updated)
@@ -2388,6 +2769,16 @@ def _load_qt_classes() -> dict:
 
         @Slot(str)
         def useRemoteDevice(self, key: str) -> None:
+            self._use_remote_device(key)
+
+        @Slot(str)
+        def restoreLegacyRemoteSettings(self, key: str) -> None:
+            if not any(row["key"] == key and row["canRestoreLegacy"] for row in self.remoteDeviceChoices):
+                self._remote_feedback("没有可恢复给该设备的旧设置。")
+                return
+            self._use_remote_device(key, restore_unassigned=True)
+
+        def _use_remote_device(self, key: str, *, restore_unassigned=False) -> None:
             from . import remote_selection
             if self._remote_selection_busy:
                 return
@@ -2400,21 +2791,24 @@ def _load_qt_classes() -> dict:
             except remote_selection.SelectionError as exc:
                 self._remote_feedback(str(exc))
                 return
-            if key == self.activeRemoteKey and not self._remote_save_uncertain:
+            if key == self.activeRemoteKey and not self._remote_save_uncertain and not restore_unassigned:
                 if self.activeRemoteProfile == remote_selection.CHROMECAST_PROFILE:
                     self._change_active_remote(updated, allow_legacy_binding=legacy_binding)
                     return
-                self._remote_feedback("当前已在使用这台设备。")
+                self._remote_feedback("")
                 return
-            self._change_active_remote(updated, allow_legacy_binding=legacy_binding)
+            self._change_active_remote(updated, allow_legacy_binding=legacy_binding,
+                                       restore_unassigned=restore_unassigned)
 
-        def _change_active_remote(self, updated: dict, *, allow_legacy_binding=True) -> None:
+        def _change_active_remote(self, updated: dict, *, allow_legacy_binding=True,
+                                  restore_unassigned=False) -> None:
             if self.configurationReadOnly:
                 return
             if self._chromecast_setup_client is not None and updated["active"] != self.activeRemoteKey:
                 self._remote_feedback("上次谷歌启用进程尚未退出，请先重新使用当前设备完成清理。")
                 return
             if (self._get_bridge_launch_busy() or self._bridge_recovery_running
+                    or self._xiaomi_driver_busy or self._bridge_reconnect_busy
                     or self._settings_save_busy or self._get_input_capture_in_use()
                     or self._hid_helper_repair_busy or self._voice_hotkey_busy
                     or self._endpoint_preflight_busy or _vb_cable_test_active_event.is_set()
@@ -2429,7 +2823,7 @@ def _load_qt_classes() -> dict:
             if running is None:
                 self._remote_feedback("无法确认服务是否已停止，请重新检查后再切换。")
                 return
-            self._remote_switch_pending = (updated, running, allow_legacy_binding)
+            self._remote_switch_pending = (updated, running, allow_legacy_binding, restore_unassigned)
             self._remote_feedback("正在结束旧设备的按键和录音…", busy=True)
             if not running:
                 self._on_remote_switch_ready((True, ""))
@@ -2456,22 +2850,29 @@ def _load_qt_classes() -> dict:
             if not stopped:
                 self._remote_feedback(message)
                 return
-            updated, was_running, allow_legacy_binding = pending
+            updated, was_running, allow_legacy_binding, restore_unassigned = pending
             self._set_bridge_running(False)
             self._set_bridge_connected(False)
             self._set_bridge_input_states(None)
             if self._application_exit_intent.is_set():
                 self._remote_feedback("设备切换已取消。")
                 return
-            saved = self._save_remote_selection(updated, allow_legacy_binding=allow_legacy_binding)
+            saved = self._save_remote_selection(updated, allow_legacy_binding=allow_legacy_binding,
+                                                restore_unassigned=restore_unassigned)
             if saved and self.activeRemoteProfile == "chromecast-remote":
                 self._prepare_chromecast_selection(was_running)
                 return
             if saved:
                 self._chromecast_setup_error = ""
-                self._remote_feedback(("已保存当前设备；其它页面已同步。" if self.activeRemoteReady
-                                      else "已保存选择；当前型号尚未提供接收。")
-                                      if updated["active"] else "当前设备已移除，请重新选择设备。")
+                if not updated["active"]:
+                    message = "当前设备已移除，请重新选择设备。"
+                elif restore_unassigned:
+                    message = "已将旧设置恢复给所选遥控器。"
+                elif not self.activeRemoteReady:
+                    message = "已保存选择；当前型号尚未提供接收。"
+                else:
+                    message = ""
+                self._remote_feedback(message)
             else:
                 self._remote_selection_busy = False
                 self.remoteSelectionChanged.emit()
@@ -2519,11 +2920,11 @@ def _load_qt_classes() -> dict:
                 self._remote_feedback("设备准备已取消。")
                 return
             self._chromecast_setup_error = "" if success else detail
-            self._remote_feedback("已使用谷歌遥控器。" if success else detail)
+            self._remote_feedback("" if success else detail)
             if not success:
                 self._set_error_message(detail, self._DEVICE_PAGE_INDEX)
             else:
-                self._set_error_message("")
+                self._set_error_message("", self._DEVICE_PAGE_INDEX)
             if success and was_running:
                 self._set_bridge_launch_phase("starting")
                 QTimer.singleShot(0, self._start_bridge_process)
@@ -2536,8 +2937,9 @@ def _load_qt_classes() -> dict:
 
         def _set_bridge_running(self, value: bool) -> None:
             value = bool(value)
-            if not value:
+            if not value and self._output_endpoint_restart_required:
                 self._output_endpoint_restart_required = False
+                self.outputEndpointRestartRequiredChanged.emit()
             if value == self._bridge_running:
                 return
             self._bridge_running = value
@@ -2548,7 +2950,12 @@ def _load_qt_classes() -> dict:
             value = bool(value)
             if value == self._bridge_connected:
                 return
+            retry_available = self.deviceButtonRetryAvailable
             self._bridge_connected = value
+            if not value:
+                self._reset_device_mic_test()
+            if retry_available != self.deviceButtonRetryAvailable:
+                self.deviceButtonStateChanged.emit()
             self.bridgeConnectedChanged.emit()
             self.trayStateChanged.emit()
 
@@ -2568,23 +2975,44 @@ def _load_qt_classes() -> dict:
                 self._chromecast_setup_error = ""
                 self.remoteSelectionChanged.emit()
             hid_tap_state = status.hid_tap_state if status is not None else "unknown"
+            button_received = status is not None and status.last_button_at is not None
             voice_key_physicalizer_state = (
                 getattr(status, "voice_key_physicalizer_state", "unknown")
                 if status is not None
                 else "unknown"
             )
-            input_state_changed = not (
+            device_button_state = (self.deviceButtonReceiptState, self.deviceButtonRetryAvailable)
+            if self._device_status_key != self.activeRemoteKey:
+                self._device_status_key = self.activeRemoteKey
+                self._device_button_retry = False
+                self._device_retry_old_pid = None
+                self._reset_device_mic_test()
+            previous_receipt = self._device_button_received
+            self._device_status_pid = getattr(status, "pid", None)
+            self._device_button_received = bool(
+                status is not None and getattr(status, "complete_button_received", False)
+                and status.state is bridge_runtime_status.BridgeConnectionState.CONNECTED
+                and self._device_status_pid != self._device_retry_old_pid
+            )
+            if self._device_button_received:
+                self._device_button_retry = False
+                self._device_retry_old_pid = None
+            input_state_changed = previous_receipt != self._device_button_received or not (
                 raw_input_state == self._raw_input_state
                 and hid_tap_state == self._hid_tap_state
+                and button_received == self._bridge_button_received
                 and voice_key_physicalizer_state
                 == self._voice_key_physicalizer_state
             )
             if input_state_changed:
                 self._raw_input_state = raw_input_state
                 self._hid_tap_state = hid_tap_state
+                self._bridge_button_received = button_received
                 self._voice_key_physicalizer_state = voice_key_physicalizer_state
                 self.bridgeInputStateChanged.emit()
                 self.trayStateChanged.emit()
+            if device_button_state != (self.deviceButtonReceiptState, self.deviceButtonRetryAvailable):
+                self.deviceButtonStateChanged.emit()
 
             battery_level = (
                 getattr(status, "battery_level", None)
@@ -2647,12 +3075,13 @@ def _load_qt_classes() -> dict:
 
         def _record_saved_output_change(self, saved_config: dict) -> None:
             """Keep the existing restart action available until the service stops."""
-            if self._bridge_running and any(
+            if self._bridge_running and not self._output_endpoint_restart_required and any(
                 saved_config.get(key, "") != self._config.get(key, "")
                 for key in ("output_endpoint_name", "output_endpoint_host_api")
             ):
                 self._output_endpoint_restart_required = True
                 self._set_bridge_restart_recommended(True)
+                self.outputEndpointRestartRequiredChanged.emit()
 
         def _set_bridge_reconnect_available(self, value: bool) -> None:
             value = bool(value)
@@ -2706,13 +3135,20 @@ def _load_qt_classes() -> dict:
             unconfirmed_text = "已收到声音，未确认微信开麦；若未输入文字，请松开后重试"
             if remote_selection.active_profile(self._config) == remote_selection.CHROMECAST_PROFILE:
                 from .chromecast_client import message
-                state = ("普通按键接收正常" if status.raw_input_state == "chromecast_ready"
-                         else "正在核实按键来源" if status.raw_input_state == "starting"
-                         else message(status.raw_input_state.removeprefix("chromecast_")))
+                if status.raw_input_state == "chromecast_ready":
+                    state = "已收到按键" if status.last_button_at is not None else "按键接收已就绪"
+                elif status.raw_input_state == "chromecast_waiting_wake":
+                    state = "等待遥控器连接"
+                elif status.raw_input_state == "starting":
+                    state = "正在核实按键来源"
+                else:
+                    state = message(status.raw_input_state.removeprefix("chromecast_"))
                 voice_state = {
                     bridge_runtime_status.VOICE_RUNTIME_HOST_START_FAILED: "语音启动失败，请查看运行日志",
+                    bridge_runtime_status.VOICE_RUNTIME_SHORTCUT_MISSING: "请在语音页录入快捷键",
                     bridge_runtime_status.VOICE_RUNTIME_HOST_UNCONFIRMED: unconfirmed_text,
-                    bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED: "语音尚未正常结束，请先停止服务",
+                    bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED: "上一轮语音尚未结束；仍无法继续时可尝试重启服务",
+                    bridge_runtime_status.VOICE_RUNTIME_DOUBAO_STOP_FOCUS: "豆包可能仍在录音，切回原输入框或手动结束豆包语音",
                     bridge_runtime_status.VOICE_RUNTIME_OUTPUT_OPEN_FAILED: "语音输出未打开，请检查声音通道",
                 }.get(status.voice_runtime_state, "语音请先用微信输入法验证")
                 return f"服务运行中；{self.currentRemoteModelName}；{state}；{voice_state}"
@@ -2765,6 +3201,10 @@ def _load_qt_classes() -> dict:
             physicalizer_ready = status.voice_key_physicalizer_state == "ready"
             if status.hid_tap_state in {"authorization_cancelled", "authorization_failed"}:
                 input_text = "按键授权未完成；请在设备页点击“重新授权”"
+            elif status.hid_tap_state == "system_keys":
+                input_text = "系统基础按键可用" if raw_ready else "正在等待系统按键设备"
+            elif status.raw_input_state == "quarbor":
+                input_text = "增强按键可用" if tap_ready else "正在连接增强按键"
             elif raw_ready and tap_ready:
                 if physicalizer_recovering:
                     input_text = (
@@ -2802,6 +3242,8 @@ def _load_qt_classes() -> dict:
             voice_text = "语音进行中" if status.voice_active else "语音空闲"
             if status.voice_runtime_state == bridge_runtime_status.VOICE_RUNTIME_HOST_UNCONFIRMED:
                 voice_text = unconfirmed_text
+            elif status.voice_runtime_state == bridge_runtime_status.VOICE_RUNTIME_SHORTCUT_MISSING:
+                voice_text = "请在语音页录入快捷键"
             stale_text = (
                 "；状态更新滞后"
                 if time.time() - status.updated_at
@@ -2858,7 +3300,9 @@ def _load_qt_classes() -> dict:
                 self._bridge_recovery_attempted = True
                 QTimer.singleShot(0, self._start_automatic_bridge_recovery)
 
-        def _persist_desktop_behavior(self, key: str, value: object) -> bool:
+        def _persist_desktop_behavior(
+            self, key: str, value: object, *, page_index: int = _DESKTOP_BEHAVIOR_PAGE_INDEX
+        ) -> bool:
             if self.configurationReadOnly:
                 return False
             next_config = dict(self._config)
@@ -2868,19 +3312,17 @@ def _load_qt_classes() -> dict:
                     config.config_path(self._config_root), next_config
                 )
             except Exception as exc:  # noqa: BLE001 - surfaced in the UI
-                self._set_status_message("")
+                self._set_status_message("", page_index)
                 self._set_error_message(
                     f"常规设置保存失败：{type(exc).__name__}",
-                    self._DESKTOP_BEHAVIOR_PAGE_INDEX,
+                    page_index,
                 )
                 return False
             self._config = saved
             self._bump_settings_revision()
-            self._set_error_message("")
-            self._set_status_message(
-                "启动与窗口设置已保存。",
-                self._DESKTOP_BEHAVIOR_PAGE_INDEX,
-            )
+            self._set_error_message("", page_index)
+            if page_index == self._DESKTOP_BEHAVIOR_PAGE_INDEX:
+                self._set_status_message("启动与窗口设置已保存。", page_index)
             return True
 
         def _button_receiver_usable(self) -> bool:
@@ -2915,7 +3357,7 @@ def _load_qt_classes() -> dict:
             elif not self._bridge_connected:
                 state = "未连接"
             elif self._button_receiver_usable():
-                state = "正常"
+                state = "已收到按键" if self._bridge_button_received else "按键接收已就绪"
             else:
                 state = "已连接，按键接收异常"
             return f"{product_identity.DISPLAY_NAME}：{label} · {state}"
@@ -2950,11 +3392,26 @@ def _load_qt_classes() -> dict:
                 now = time.monotonic()
                 if self._bridge_status_missing_since is None:
                     self._bridge_status_missing_since = now
+                    # Confirm a missing snapshot on the next regular poll
+                    # before dropping an established connection.
+                    if (
+                        self._bridge_connected
+                        and self._device_status_pid is not None
+                        and self._device_status_key == self.activeRemoteKey
+                        and not self._remote_selection_busy
+                    ):
+                        return
                 status_missing_timed_out = (
                     now - self._bridge_status_missing_since
                     >= _BRIDGE_STATUS_MISSING_AFTER_SECONDS
                 )
             else:
+                if (
+                    runtime_status is not None
+                    and self._bridge_status_missing_since is not None
+                    and self._device_status_pid not in (None, runtime_status.pid)
+                ):
+                    self._set_bridge_connected(False)
                 self._bridge_status_missing_since = None
             self._set_bridge_input_states(runtime_status)
             self._set_bridge_connection_state(
@@ -3073,39 +3530,37 @@ def _load_qt_classes() -> dict:
             self._sync_bridge_connection_status(running)
             return running
 
-        def _set_feedback_page_index(self, value: int) -> None:
-            value = max(
-                self._DEVICE_PAGE_INDEX,
-                min(self._VOICE_PAGE_INDEX, int(value)),
+        def _set_page_feedback(
+            self, page_index: int, *, status: Optional[str] = None, error: Optional[str] = None
+        ) -> None:
+            previous = self._page_feedback[page_index]
+            updated = _PageFeedback(
+                previous.status if status is None else status,
+                previous.error if error is None else error,
             )
-            if value == self._feedback_page_index:
+            latest = self._feedback_page_index
+            latest_changed = page_index != latest and bool(status or error)
+            if updated == previous and not latest_changed:
                 return
-            self._feedback_page_index = value
-            self.feedbackPageIndexChanged.emit()
+            self._page_feedback[page_index] = updated
+            if latest_changed:
+                self._feedback_page_index = page_index
+                self.feedbackPageIndexChanged.emit()
+            # The operation-result properties also serve callers outside the footer.
+            if latest_changed or (page_index == latest and updated.status != previous.status):
+                self.statusMessageChanged.emit()
+            if latest_changed or (page_index == latest and updated.error != previous.error):
+                self.errorMessageChanged.emit()
+            if page_index == self._active_page_index and updated != previous:
+                self.currentPageFeedbackChanged.emit()
 
-        def _set_status_message(
-            self,
-            text: str,
-            page_index: Optional[int] = None,
-        ) -> None:
-            if text:
-                self._set_feedback_page_index(
-                    self._active_page_index if page_index is None else page_index
-                )
-            self._status_message = text
-            self.statusMessageChanged.emit()
+        def _set_status_message(self, text: str, page_index: Optional[int] = None) -> None:
+            page = self._active_page_index if page_index is None else page_index
+            self._set_page_feedback(page, status=text)
 
-        def _set_error_message(
-            self,
-            text: str,
-            page_index: Optional[int] = None,
-        ) -> None:
-            if text:
-                self._set_feedback_page_index(
-                    self._active_page_index if page_index is None else page_index
-                )
-            self._error_message = text
-            self.errorMessageChanged.emit()
+        def _set_error_message(self, text: str, page_index: Optional[int] = None) -> None:
+            page = self._active_page_index if page_index is None else page_index
+            self._set_page_feedback(page, error=text)
 
         def _set_settings_dirty(self, value: bool) -> None:
             value = bool(value)
@@ -3116,6 +3571,8 @@ def _load_qt_classes() -> dict:
 
         def _set_mapping_dirty(self, value: bool) -> None:
             value = bool(value)
+            if not value:
+                self._mapping_legacy_only = False
             if value == self._mapping_dirty:
                 return
             self._mapping_dirty = value
@@ -3137,7 +3594,8 @@ def _load_qt_classes() -> dict:
 
         def _hid_helper_needs_repair(self) -> bool:
             return (
-                self._hid_helper_frozen_distribution
+                not getattr(sys, "frozen", False)
+                and self._hid_helper_frozen_distribution
                 and (
                     self._hid_helper_cleanup_pending()
                     or (
@@ -3172,7 +3630,8 @@ def _load_qt_classes() -> dict:
 
         def _hid_helper_setup_required(self) -> bool:
             return (
-                self._selected_device_id() == device_catalog.RC003_ID
+                not getattr(sys, "frozen", False)
+                and self._selected_device_id() == device_catalog.RC003_ID
                 and self._hid_helper_portable_distribution
                 and not self._hid_helper_process_elevated
                 and self._hid_helper_can_self_elevate
@@ -3200,15 +3659,14 @@ def _load_qt_classes() -> dict:
         def _bump_settings_revision(self) -> None:
             self._settings_revision += 1
 
-        def _mark_settings_dirty(self) -> None:
-            if self._status_message:
-                self._set_status_message("")
+        def _mark_settings_dirty(self, page_index: int) -> None:
+            self._set_status_message("", page_index)
             self._bump_settings_revision()
             self._set_settings_dirty(True)
 
         def _mark_mapping_dirty(self) -> None:
-            if self._status_message:
-                self._set_status_message("")
+            self._mapping_legacy_only = False
+            self._set_status_message("", self._BUTTONS_PAGE_INDEX)
             self._bump_settings_revision()
             self._set_mapping_dirty(True)
             self._set_settings_dirty(True)
@@ -3227,7 +3685,7 @@ def _load_qt_classes() -> dict:
                 self._load_bindings_into_model()
                 return
             self._mark_mapping_dirty()
-            self._set_error_message("")
+            self._set_error_message("", self._BUTTONS_PAGE_INDEX)
             self._set_status_message(
                 "正在自动保存按键映射…",
                 self._BUTTONS_PAGE_INDEX,
@@ -3474,7 +3932,7 @@ def _load_qt_classes() -> dict:
                     self._settings_revision,
                 ):
                     self._set_voice_hotkey_save_state("retry")
-                    self._set_status_message("")
+                    self._set_status_message("", self._VOICE_PAGE_INDEX)
                     self._set_error_message(
                         "语音快捷键所属配置已变化，未应用后台结果；请重新读取后再试。",
                         self._VOICE_PAGE_INDEX,
@@ -3758,7 +4216,7 @@ def _load_qt_classes() -> dict:
                     return _InputStartResult(
                         "key_detection",
                         False,
-                        f"无法向后台服务启动真实按键检测：{exc}",
+                        f"无法启动后台服务的按键测试：{exc}",
                     )
                 if cancel_event.is_set():
                     stopped = self._stop_input_resources(
@@ -3789,64 +4247,33 @@ def _load_qt_classes() -> dict:
                                              str(exc) if stopped.listener is None else stopped.message,
                                              listener=stopped.listener)
 
+            from . import quarbor_input_windows, xiaomi_input_recovery_windows
             listener = None
             tap = None
-            failures: List[str] = []
             try:
-                paths = raw_input_windows.enumerate_matching_device_paths()
-                device_path = (
-                    remote_selection.selected_raw_path(paths, selected_key)
-                )
-                listener = raw_input_windows.RawInputButtonListener(
-                    lambda *_: None,
-                    self._on_raw_input_event,
-                )
-                set_physical_bindings = getattr(
-                    listener, "set_physical_bindings", None
-                )
-                if callable(set_physical_bindings):
-                    set_physical_bindings(physical_bindings)
-                listener.start(device_path)
-            except Exception:  # noqa: BLE001 - keep user text stable
-                failures.append("Windows 按键通道启动失败")
-                if listener is not None:
-                    stopped = self._stop_input_resources(
-                        "key_detection", listener=listener
+                if xiaomi_input_recovery_windows.enhanced_keys_bound(selected_key):
+                    tap = quarbor_input_windows.QuarborReceiver(
+                        selected_key, self._on_key_detection_hid_report,
+                        self._on_key_detection_tap_status,
                     )
-                    listener = stopped.listener
-                    if listener is not None:
-                        return _InputStartResult(
-                            "key_detection",
-                            False,
-                            stopped.message,
-                            listener=listener,
-                        )
-
-            tap = frida_compat.RC003HidReportTap(
-                self._on_key_detection_hid_report,
-                selected_key=selected_key,
-                status_handler=self._on_key_detection_tap_status,
-            )
-            try:
-                if not tap.start():
-                    failures.append("补充按键通道启动失败")
-                    tap = None
-            except Exception:  # noqa: BLE001 - keep user text stable
-                failures.append("补充按键通道启动失败")
+                    tap.start()
+                else:
+                    paths = raw_input_windows.enumerate_matching_device_paths()
+                    device_path = remote_selection.selected_raw_path(paths, selected_key)
+                    listener = raw_input_windows.RawInputButtonListener(
+                        lambda *_: None, self._on_raw_input_event,
+                    )
+                    listener.set_physical_bindings(physical_bindings)
+                    listener.start(device_path)
+            except Exception:
                 stopped = self._stop_input_resources(
                     "key_detection", listener=listener, tap=tap
                 )
-                if stopped.listener is not None or stopped.tap is not None:
-                    return _InputStartResult(
-                        "key_detection",
-                        False,
-                        stopped.message,
-                        listener=stopped.listener,
-                        tap=stopped.tap,
-                    )
-                listener = None
-                tap = None
-
+                message = "增强按键通道启动失败" if tap is not None else "Windows 按键通道启动失败"
+                return _InputStartResult(
+                    "key_detection", False, stopped.message or message,
+                    listener=stopped.listener, tap=stopped.tap,
+                )
             if cancel_event.is_set():
                 stopped = self._stop_input_resources(
                     "key_detection", listener=listener, tap=tap
@@ -3858,20 +4285,7 @@ def _load_qt_classes() -> dict:
                     listener=stopped.listener,
                     tap=stopped.tap,
                 )
-            if listener is None and tap is None:
-                return _InputStartResult(
-                    "key_detection",
-                    False,
-                    "无法启动真实按键检测：" + "；".join(failures),
-                    failures=tuple(failures),
-                )
-            return _InputStartResult(
-                "key_detection",
-                True,
-                listener=listener,
-                tap=tap,
-                failures=tuple(failures),
-            )
+            return _InputStartResult("key_detection", True, listener=listener, tap=tap)
 
         def _begin_input_operation_start(
             self,
@@ -4069,28 +4483,14 @@ def _load_qt_classes() -> dict:
                         self._key_detection_started_at = time.monotonic()
                         if result.bridge_request is not None:
                             message = "请按下要检测的遥控器按键"
-                        elif result.listener is not None and result.tap is not None:
-                            message = (
-                                "Windows 按键通道已启动；常规按键可立即检测，"
-                                "返回键、音量键请等待补充通道连接（约 1 分钟）"
-                            )
                         elif result.tap is not None:
-                            message = (
-                                "补充按键通道连接中；连接后请按要检测的按键"
-                                "（约 1 分钟）"
-                            )
+                            message = ("增强按键已连接，请按要检测的按键"
+                                       if result.tap.status == "ready" else "正在连接增强按键")
+                        elif self.isRc003Device:
+                            message = "请按 Windows 能识别的遥控器按键"
                         else:
-                            message = (
-                                "只能检测 Windows 可识别按键；"
-                                "返回键、音量键可能测不到"
-                            )
-                        limited = (
-                            f"；受限：{'；'.join(result.failures)}"
-                            if result.failures else ""
-                        )
-                        self._set_key_detection_text(
-                            f"{message}；检测时不执行映射{limited}"
-                        )
+                            message = "只能检测 Windows 可识别按键；返回键、音量键可能测不到"
+                        self._set_key_detection_text(message + "；检测时不执行映射")
                     elif result.message:
                         self._set_key_detection_text(result.message)
                 if (
@@ -4153,6 +4553,10 @@ def _load_qt_classes() -> dict:
                 self._window_hide_requested = False
                 self.windowHideReady.emit()
             self._schedule_application_exit_poll()
+
+        @Slot()
+        def cancelPendingWindowHide(self) -> None:
+            self._window_hide_requested = False
 
         @Slot()
         def prepareForWindowHide(self) -> None:
@@ -4431,7 +4835,7 @@ def _load_qt_classes() -> dict:
             self._replace_voice_program_settings(saved_config.get("voice_program"))
             self._set_voice_program_settings_dirty(False)
             self._refresh_settings_dirty_state()
-            self._set_error_message("")
+            self._set_error_message("", self._VOICE_PAGE_INDEX)
             self._set_status_message(
                 "语音设置已自动保存。" + self._mapping_save_status_suffix(),
                 self._VOICE_PAGE_INDEX,
@@ -4455,7 +4859,7 @@ def _load_qt_classes() -> dict:
             self._set_voice_hotkey_busy(True)
             self._set_voice_hotkey_save_state("processing")
             self._set_status_message("正在同步语音快捷键…", self._VOICE_PAGE_INDEX)
-            self._set_error_message("")
+            self._set_error_message("", self._VOICE_PAGE_INDEX)
             trigger = self._voice_hotkey_trigger(provider_id)
             cancel_event = (
                 threading.Event()
@@ -4508,7 +4912,7 @@ def _load_qt_classes() -> dict:
             mode = key_mapping.VoiceTriggerMode.HOLD
             if not ok:
                 self._set_voice_hotkey_save_state("retry")
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     f"同步语音快捷键失败：{payload}",
                     self._VOICE_PAGE_INDEX,
@@ -4519,22 +4923,22 @@ def _load_qt_classes() -> dict:
             result = payload
             if not result.ok:
                 self._set_voice_hotkey_save_state("retry")
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 if result.hotkey and result.hotkey != previous:
                     self._set_voice_hotkey_text(mode, result.hotkey)
                     if self._persist_voice_settings(
                         hotkey_source=config.VOICE_HOTKEY_SOURCE_MANUAL
                     ):
-                        self._set_status_message("")
+                        self._set_status_message("", self._VOICE_PAGE_INDEX)
                         self._set_error_message(
                             result.message
                             + f" {product_identity.DISPLAY_NAME}已按语音程序当前值更新。",
                             self._VOICE_PAGE_INDEX,
                         )
                     else:
-                        adoption_error = self._error_message
+                        adoption_error = self._page_feedback[self._VOICE_PAGE_INDEX].error
                         self._set_voice_hotkey_text(mode, previous)
-                        self._set_status_message("")
+                        self._set_status_message("", self._VOICE_PAGE_INDEX)
                         self._set_error_message(
                             result.message
                             + f"；{adoption_error}"
@@ -4560,15 +4964,15 @@ def _load_qt_classes() -> dict:
                 self._finish_voice_hotkey_operation()
                 return
 
-            local_error = self._error_message
+            local_error = self._page_feedback[self._VOICE_PAGE_INDEX].error
             self._set_voice_hotkey_save_state("retry")
             self._set_voice_hotkey_text(mode, previous)
-            if self._voice_hotkey_trigger(provider_id) == "toggle" or provider_id in {
+            if result.code == "local_only" or self._voice_hotkey_trigger(provider_id) == "toggle" or provider_id in {
                 voice_program_manager.VOICE_PROGRAM_NONE,
                 voice_program_manager.VOICE_PROGRAM_CUSTOM,
                 voice_program_manager.VOICE_PROGRAM_WETYPE,
             }:
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(local_error, self._VOICE_PAGE_INDEX)
                 self._finish_voice_hotkey_operation()
                 return
@@ -4632,7 +5036,7 @@ def _load_qt_classes() -> dict:
                     message=f"恢复第三方快捷键失败：{payload}",
                 )
             if rollback.ok:
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     local_error + "；语音程序快捷键已恢复原值。",
                     self._VOICE_PAGE_INDEX,
@@ -4687,7 +5091,7 @@ def _load_qt_classes() -> dict:
             if observed:
                 self._set_voice_hotkey_text(mode, observed)
                 if self._persist_voice_settings():
-                    self._set_status_message("")
+                    self._set_status_message("", self._VOICE_PAGE_INDEX)
                     self._set_error_message(
                         local_error
                         + f"；语音程序未能恢复原值，{product_identity.DISPLAY_NAME}"
@@ -4696,9 +5100,9 @@ def _load_qt_classes() -> dict:
                     )
                     self._finish_voice_hotkey_operation()
                     return
-                reconciliation_error = self._error_message
+                reconciliation_error = self._page_feedback[self._VOICE_PAGE_INDEX].error
                 self._set_voice_hotkey_text(mode, previous)
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     local_error
                     + f"；第三方程序快捷键未能恢复：{rollback.message}"
@@ -4709,7 +5113,7 @@ def _load_qt_classes() -> dict:
                 )
                 self._finish_voice_hotkey_operation()
                 return
-            self._set_status_message("")
+            self._set_status_message("", self._VOICE_PAGE_INDEX)
             self._set_error_message(
                 local_error
                 + f"；第三方程序快捷键也未能恢复：{rollback.message}"
@@ -4786,7 +5190,7 @@ def _load_qt_classes() -> dict:
             else:
                 result = "检测到未知按键"
             if not stop_requested:
-                result += "；检测未停止，请点击“停止检测”"
+                result += "；检测未停止，请点击“停止测试”"
             elif not button_id:
                 detail_text = details.strip().rstrip("。")
                 if detail_text:
@@ -4825,35 +5229,10 @@ def _load_qt_classes() -> dict:
                 or self._input_operation_phase != "active"
             ):
                 return
-            if status in {"authorization_cancelled", "authorization_failed"}:
-                self._set_key_detection_text("按键授权未完成；请回设备页点击“重新授权”")
-            elif status == frida_compat.HidTapState.ATTACHED_WAITING_IO.value:
-                if self._key_detection_listener is not None:
-                    waiting_text = (
-                        "补充按键通道已连接；请按要检测的按键，常规按键也可继续检测"
-                    )
-                else:
-                    waiting_text = "补充按键通道已连接；请按要检测的按键"
-                self._set_key_detection_text(waiting_text)
-            elif status == frida_compat.HidTapState.READY.value:
-                if self._key_detection_listener is not None:
-                    ready_text = (
-                        "两条按键通道均已就绪；13 个已知按键均可检测，检测时不执行映射"
-                    )
-                else:
-                    ready_text = "补充按键通道已就绪；请按要检测的按键，检测时不执行映射"
-                self._set_key_detection_text(ready_text)
-            elif status in {
-                frida_compat.HidTapState.FAILED.value,
-                frida_compat.HidTapState.UNHEALTHY.value,
-            }:
-                detail_text = {
-                    "gadget_connection_closed": "连接已关闭",
-                }.get(detail, "")
-                suffix = f"（{detail_text}）" if detail_text else ""
-                self._set_key_detection_text(
-                    f"补充按键通道暂不可用{suffix}；返回键、音量键可能测不到，正在重连"
-                )
+            if status == "ready":
+                self._set_key_detection_text("增强按键已连接，请按要检测的按键")
+            elif status == "recovering":
+                self._set_key_detection_text("正在重新连接这只遥控器的增强按键")
 
         def _on_hotkey_capture_failed(self, payload: object) -> None:
             token, message = payload
@@ -4938,80 +5317,79 @@ def _load_qt_classes() -> dict:
             if self.configurationReadOnly:
                 return finish(False)
 
-            saved_voice_hotkeys = self._config.get("voice_hotkeys", {})
-            saved_hotkey = str(
-                saved_voice_hotkeys.get(
-                    key_mapping.VoiceTriggerMode.HOLD.value,
-                    self._config.get("voice_hotkey", ""),
-                )
-            )
-            saved_endpoint_name = str(
-                self._config.get("output_endpoint_name", "")
-            )
-            saved_endpoint_host_api = str(
-                self._config.get("output_endpoint_host_api", "")
-            )
-            saved_endpoint_display = (
-                settings_ui._endpoint_display(
-                    audio_output.AudioEndpoint(
-                        name=saved_endpoint_name,
-                        host_api=saved_endpoint_host_api,
+            new_bindings = replacement
+            if new_bindings is None:
+                saved_voice_hotkeys = self._config.get("voice_hotkeys", {})
+                saved_hotkey = str(
+                    saved_voice_hotkeys.get(
+                        key_mapping.VoiceTriggerMode.HOLD.value,
+                        self._config.get("voice_hotkey", ""),
                     )
                 )
-                if saved_endpoint_name
-                else ""
-            )
-            try:
-                _, new_bindings = settings_ui.build_save_model(
-                    button_display_map=self._model.to_display_map(),
-                    secondary_display_map=self._model.to_secondary_display_map(),
-                    display_note_map=self._model.to_display_note_map(),
-                    text_content_map=self._model.to_text_content_map(),
-                    program_path_map=self._model.to_program_path_map(),
-                    hotkey_text=saved_hotkey,
-                    trigger_mode=key_mapping.VoiceTriggerMode.HOLD,
-                    endpoint_display_text=saved_endpoint_display,
-                    base_config=self._config,
-                    base_bindings=self._bindings,
-                    selected_device_profile=str(
-                        self._config.get(
-                            "selected_device_profile",
-                            device_catalog.RC003_ID,
+                saved_endpoint_name = str(
+                    self._config.get("output_endpoint_name", "")
+                )
+                saved_endpoint_host_api = str(
+                    self._config.get("output_endpoint_host_api", "")
+                )
+                saved_endpoint_display = (
+                    settings_ui._endpoint_display(
+                        audio_output.AudioEndpoint(
+                            name=saved_endpoint_name,
+                            host_api=saved_endpoint_host_api,
                         )
-                    ),
-                    voice_hotkeys={
-                        key_mapping.VoiceTriggerMode.HOLD.value: saved_hotkey
-                    },
-                    validate_voice_hotkeys=False,
-                )
-            except settings_ui.SettingsValidationError as exc:
-                button_name = (
-                    "话筒键"
-                    if exc.button_id == "mic"
-                    else remote_layout.BUTTON_DISPLAY_NAMES.get(
-                        exc.button_id, exc.button_id
                     )
+                    if saved_endpoint_name
+                    else ""
                 )
-                title = f"「{button_name}」映射无效" if button_name else "语音热键无效"
-                self._set_error_message(
-                    f"{title}：{exc.message}",
-                    self._BUTTONS_PAGE_INDEX,
-                )
-                return finish(False)
+                try:
+                    _, new_bindings = settings_ui.build_save_model(
+                        button_display_map=self._model.to_display_map(),
+                        secondary_display_map=self._model.to_secondary_display_map(),
+                        display_note_map=self._model.to_display_note_map(),
+                        text_content_map=self._model.to_text_content_map(),
+                        text_input_mode_map=self._model.to_text_input_mode_map(),
+                        program_path_map=self._model.to_program_path_map(),
+                        hotkey_text=saved_hotkey,
+                        trigger_mode=key_mapping.VoiceTriggerMode.HOLD,
+                        endpoint_display_text=saved_endpoint_display,
+                        base_config=self._config,
+                        base_bindings=self._bindings,
+                        selected_device_profile=str(
+                            self._config.get(
+                                "selected_device_profile",
+                                device_catalog.RC003_ID,
+                            )
+                        ),
+                        voice_hotkeys={
+                            key_mapping.VoiceTriggerMode.HOLD.value: saved_hotkey
+                        },
+                        validate_voice_hotkeys=False,
+                    )
+                except settings_ui.SettingsValidationError as exc:
+                    button_name = (
+                        "话筒键"
+                        if exc.button_id == "mic"
+                        else remote_layout.BUTTON_DISPLAY_NAMES.get(
+                            exc.button_id, exc.button_id
+                        )
+                    )
+                    title = f"「{button_name}」映射无效" if button_name else "语音热键无效"
+                    self._set_error_message(
+                        f"{title}：{exc.message}",
+                        self._BUTTONS_PAGE_INDEX,
+                    )
+                    return finish(False)
 
-            if replacement is not None:
-                new_bindings = replacement
             config_path = config.config_path(self._config_root)
             bindings_path = config.key_bindings_path(self._config_root)
             try:
-                config.save_settings_pair(
+                saved_config, saved_bindings = config.save_settings_pair_and_load(
                     config_path,
                     dict(self._config),
                     bindings_path,
                     new_bindings,
                 )
-                saved_config = config.load_config(config_path)
-                saved_bindings = config.load_key_bindings(bindings_path)
             except Exception as exc:  # noqa: BLE001 - a Qt slot must not escape
                 self._set_error_message(
                     f"保存失败：{exc}",
@@ -5100,6 +5478,7 @@ def _load_qt_classes() -> dict:
                     secondary_display_map=self._model.to_secondary_display_map(),
                     display_note_map=self._model.to_display_note_map(),
                     text_content_map=self._model.to_text_content_map(),
+                    text_input_mode_map=self._model.to_text_input_mode_map(),
                     program_path_map=self._model.to_program_path_map(),
                     hotkey_text=(config.voice_hotkey_for_provider(self._config, self._voice_program_settings.get("provider"))
                                  if self._voice_hotkey_trigger() == "toggle" else self._voice_hotkeys[trigger_mode]),
@@ -5176,14 +5555,12 @@ def _load_qt_classes() -> dict:
                 config_path = config.config_path(self._config_root)
                 bindings_path = config.key_bindings_path(self._config_root)
                 try:
-                    config.save_settings_pair(
+                    saved_config, saved_bindings = config.save_settings_pair_and_load(
                         config_path,
                         new_config,
                         bindings_path,
                         new_bindings,
                     )
-                    saved_config = config.load_config(config_path)
-                    saved_bindings = config.load_key_bindings(bindings_path)
                 except Exception as exc:  # noqa: BLE001 - a Qt slot must not escape
                     self._set_error_message(
                         f"保存失败：{exc}",
@@ -5215,7 +5592,7 @@ def _load_qt_classes() -> dict:
                 self._set_settings_dirty(False)
                 self._set_mapping_dirty(False)
                 self._set_mapping_auto_save_retry_available(False)
-                self._set_error_message("")
+                self._set_error_message("", self._BUTTONS_PAGE_INDEX)
                 self._set_status_message(
                     (
                         "按键映射已自动保存。"
@@ -5232,7 +5609,7 @@ def _load_qt_classes() -> dict:
                 return persist_candidate()
 
             self._set_settings_save_busy(True)
-            self._set_error_message("")
+            self._set_error_message("", self._BUTTONS_PAGE_INDEX)
             self._set_status_message(
                 "正在检查语音输出端点…",
                 self._BUTTONS_PAGE_INDEX,
@@ -5244,7 +5621,7 @@ def _load_qt_classes() -> dict:
                 nonlocal settled, settled_result
                 self._set_settings_save_busy(False)
                 if not ok:
-                    self._set_status_message("")
+                    self._set_status_message("", self._BUTTONS_PAGE_INDEX)
                     self._set_error_message(
                         "保存失败："
                         + (message or "所选语音输出设备无法实际打开。"),
@@ -5252,7 +5629,7 @@ def _load_qt_classes() -> dict:
                     )
                     settled_result = finish(False)
                 elif self._settings_revision != save_revision:
-                    self._set_status_message("")
+                    self._set_status_message("", self._BUTTONS_PAGE_INDEX)
                     self._set_settings_dirty(True)
                     self._set_error_message(
                         "保存期间设置又发生了变化；为避免覆盖新修改，请重新保存。",
@@ -5289,7 +5666,7 @@ def _load_qt_classes() -> dict:
         def _set_hotkey_text(self, value: str) -> None:
             mode = self._TRIGGER_MODE_ORDER[self._trigger_mode_index]
             if self._set_voice_hotkey_text(mode, value):
-                self._mark_settings_dirty()
+                self._mark_settings_dirty(self._VOICE_PAGE_INDEX)
 
         hotkeyText = Property(str, _get_hotkey_text, _set_hotkey_text, notify=hotkeyTextChanged)
 
@@ -5456,7 +5833,7 @@ def _load_qt_classes() -> dict:
                 )
             elif read_result.code != "local_only":
                 self._set_voice_hotkey_save_state("retry")
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     read_result.message
                     + (
@@ -5472,7 +5849,7 @@ def _load_qt_classes() -> dict:
                     voice_program_manager.VOICE_PROGRAM_WETYPE,
                     voice_program_manager.VOICE_PROGRAM_CHATTERFLY,
                 ):
-                    self._set_error_message("")
+                    self._set_error_message("", self._VOICE_PAGE_INDEX)
                     self._set_status_message(read_result.message, self._VOICE_PAGE_INDEX)
             if provider_id in {voice_program_manager.VOICE_PROGRAM_WETYPE,
                                voice_program_manager.VOICE_PROGRAM_DOUBAO_IME}:
@@ -5483,7 +5860,7 @@ def _load_qt_classes() -> dict:
             if provider_id == voice_program_manager.VOICE_PROGRAM_SOGOU:
                 self._launch_voice_program(
                     feedback_page_index=self._VOICE_PAGE_INDEX,
-                    prior_error=(self._error_message
+                    prior_error=(self._page_feedback[self._VOICE_PAGE_INDEX].error
                                  if not read_result.ok and read_result.code != "local_only"
                                  else ""),
                 )
@@ -5505,7 +5882,7 @@ def _load_qt_classes() -> dict:
                 return
             revision = self._settings_revision
             cancel = threading.Event()
-            prior_status, prior_error = self._status_message, self._error_message
+            prior = self._page_feedback[self._VOICE_PAGE_INDEX]
             started = time.monotonic()
             logger = logging_setup.get_logger(self._config_root)
             logger.info("input profile selection provider=%s phase=starting", provider_id)
@@ -5522,14 +5899,14 @@ def _load_qt_classes() -> dict:
                     self._finish_voice_hotkey_operation()
                     return
                 self._finish_voice_hotkey_operation()
-                self._set_status_message(prior_status if ok else "", self._VOICE_PAGE_INDEX)
+                self._set_status_message(prior.status if ok else "", self._VOICE_PAGE_INDEX)
                 if not ok:
                     self._set_error_message(
                         "选择已保存，但系统输入法切换未完成；请稍后重试语音。",
                         self._VOICE_PAGE_INDEX,
                     )
-                elif prior_error:
-                    self._set_error_message(prior_error, self._VOICE_PAGE_INDEX)
+                elif prior.error:
+                    self._set_error_message(prior.error, self._VOICE_PAGE_INDEX)
 
             try:
                 operation = wetype_control_windows.begin_input_profile_selection(
@@ -5878,9 +6255,19 @@ def _load_qt_classes() -> dict:
             _button_receiver_usable,
             notify=trayStateChanged,
         )
+        bridgeButtonReceived = Property(
+            bool,
+            lambda self: self._bridge_button_received,
+            notify=bridgeInputStateChanged,
+        )
         voiceRuntimeState = Property(
             str,
             lambda self: self._voice_runtime_state,
+            notify=voiceRuntimeStatusChanged,
+        )
+        voiceRuntimeBusy = Property(
+            bool,
+            lambda self: self._voice_runtime_state in bridge_runtime_status.VOICE_RUNTIME_BUSY_STATES,
             notify=voiceRuntimeStatusChanged,
         )
         voiceRuntimeProvider = Property(
@@ -5893,6 +6280,11 @@ def _load_qt_classes() -> dict:
             bool,
             lambda self: self._bridge_restart_recommended,
             notify=bridgeRestartRecommendedChanged,
+        )
+        outputEndpointRestartRequired = Property(
+            bool,
+            lambda self: self._output_endpoint_restart_required,
+            notify=outputEndpointRestartRequiredChanged,
         )
         bridgeReconnectAvailable = Property(
             bool,
@@ -6044,12 +6436,12 @@ def _load_qt_classes() -> dict:
         launchStatusText = Property(str, _get_launch_status_text, notify=launchStatusTextChanged)
 
         def _get_status_message(self) -> str:
-            return self._status_message
+            return self._page_feedback[self._feedback_page_index].status
 
         statusMessage = Property(str, _get_status_message, notify=statusMessageChanged)
 
         def _get_error_message(self) -> str:
-            return self._error_message
+            return self._page_feedback[self._feedback_page_index].error
 
         errorMessage = Property(str, _get_error_message, notify=errorMessageChanged)
 
@@ -6093,7 +6485,7 @@ def _load_qt_classes() -> dict:
         def _set_active_page_index(self, value: int) -> None:
             value = max(
                 self._DEVICE_PAGE_INDEX,
-                min(self._VOICE_PAGE_INDEX, int(value)),
+                min(self._SUPPORT_PAGE_INDEX, int(value)),
             )
             if value == self._active_page_index:
                 return
@@ -6101,12 +6493,22 @@ def _load_qt_classes() -> dict:
                 self._wetype_hotkey_refresh_cancel.set()
             self._active_page_index = value
             self.activePageIndexChanged.emit()
+            self.currentPageFeedbackChanged.emit()
 
         activePageIndex = Property(
             int,
             _get_active_page_index,
             _set_active_page_index,
             notify=activePageIndexChanged,
+        )
+
+        currentPageStatusMessage = Property(
+            str, lambda self: self._page_feedback[self._active_page_index].status,
+            notify=currentPageFeedbackChanged,
+        )
+        currentPageErrorMessage = Property(
+            str, lambda self: self._page_feedback[self._active_page_index].error,
+            notify=currentPageFeedbackChanged,
         )
 
         def _get_feedback_page_index(self) -> int:
@@ -6293,7 +6695,7 @@ def _load_qt_classes() -> dict:
             self._selected_device_fallback_id = self._DEVICE_ORDER[value]
             self.selectedDeviceIndexChanged.emit()
             self.selectedDeviceChanged.emit()
-            self._mark_settings_dirty()
+            self._mark_settings_dirty(self._DEVICE_PAGE_INDEX)
 
         selectedDeviceIndex = Property(
             int,
@@ -6430,6 +6832,7 @@ def _load_qt_classes() -> dict:
         @Slot(str, str, str, result=str)
         @Slot(str, str, str, str, result=str)
         @Slot(str, str, str, str, str, result=str)
+        @Slot(str, str, str, str, str, str, result=str)
         def buttonActionValidationMessage(
             self,
             button_id: str,
@@ -6437,6 +6840,7 @@ def _load_qt_classes() -> dict:
             text: str,
             text_content: Optional[str] = None,
             program_path: Optional[str] = None,
+            text_input_mode: Optional[str] = None,
         ) -> str:
             return settings_ui.button_action_validation_message(
                 button_id,
@@ -6445,6 +6849,7 @@ def _load_qt_classes() -> dict:
                 base_bindings=self._bindings,
                 text_content=text_content,
                 program_path=program_path,
+                text_input_mode=text_input_mode,
             )
 
         def _get_secondary_action_options(self) -> List[str]:
@@ -6513,7 +6918,7 @@ def _load_qt_classes() -> dict:
                 or self._application_exit_intent.is_set()
             ):
                 return False
-            self._set_error_message("")
+            self._set_error_message("", self._BUTTONS_PAGE_INDEX)
             self._set_status_message(
                 "正在重新保存按键映射…",
                 self._BUTTONS_PAGE_INDEX,
@@ -6531,7 +6936,7 @@ def _load_qt_classes() -> dict:
             result = startup_windows.set_startup_enabled(enabled)
             if result.error:
                 self.desktopBehaviorChanged.emit()
-                self._set_status_message("")
+                self._set_status_message("", self._DESKTOP_BEHAVIOR_PAGE_INDEX)
                 self._set_error_message(
                     f"无法修改随 Windows 启动：{result.error}",
                     self._DESKTOP_BEHAVIOR_PAGE_INDEX,
@@ -6539,7 +6944,7 @@ def _load_qt_classes() -> dict:
                 return
             self._launch_at_login = result.enabled
             self.desktopBehaviorChanged.emit()
-            self._set_error_message("")
+            self._set_error_message("", self._DESKTOP_BEHAVIOR_PAGE_INDEX)
             self._set_status_message(
                 "已启用随 Windows 启动。"
                 if result.enabled
@@ -6570,17 +6975,17 @@ def _load_qt_classes() -> dict:
             if enabled == self._diagnostic_trace_enabled:
                 return
             if not self._persist_desktop_behavior(
-                "diagnostic_trace_enabled", enabled
+                "diagnostic_trace_enabled", enabled, page_index=self._SUPPORT_PAGE_INDEX
             ):
                 self.desktopBehaviorChanged.emit()
                 return
             self._diagnostic_trace_enabled = enabled
             self.desktopBehaviorChanged.emit()
             bridge_launcher.reload_in_process_bridge_settings()
-            self._set_error_message("")
+            self._set_error_message("", self._SUPPORT_PAGE_INDEX)
             self._set_status_message(
                 "已开启诊断日志。" if enabled else "已关闭诊断日志。",
-                self._DESKTOP_BEHAVIOR_PAGE_INDEX,
+                self._SUPPORT_PAGE_INDEX,
             )
 
         @Slot(int)
@@ -6679,7 +7084,7 @@ def _load_qt_classes() -> dict:
                 or self._mapping_auto_save_temporarily_blocked()
             ):
                 if time.monotonic() >= self._save_then_exit_deadline:
-                    self._set_status_message("")
+                    self._set_status_message("", self._BUTTONS_PAGE_INDEX)
                     self._set_error_message(
                         "保存并退出超时：后台设置仍在处理，请稍后重试。",
                         self._BUTTONS_PAGE_INDEX,
@@ -6967,7 +7372,7 @@ def _load_qt_classes() -> dict:
             if not self._record_hid_helper_setup_prompted():
                 return
             self._set_hid_helper_repair_busy(True)
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_status_message(
                 "请在 Windows 提示中确认管理员权限…",
                 self._DEVICE_PAGE_INDEX,
@@ -6987,7 +7392,7 @@ def _load_qt_classes() -> dict:
                 self._start_background_task(run, "remote-mic-hid-helper-repair")
             except RuntimeError as exc:
                 self._set_hid_helper_repair_busy(False)
-                self._set_status_message("")
+                self._set_status_message("", self._DEVICE_PAGE_INDEX)
                 self._set_error_message(str(exc), self._DEVICE_PAGE_INDEX)
 
         def _on_hid_helper_repair_ready(self, payload: object) -> None:
@@ -7007,7 +7412,7 @@ def _load_qt_classes() -> dict:
                 root=self._config_root,
             )
             if state.available:
-                self._set_error_message("")
+                self._set_error_message("", self._DEVICE_PAGE_INDEX)
                 if state.detail == "helper_cleanup_pending":
                     self._set_status_message(
                         "自定义按键映射可用，旧权限组件尚未清理，请重试。",
@@ -7029,7 +7434,7 @@ def _load_qt_classes() -> dict:
                     self.restartBridge()
                 return
 
-            self._set_status_message("")
+            self._set_status_message("", self._DEVICE_PAGE_INDEX)
             if state.detail == "uac_cancelled":
                 message = (
                     "未确认管理员权限。全部自定义按键映射已停用，"
@@ -7092,6 +7497,11 @@ def _load_qt_classes() -> dict:
         def removeHidHelper(self) -> None:
             if (
                 self._hid_helper_repair_busy
+                or self._xiaomi_driver_busy
+                or self._remote_selection_busy
+                or self._get_bridge_launch_busy()
+                or self._bridge_recovery_running
+                or self._bridge_reconnect_busy
                 or not self._hid_helper_portable_distribution
                 or not self._hid_helper_can_self_elevate
                 or not self._hid_helper_state.available
@@ -7103,7 +7513,7 @@ def _load_qt_classes() -> dict:
             ):
                 return
             self._set_hid_helper_repair_busy(True)
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_status_message(
                 "正在处理管理员按键组件…",
                 self._DEVICE_PAGE_INDEX,
@@ -7123,7 +7533,7 @@ def _load_qt_classes() -> dict:
                 self._start_background_task(run, "remote-mic-hid-helper-removal")
             except RuntimeError as exc:
                 self._set_hid_helper_repair_busy(False)
-                self._set_status_message("")
+                self._set_status_message("", self._DEVICE_PAGE_INDEX)
                 self._set_error_message(str(exc), self._DEVICE_PAGE_INDEX)
 
         def _on_hid_helper_removal_ready(self, payload: object) -> None:
@@ -7147,7 +7557,7 @@ def _load_qt_classes() -> dict:
                         False, "helper_manifest_missing"
                     )
                 )
-                self._set_error_message("")
+                self._set_error_message("", self._DEVICE_PAGE_INDEX)
                 self._set_status_message(
                     "管理员按键组件已移除。",
                     self._DEVICE_PAGE_INDEX,
@@ -7163,7 +7573,7 @@ def _load_qt_classes() -> dict:
                     self.restartBridge()
                 return
 
-            self._set_status_message("")
+            self._set_status_message("", self._DEVICE_PAGE_INDEX)
             if state.detail == "uac_cancelled":
                 message = "未确认管理员权限，管理员按键组件没有移除。"
             elif state.detail == "current_account_cannot_self_elevate":
@@ -7288,7 +7698,7 @@ def _load_qt_classes() -> dict:
                     self._background_shutdown_event,
                     self._application_exit_intent,
                 )
-                self._set_error_message("")
+                self._set_error_message("", self._VOICE_PAGE_INDEX)
                 self._set_status_message(
                     "正在打开微信设置并读取" + ("启动语音输入" if self._voice_hotkey_trigger() == "toggle"
                                                 else "按住说话") + "快捷键…", self._VOICE_PAGE_INDEX
@@ -7343,7 +7753,7 @@ def _load_qt_classes() -> dict:
                 self._wetype_hotkey_refresh_cancel is not None
                 and self._wetype_hotkey_refresh_cancel.is_set()
             ):
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     "微信快捷键刷新已取消或超时；已保留当前快捷键。", self._VOICE_PAGE_INDEX
                 )
@@ -7367,7 +7777,7 @@ def _load_qt_classes() -> dict:
                 self._set_voice_hotkey_save_state(
                     "saved" if current_validation.ok else "retry"
                 )
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     f"读取语音程序快捷键失败：{payload}；已保留当前快捷键。",
                     self._VOICE_PAGE_INDEX,
@@ -7376,7 +7786,7 @@ def _load_qt_classes() -> dict:
                 return
             result = payload
             if result.provider_id != self._voice_program_settings.get("provider"):
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     "语音程序已改变；本次刷新结果未保存。", self._VOICE_PAGE_INDEX
                 )
@@ -7390,7 +7800,7 @@ def _load_qt_classes() -> dict:
                 self._set_voice_hotkey_save_state(
                     "saved" if current_validation.ok else "retry"
                 )
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     result.message + " 已保留当前快捷键。",
                     self._VOICE_PAGE_INDEX,
@@ -7406,12 +7816,20 @@ def _load_qt_classes() -> dict:
             if not explicit and current_source == config.VOICE_HOTKEY_SOURCE_MANUAL:
                 self._finish_voice_hotkey_operation()
                 return
+            validation = voice_hotkey_sync_windows.validate_provider_hotkey(
+                result.provider_id, result.hotkey, for_execution=True)
+            if not validation.ok:
+                self._set_voice_hotkey_save_state("retry")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
+                self._set_error_message(validation.message, self._VOICE_PAGE_INDEX)
+                self._finish_voice_hotkey_operation()
+                return
             if (
                 result.hotkey == current
                 and current_source == config.VOICE_HOTKEY_SOURCE_AUTO
             ):
                 self._set_voice_hotkey_save_state("saved")
-                self._set_error_message("")
+                self._set_error_message("", self._VOICE_PAGE_INDEX)
                 self._set_status_message(result.message, self._VOICE_PAGE_INDEX)
                 self._finish_voice_hotkey_operation()
                 return
@@ -7453,7 +7871,7 @@ def _load_qt_classes() -> dict:
                 return
             settings_snapshot = dict(self._voice_program_settings)
             self._set_voice_hotkey_busy(True)
-            self._set_error_message("")
+            self._set_error_message("", feedback_page_index)
             self._set_status_message("正在启动语音程序…", feedback_page_index)
 
             def run() -> None:
@@ -7480,7 +7898,7 @@ def _load_qt_classes() -> dict:
             if self._application_exit_intent.is_set() or self._application_exit_requested:
                 return
             if result is None:
-                self._set_status_message("")
+                self._set_status_message("", feedback_page_index)
                 self._set_error_message(
                     prior_error + f"语音程序启动失败，请手动启动后再试；{product_identity.DISPLAY_NAME}和遥控器服务不受影响。",
                     feedback_page_index,
@@ -7494,7 +7912,7 @@ def _load_qt_classes() -> dict:
                 "launch_unconfirmed",
                 "restart_elevated_required",
             }:
-                self._set_status_message("")
+                self._set_status_message("", feedback_page_index)
                 self._set_error_message(prior_error + message, feedback_page_index)
             else:
                 self._set_error_message(prior_error, feedback_page_index)
@@ -7613,16 +8031,16 @@ def _load_qt_classes() -> dict:
                 logger.info("key detection start ignored: already_active")
                 return
             if self._get_input_capture_in_use():
-                blocked("input_capture_busy", "另一项按键操作尚未结束；结束后再检测真实按键")
+                blocked("input_capture_busy", "请先结束正在进行的按键操作，再测试遥控器按键。")
                 return
             if self._get_bridge_launch_busy():
                 blocked("service_starting",
-                    "遥控器服务正在启动；完成后再检测真实按键"
+                    "遥控器服务正在启动，请稍后再测试遥控器按键。"
                 )
                 return
             if _vb_cable_test_active_event.is_set():
                 blocked("audio_test_active",
-                    "声音通道测试正在运行；结束后再检测真实按键"
+                    "请先结束声音通道测试，再测试遥控器按键。"
                 )
                 return
             if not remote_selection.runtime_ready(self._selected_device_id()):
@@ -7651,10 +8069,9 @@ def _load_qt_classes() -> dict:
                     )
                     return
             logger.info("key detection start accepted: service_running=%s", bool(bridge_running))
-            self._set_error_message("")
-            self._set_key_detection_text(
-                "正在启动真实按键检测…"
-            )
+            self._set_error_message("", self._BUTTONS_PAGE_INDEX)
+            self._set_status_message("", self._BUTTONS_PAGE_INDEX)
+            self._set_key_detection_text("正在启动按键测试…")
             physical_bindings = dict(
                 self._bindings.get("physical_bindings", {})
             )
@@ -7683,16 +8100,7 @@ def _load_qt_classes() -> dict:
                 time.monotonic() - self._key_detection_started_at
                 >= self._KEY_DETECTION_TIMEOUT_SECONDS
             ):
-                if request is not None:
-                    timeout_text = (
-                        "未检测到按键；请确认遥控器已连接，"
-                        "再点击“检测真实按键”重试"
-                    )
-                else:
-                    timeout_text = (
-                        "未检测到按键；请确认遥控器已连接，"
-                        "再点击“检测真实按键”重试"
-                    )
+                timeout_text = "未检测到按键，请确认遥控器已连接，再点“测试遥控器按键”重试。"
                 self._key_detection_started_at = 0.0
                 self._key_detection_tap_usages.clear()
                 self._request_input_stop(
@@ -7712,8 +8120,13 @@ def _load_qt_classes() -> dict:
                         "谷歌遥控器接收已中断；恢复后请重新检测。")
 
         def _start_hotkey_capture(self, *, enforce_voice_provider: bool) -> bool:
+            # A new recorder can consume the current session's closing shortcut.
+            if self._bridge_running:
+                self._refresh_bridge_status()
+            if self.voiceRuntimeBusy:
+                self.hotkeyCaptureError.emit("请等本次录音结束后再录入快捷键。")
+                return False
             logger = logging_setup.get_logger(self._config_root)
-            provider_id = str(self._voice_program_settings.get("provider", ""))
             logger.info(
                 "settings hotkey capture: start requested kind=%s phase=%s "
                 "has_capture=%s key_detection=%s voice_busy=%s",
@@ -7947,7 +8360,8 @@ def _load_qt_classes() -> dict:
             if self.configurationReadOnly:
                 return
             if (
-                self._bridge_reconnect_busy
+                self._xiaomi_driver_busy
+                or self._bridge_reconnect_busy
                 or self._maintenance_exit_pending
                 or self._application_exit_requested
                 or self._application_exit_confirmed
@@ -7956,7 +8370,7 @@ def _load_qt_classes() -> dict:
                 return
             running = self._refresh_bridge_status()
             if self._bridge_connected:
-                self._set_error_message("")
+                self._set_error_message("", self._DEVICE_PAGE_INDEX)
                 return
             if running is False:
                 self._set_error_message(
@@ -7985,7 +8399,7 @@ def _load_qt_classes() -> dict:
                 return
             self._set_bridge_reconnect_busy(True)
             self._set_bridge_launch_phase("reconnecting")
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_launch_status(
                 f"服务运行中；正在立即连接{device_catalog.RC003_DISPLAY_NAME}…"
             )
@@ -8038,7 +8452,7 @@ def _load_qt_classes() -> dict:
             self._set_bridge_connected(False)
             self._set_bridge_input_states(None)
             self._bridge_status_missing_since = None
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_launch_status(
                 "检测到旧版或按键通道异常；正在正常停止服务并启动当前版本…"
                 if automatic
@@ -8242,7 +8656,7 @@ def _load_qt_classes() -> dict:
             self._set_bridge_reconnect_available(False)
             self._set_bridge_reconnect_busy(False)
             self._bridge_status_missing_since = None
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_bridge_launch_phase("starting")
             self._set_launch_status(
                 "正在按上次保存的设置启动遥控器服务…"
@@ -8338,7 +8752,7 @@ def _load_qt_classes() -> dict:
             )
             self._mark_mapping_dirty()
             self._set_mapping_auto_save_retry_available(False)
-            self._set_error_message("")
+            self._set_error_message("", self._BUTTONS_PAGE_INDEX)
             self._set_status_message(
                 "已恢复内置默认，正在自动保存按键映射…",
                 self._BUTTONS_PAGE_INDEX,
@@ -8349,22 +8763,37 @@ def _load_qt_classes() -> dict:
 
         def _refresh_mapping_presets(self) -> None:
             profile = self._selected_device_id()
-            entries = mapping_presets.PresetStore(self._config_root).view(
-                self._bindings, profile, applied_override=self._mapping_applied_overrides.get(profile))
-            self._mapping_preset_rows = [
-                {key: entry[key] for key in ("id", "name", "automatic", "applied")}
-                for entry in entries
-            ]
+            remote_key = self.activeRemoteKey
+            store = mapping_presets.PresetStore(self._config_root)
+            if self.configurationReadOnly:
+                self._mapping_preset_rows = [
+                    {"id": entry["id"], "name": f'{entry["name"]}（{device_catalog.profile_for(entry["profile"]).display_name}）',
+                     "automatic": False, "applied": False, "problem": entry.get("problem", "")}
+                    for entry in store.load()
+                ]
+            else:
+                entries = store.view(self._bindings, profile, remote_key=remote_key,
+                    applied_override=self._mapping_applied_overrides.get(remote_key or profile))
+                self._mapping_preset_rows = [
+                    {key: entry.get(key, "") for key in ("id", "name", "automatic", "applied", "problem")}
+                    for entry in entries
+                ]
             self.mappingPresetsChanged.emit()
 
         @Slot(str, str, str, result="QVariantMap")
         def mappingPresetAction(self, operation: str, identity: str, text: str) -> dict:
             """Modal UI operations use stable ids, never mutable row indices."""
             try:
-                if self.configurationReadOnly:
+                if self.configurationReadOnly and (operation not in {"refresh", "export"}
+                        or (operation == "export" and identity == mapping_presets.AUTO_ID)):
                     raise config.ConfigReadOnlyError(self._configuration_error)
-                if (self._mapping_auto_save_temporarily_blocked() or self._remote_selection_busy
-                        or self._get_input_capture_in_use() or self._application_exit_requested):
+                read_only_operation = operation == "refresh" or (
+                    operation == "export" and identity != mapping_presets.AUTO_ID
+                )
+                if self._application_exit_requested or (not read_only_operation and (
+                    self._mapping_auto_save_temporarily_blocked() or self._remote_selection_busy
+                    or self._get_input_capture_in_use()
+                )):
                     raise ValueError("正在处理设置或输入，请完成后重试。")
                 store = mapping_presets.PresetStore(self._config_root)
                 profile = self._selected_device_id()
@@ -8388,8 +8817,10 @@ def _load_qt_classes() -> dict:
                                  "mapping": mapping_presets.snapshot(self._bindings, profile)}
                     else:
                         entry = store.get(identity)
-                    if entry["profile"] != profile:
+                    if entry["profile"] != profile and not (operation == "export" and self.configurationReadOnly):
                         raise ValueError("所选配置与当前遥控器型号不符，请重新打开面板。")
+                    if operation in ("copy", "apply", "export") and entry.get("problem"):
+                        raise ValueError(entry["problem"])
                     if operation == "copy":
                         identity = store.create(text, profile, entry["mapping"])
                         message = "配置已复制。"
@@ -8401,19 +8832,23 @@ def _load_qt_classes() -> dict:
                         identity = ""
                         message = "保存的配置已删除，当前按键设置不变。"
                     elif operation == "apply":
-                        if self._mapping_dirty:
+                        if self._mapping_dirty and not self._mapping_legacy_only:
                             raise ValueError("当前映射尚未保存，请先完成自动保存或重试保存。")
                         bindings = mapping_presets.apply_to(self._bindings, entry, profile)
+                        self._set_error_message("", self._BUTTONS_PAGE_INDEX)
                         if not self._save_mapping(replacement=bindings):
-                            raise ValueError("未能确认配置保存成功，请检查按键页的保存提示并重试。")
+                            detail = self._page_feedback[self._BUTTONS_PAGE_INDEX].error
+                            raise ValueError(detail or "未能确认配置保存成功，请重试。")
                         message = "配置已应用；正在按住的按键结束后生效。"
+                        remote_key = self.activeRemoteKey
+                        marker_owner = remote_key or profile
                         try:
-                            store.mark_applied(profile, identity)
-                            self._mapping_applied_overrides.pop(profile, None)
+                            store.mark_applied(profile, identity, remote_key=remote_key)
+                            self._mapping_applied_overrides.pop(marker_owner, None)
                         except Exception:
                             # Applying the mapping already succeeded. A separate marker failure
                             # must not misreport it as an unapplied configuration.
-                            self._mapping_applied_overrides[profile] = identity
+                            self._mapping_applied_overrides[marker_owner] = identity
                             message += " 应用标记未能保存，重启后可能无法保留加粗提示。"
                     elif operation == "export":
                         url = QUrl(text)
@@ -8433,13 +8868,18 @@ def _load_qt_classes() -> dict:
                     return {"ok": True, "id": identity,
                             "message": message + " 列表未能刷新，请重新打开面板查看。"}
                 if not identity:
-                    identity = next(row["id"] for row in self._mapping_preset_rows if row["applied"])
+                    rows = self._mapping_preset_rows
+                    identity = next((row["id"] for row in rows if row["applied"]), rows[0]["id"] if rows else "")
                 return {"ok": True, "id": identity, "message": message}
             except Exception as exc:  # Qt slots must preserve UI state on bad files or disk errors.
+                if operation == "refresh" and self._mapping_preset_rows:
+                    self._mapping_preset_rows = []
+                    self.mappingPresetsChanged.emit()
                 # Imported values can appear in parser errors; keep the modal usable.
                 detail = str(exc)
                 message = detail if len(detail) <= 240 else detail[:240] + "…"
-                return {"ok": False, "id": identity, "message": message}
+                return {"ok": False, "id": identity, "message": message,
+                        "retryName": isinstance(exc, mapping_presets.PresetNameError)}
 
         @Slot()
         def restoreDefaults(self) -> None:
@@ -8467,7 +8907,7 @@ def _load_qt_classes() -> dict:
             self._replace_voice_program_settings({})
             self._set_voice_program_settings_dirty(True)
             self._mark_mapping_dirty()
-            self._set_error_message("")
+            self._set_error_message("", self._BUTTONS_PAGE_INDEX)
             self._set_status_message(
                 "已恢复默认显示，尚未保存。",
                 self._BUTTONS_PAGE_INDEX,
@@ -8492,16 +8932,24 @@ def _load_qt_classes() -> dict:
             if self._application_update_operation_blocked():
                 return False
             result = logging_setup.open_log_location(self._config_root)
-            self._set_error_message('')
+            self._set_error_message('', self._SUPPORT_PAGE_INDEX)
             if result.outcome is logging_setup.LogOpenOutcome.OPENED:
-                self._set_status_message('已打开日志文件夹。', self._DEVICE_PAGE_INDEX)
+                self._set_status_message('已打开日志文件夹。', self._SUPPORT_PAGE_INDEX)
                 return True
             if result.outcome is logging_setup.LogOpenOutcome.DIRECTORY_MISSING:
-                self._set_status_message('日志文件夹尚未生成。请先运行服务。', self._DEVICE_PAGE_INDEX)
+                self._set_status_message('日志文件夹尚未生成。请先运行服务。', self._SUPPORT_PAGE_INDEX)
             else:
-                self._set_status_message('')
-                self._set_error_message('无法打开日志文件夹，请稍后重试。', self._DEVICE_PAGE_INDEX)
+                self._set_status_message('', self._SUPPORT_PAGE_INDEX)
+                self._set_error_message('无法打开日志文件夹，请稍后重试。', self._SUPPORT_PAGE_INDEX)
             return False
+
+        @Slot(bool)
+        def reportSupportProjectOpened(self, opened: bool) -> None:
+            self._set_page_feedback(
+                self._SUPPORT_PAGE_INDEX,
+                status="已打开项目主页。" if opened else "",
+                error="" if opened else "无法打开项目主页，请检查系统默认浏览器后重试。",
+            )
 
         @Slot(str, result=bool)
         def exportLogs(self, selected_file: str) -> bool:
@@ -8511,13 +8959,13 @@ def _load_qt_classes() -> dict:
                 return False
             url = QUrl(selected_file)
             if not url.isLocalFile():
-                self._set_error_message('请选择一个 ZIP 文件保存位置。', self._DEVICE_PAGE_INDEX)
+                self._set_error_message('请选择一个 ZIP 文件保存位置。', self._SUPPORT_PAGE_INDEX)
                 return False
             destination = Path(url.toLocalFile())
             self._log_export_busy = True
             self.logExportBusyChanged.emit()
-            self._set_error_message('')
-            self._set_status_message('正在生成诊断报告…', self._DEVICE_PAGE_INDEX)
+            self._set_error_message('', self._SUPPORT_PAGE_INDEX)
+            self._set_status_message('正在生成诊断报告…', self._SUPPORT_PAGE_INDEX)
 
             def run() -> None:
                 try:
@@ -8550,10 +8998,9 @@ def _load_qt_classes() -> dict:
             else:
                 message = log_export.describe_result(result)
             if result.outcome in {'exported', 'cancelled'}:
-                self._set_status_message(message, self._DEVICE_PAGE_INDEX)
+                self._set_page_feedback(self._SUPPORT_PAGE_INDEX, status=message, error='')
             else:
-                self._set_status_message('')
-                self._set_error_message(message, self._DEVICE_PAGE_INDEX)
+                self._set_page_feedback(self._SUPPORT_PAGE_INDEX, status='', error=message)
 
         def _application_update_operation_blocked(self) -> bool:
             return bool(
@@ -8631,19 +9078,21 @@ def _load_qt_classes() -> dict:
             self._application_update_download_received = 0
             self._application_update_download_path = ""
             if not silent:
-                self._set_error_message("")
+                self._set_error_message("", self._DEVICE_PAGE_INDEX)
                 self._set_status_message(
                     "正在检查 GitHub 更新…", self._DEVICE_PAGE_INDEX
                 )
             self.applicationUpdateChanged.emit()
 
             def run() -> None:
+                check_catalog = False
                 try:
                     if silent and not application_update.claim_daily_update_check(
                         self._config_root / "updates"
                     ):
                         result = None
                     else:
+                        check_catalog = True
                         result = application_update.check_for_update(__version__)
                     payload = (True, result)
                 except application_update.ApplicationUpdateError as exc:
@@ -8658,6 +9107,8 @@ def _load_qt_classes() -> dict:
                 self._emit_background_result(
                     self._applicationUpdateCheckReady, payload
                 )
+                if check_catalog:
+                    self._wetype_catalog.refresh(self._background_shutdown_event)
 
             try:
                 self._start_background_task(run, "remote-mic-update-check")
@@ -8671,7 +9122,7 @@ def _load_qt_classes() -> dict:
                     return False
                 self._application_update_state = "check_error"
                 self._application_update_message = "无法启动更新检查后台任务。"
-                self._set_status_message("")
+                self._set_status_message("", self._DEVICE_PAGE_INDEX)
                 self._set_error_message(
                     self._application_update_message, self._DEVICE_PAGE_INDEX
                 )
@@ -8699,7 +9150,7 @@ def _load_qt_classes() -> dict:
                 self._application_update_available = False
                 self._application_update_state = "check_error"
                 self._application_update_message = str(value)
-                self._set_status_message("")
+                self._set_status_message("", self._DEVICE_PAGE_INDEX)
                 self._set_error_message(
                     f"检查更新失败：{value}", self._DEVICE_PAGE_INDEX
                 )
@@ -8711,7 +9162,7 @@ def _load_qt_classes() -> dict:
             result = value
             self._set_application_update_release(result.release)
             if not silent:
-                self._set_error_message("")
+                self._set_error_message("", self._DEVICE_PAGE_INDEX)
             if (
                 result.outcome
                 is application_update.UpdateCheckOutcome.UPDATE_AVAILABLE
@@ -8767,7 +9218,7 @@ def _load_qt_classes() -> dict:
             )
             self._application_update_download_received = 0
             self._application_update_download_path = ""
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_status_message(
                 self._application_update_message, self._DEVICE_PAGE_INDEX
             )
@@ -8825,7 +9276,7 @@ def _load_qt_classes() -> dict:
                 self._application_update_download_busy = False
                 self._application_update_state = "download_error"
                 self._application_update_message = "无法启动更新下载后台任务。"
-                self._set_status_message("")
+                self._set_status_message("", self._DEVICE_PAGE_INDEX)
                 self._set_error_message(
                     self._application_update_message, self._DEVICE_PAGE_INDEX
                 )
@@ -8859,14 +9310,14 @@ def _load_qt_classes() -> dict:
                 ):
                     self._application_update_state = "available"
                     self._application_update_message = "下载已取消，可以稍后重试。"
-                    self._set_error_message("")
+                    self._set_error_message("", self._DEVICE_PAGE_INDEX)
                     self._set_status_message(
                         self._application_update_message, self._DEVICE_PAGE_INDEX
                     )
                 else:
                     self._application_update_state = "download_error"
                     self._application_update_message = str(value)
-                    self._set_status_message("")
+                    self._set_status_message("", self._DEVICE_PAGE_INDEX)
                     self._set_error_message(
                         f"下载更新失败：{value}", self._DEVICE_PAGE_INDEX
                     )
@@ -8890,7 +9341,7 @@ def _load_qt_classes() -> dict:
                     "便携版已保存到桌面并通过校验。请先完全退出当前版本，再解压到"
                     "新的文件夹使用；程序不会覆盖现有目录。"
                 )
-            self._set_error_message("")
+            self._set_error_message("", self._DEVICE_PAGE_INDEX)
             self._set_status_message(
                 "更新包已保存到桌面并通过校验。", self._DEVICE_PAGE_INDEX
             )
@@ -8930,7 +9381,7 @@ def _load_qt_classes() -> dict:
                 )
                 self._application_update_download_received = 0
                 self._application_update_download_path = ""
-                self._set_status_message("")
+                self._set_status_message("", self._DEVICE_PAGE_INDEX)
                 self._set_error_message(
                     self._application_update_message, self._DEVICE_PAGE_INDEX
                 )
@@ -8950,10 +9401,10 @@ def _load_qt_classes() -> dict:
 
         def _report_external_target(self, result, page_index: int) -> None:
             if result.outcome is shell_targets.ExternalTargetOutcome.OPENED:
-                self._set_error_message("")
+                self._set_error_message("", page_index)
                 self._set_status_message(f"已打开：{result.target}", page_index)
             else:
-                self._set_status_message("")
+                self._set_status_message("", page_index)
                 self._set_error_message(
                     f"无法打开 {result.target}（{result.error}）",
                     page_index,
@@ -8984,7 +9435,7 @@ def _load_qt_classes() -> dict:
                     )
                 )
             except Exception as exc:  # noqa: BLE001 - Qt slot must not escape
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 self._set_error_message(
                     f"无法查找语音程序设置入口（{exc}）",
                     self._VOICE_PAGE_INDEX,
@@ -8995,13 +9446,13 @@ def _load_qt_classes() -> dict:
                     target.provider_id
                     == voice_program_manager.VOICE_PROGRAM_SOGOU
                 ):
-                    self._set_error_message("")
+                    self._set_error_message("", self._VOICE_PAGE_INDEX)
                     self._set_status_message(
                         "未安装搜狗语音，请在搜狗输入法 AI 工具箱中手动安装。",
                         self._VOICE_PAGE_INDEX,
                     )
                     return
-                self._set_status_message("")
+                self._set_status_message("", self._VOICE_PAGE_INDEX)
                 message = (
                     "未找到微信输入法设置程序。"
                     if target.provider_id
@@ -9019,7 +9470,7 @@ def _load_qt_classes() -> dict:
 
             success_message = f"已打开{target.display_name}设置。"
             if target.kind == "sogou_manual":
-                self._set_error_message("")
+                self._set_error_message("", self._VOICE_PAGE_INDEX)
                 self._set_status_message(
                     "请在任务栏通知区域（必要时先展开隐藏图标）右键搜狗语音图标，选择“设置”。",
                     self._VOICE_PAGE_INDEX,
@@ -9032,7 +9483,7 @@ def _load_qt_classes() -> dict:
                         target.arguments,
                     )
                 except Exception as exc:  # noqa: BLE001 - Qt slot must not escape
-                    self._set_status_message("")
+                    self._set_status_message("", self._VOICE_PAGE_INDEX)
                     self._set_error_message(
                         f"无法打开搜狗输入法 AI 工具箱（{exc}）",
                         self._VOICE_PAGE_INDEX,
@@ -9044,7 +9495,7 @@ def _load_qt_classes() -> dict:
             elif target.kind == "uri":
                 result = shell_targets.open_external_target(target.target)
                 if result.outcome is not shell_targets.ExternalTargetOutcome.OPENED:
-                    self._set_status_message("")
+                    self._set_status_message("", self._VOICE_PAGE_INDEX)
                     self._set_error_message(
                         f"无法打开{target.display_name}设置（{result.error}）",
                         self._VOICE_PAGE_INDEX,
@@ -9057,14 +9508,14 @@ def _load_qt_classes() -> dict:
                         target.arguments,
                     )
                 except Exception as exc:  # noqa: BLE001 - Qt slot must not escape
-                    self._set_status_message("")
+                    self._set_status_message("", self._VOICE_PAGE_INDEX)
                     self._set_error_message(
                         f"无法打开{target.display_name}设置（{exc}）",
                         self._VOICE_PAGE_INDEX,
                     )
                     return
 
-            self._set_error_message("")
+            self._set_error_message("", self._VOICE_PAGE_INDEX)
             self._set_status_message(
                 success_message,
                 self._VOICE_PAGE_INDEX,
@@ -9105,6 +9556,7 @@ def _load_qt_classes() -> dict:
                 return False
             if (
                 _vb_cable_test_active_event.is_set()
+                or self._xiaomi_driver_busy
                 or self._voice_hotkey_busy
                 or self._settings_save_busy
                 or self._get_bridge_launch_busy()
@@ -9125,11 +9577,6 @@ def _load_qt_classes() -> dict:
                 str(self._config.get("output_endpoint_host_api", "")),
             )
             requested = (str(name), str(host_api))
-            if requested == current:
-                if completion is not None:
-                    completion(True, "")
-                return True
-
             settled = False
             settled_result = False
 
@@ -9142,7 +9589,7 @@ def _load_qt_classes() -> dict:
                 ):
                     ok = False
                     message = "程序正在退出，未保存输出端点。"
-                if ok:
+                if ok and requested != current:
                     new_config = dict(self._config)
                     new_config["output_endpoint_name"] = requested[0]
                     new_config["output_endpoint_host_api"] = requested[1]
@@ -9186,7 +9633,7 @@ def _load_qt_classes() -> dict:
                 return False
 
             endpoint = self._endpoint_values[index]
-            self._set_error_message("")
+            self._set_error_message("", self._VOICE_PAGE_INDEX)
             self._set_status_message(
                 "正在检查输出端点…",
                 self._VOICE_PAGE_INDEX,
@@ -9194,7 +9641,7 @@ def _load_qt_classes() -> dict:
 
             def finished(ok: bool, message: str) -> None:
                 if not ok:
-                    self._set_status_message("")
+                    self._set_status_message("", self._VOICE_PAGE_INDEX)
                     self._set_error_message(
                         "输出端点保存失败："
                         + (message or "所选设备无法打开或设置无法写入。"),
@@ -9202,7 +9649,7 @@ def _load_qt_classes() -> dict:
                     )
                     self.selectedEndpointIndexChanged.emit()
                     return
-                self._set_error_message("")
+                self._set_error_message("", self._VOICE_PAGE_INDEX)
                 self._set_status_message(
                     "输出端点已自动保存；重启遥控器服务后生效。"
                     + self._mapping_save_status_suffix(),
@@ -9252,6 +9699,7 @@ def _load_qt_classes() -> dict:
         _diagnosticsReady = Signal(object)
         _vbCableTestReady = Signal(object)
         _detectedEndpointReady = Signal(object)
+        _AUDIO_CHECK_IDS = frozenset(("vb_cable_endpoints", "output_endpoint"))
 
         def __init__(
             self,
@@ -9266,6 +9714,7 @@ def _load_qt_classes() -> dict:
             self._config_root = config_root
             self._is_refreshing = False
             self._check_rows: List[dict] = []
+            self._last_device_audio_checks: List[dict] = []
             self._diagnostics_error_message = ""
             self._driver_status_message = ""
             self._driver_info_message = ""
@@ -9274,9 +9723,11 @@ def _load_qt_classes() -> dict:
             self._vb_cable_test_running = False
             self._vb_cable_test_status = "idle"
             self._vb_cable_test_message = ""
+            self._vb_cable_test_endpoint: tuple[str, str] | None = None
             self._vb_cable_bridge_recovery_needed = False
             self._bridge_diagnostics_refresh_pending = False
             self._endpoint_diagnostics_refresh_pending = False
+            self._last_remote_selection = self._settings_controller.activeRemoteKey
             self._last_bridge_connected = bool(
                 self._settings_controller.bridgeConnected
             )
@@ -9319,13 +9770,15 @@ def _load_qt_classes() -> dict:
             if self._settings_controller.remoteSelectionBusy:
                 return
             current = self._settings_controller.activeRemoteKey
-            if current == getattr(self, "_last_remote_selection", None):
+            if current == self._last_remote_selection:
                 return
             self._last_remote_selection = current
+            self._invalidate_remote_check_results()
+            self.refreshDiagnostics()
+
+        def _invalidate_remote_check_results(self) -> None:
             self._check_rows = []
             self.checkResultsChanged.emit()
-            if not self._settings_controller.remoteSelectionBusy:
-                self.refreshDiagnostics()
 
         def _set_driver_status(self, text: str) -> None:
             """Genuine, completed success only (e.g. an endpoint was
@@ -9400,9 +9853,15 @@ def _load_qt_classes() -> dict:
             self.vbCableBridgeRecoveryChanged.emit()
 
         def _invalidate_vb_cable_test_result(self) -> None:
-            if self._vb_cable_test_running:
+            if self._vb_cable_test_running or self._vb_cable_test_endpoint is None:
                 return
-            if self._vb_cable_test_status != "idle" or self._vb_cable_test_message:
+            settings = self._settings_controller._config
+            endpoint = (
+                settings.get("output_endpoint_name", ""),
+                settings.get("output_endpoint_host_api", ""),
+            )
+            if endpoint != self._vb_cable_test_endpoint:
+                self._vb_cable_test_endpoint = None
                 self._set_vb_cable_test_state("idle", "", running=False)
 
         def _on_bridge_connected_changed(self) -> None:
@@ -9474,16 +9933,14 @@ def _load_qt_classes() -> dict:
             XRBM-031 RETRY 1 item 2: a ``None`` report must never leave the
             PREVIOUS run's rows on screen looking current - stale green/red
             rows next to a page that silently failed to refresh would be
-            actively misleading. The rows are cleared and a page-level
-            error is shown instead, prominently, not only as a driver-card
-            message below the fold.
+            actively misleading. Clear current results. The device page can
+            explicitly label its last audio result alongside the failure.
             """
 
             if (getattr(self, "_diagnostics_selected_remote", self._settings_controller.activeRemoteKey)
                     != self._settings_controller.activeRemoteKey):
-                self._check_rows = []
                 self._is_refreshing = False
-                self.checkResultsChanged.emit()
+                self._invalidate_remote_check_results()
                 self.isRefreshingChanged.emit()
                 QTimer.singleShot(0, self.refreshDiagnostics)
                 return
@@ -9492,10 +9949,13 @@ def _load_qt_classes() -> dict:
                     self._check_rows = [
                         _diagnostics_check_to_row(c) for c in report.checks
                     ]
+                    self._last_device_audio_checks = [
+                        row for row in self._check_rows if row["checkId"] in self._AUDIO_CHECK_IDS
+                    ]
                     self._diagnostics_error_message = ""
                 else:
                     self._check_rows = []
-                    self._diagnostics_error_message = "检测失败；请重新检测"
+                    self._diagnostics_error_message = "检查失败，请点「重新检查」。"
             self._is_refreshing = False
             self.checkResultsChanged.emit()
             self.diagnosticsErrorMessageChanged.emit()
@@ -9611,6 +10071,10 @@ def _load_qt_classes() -> dict:
             return list(self._check_rows)
 
         checkResults = Property(list, _get_check_results, notify=checkResultsChanged)
+
+        @Property(list, notify=checkResultsChanged)
+        def lastDeviceAudioChecks(self) -> List[dict]:
+            return list(self._last_device_audio_checks)
 
         def _get_is_refreshing(self) -> bool:
             return self._is_refreshing
@@ -9731,13 +10195,15 @@ def _load_qt_classes() -> dict:
                 return
             if _diagnostics_shutdown_event.is_set():
                 return
-            self._invalidate_vb_cable_test_result()
-            self._is_refreshing = True
-            self.isRefreshingChanged.emit()
-            saved_name, saved_host_api = self._saved_output_endpoint()
-
             selected_remote = self._settings_controller.activeRemoteKey
             self._diagnostics_selected_remote = selected_remote
+            try:
+                saved_name, saved_host_api = self._saved_output_endpoint()
+            except Exception:  # The settings file can become unreadable after the window opens.
+                self._on_diagnostics_ready(None)
+                return
+            self._is_refreshing = True
+            self.isRefreshingChanged.emit()
 
             def _run_in_background() -> None:
                 try:
@@ -9779,7 +10245,11 @@ def _load_qt_classes() -> dict:
 
             thread = threading.Thread(target=_run_in_background, daemon=True)
             _remember_diagnostics_thread(thread)
-            thread.start()
+            try:
+                thread.start()
+            except Exception:
+                _forget_diagnostics_thread(thread)
+                self._on_diagnostics_ready(None)
 
         @Slot()
         def testVbCableChannel(self) -> None:
@@ -9795,6 +10265,9 @@ def _load_qt_classes() -> dict:
 
         def _start_vb_cable_test(self, *, allow_bridge_restart: bool) -> None:
 
+            if self._settings_controller.xiaomiButtonDriverBusy:
+                self._set_vb_cable_test_state("fail", "请等待小米按键驱动切换完成。", running=False)
+                return
             if self._settings_controller.configurationReadOnly:
                 self._set_vb_cable_test_state(
                     "fail", "配置读取异常，本次未启动声音通道测试。", running=False,
@@ -9867,7 +10340,14 @@ def _load_qt_classes() -> dict:
                     )
                     return
 
-            saved_name, saved_host_api = self._saved_output_endpoint()
+            try:
+                saved_name, saved_host_api = self._saved_output_endpoint()
+            except Exception:
+                self._set_vb_cable_test_state(
+                    "fail", "无法读取输出端点设置，请重试。", running=False,
+                )
+                return
+            self._vb_cable_test_endpoint = (saved_name, saved_host_api)
             self._log_sound_channel_diagnostic(
                 "phase=start bridge_was_running=%s restore_requested=%s",
                 bool(bridge_running), bool(bridge_running and allow_bridge_restart),
@@ -9993,6 +10473,7 @@ def _load_qt_classes() -> dict:
 
             if (
                 self._vb_cable_test_running
+                or self._settings_controller.xiaomiButtonDriverBusy
                 or self._driver_action_running
                 or self._settings_controller._settings_save_busy
                 or self._settings_controller._endpoint_preflight_busy
@@ -10198,6 +10679,7 @@ def run_settings_window(
     _connect_application_exit(app, controller)
 
     root_window = None
+    display_recovery = None
 
     def update_application_icon() -> None:
         path = resources.find_app_icon(controller._tray_icon_state())
@@ -10281,6 +10763,9 @@ def run_settings_window(
             root_window,
             hwnd=settings_window_hwnd,
         )
+        display_recovery = window_chrome_windows.watch_settings_display(
+            app, root_window, settings_window_hwnd
+        )
 
         if (
             sys.platform == "win32"
@@ -10304,6 +10789,11 @@ def run_settings_window(
 
         return app.exec()
     finally:
+        try:
+            if display_recovery is not None:
+                display_recovery.close()
+        except (RuntimeError, OSError):
+            pass
         try:
             single_instance.release_settings_window_restore_event(
                 controller._settings_window_hwnd

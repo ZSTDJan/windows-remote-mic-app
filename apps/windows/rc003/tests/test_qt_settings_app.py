@@ -28,6 +28,7 @@ import tempfile
 import threading
 import time
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -424,6 +425,10 @@ class ButtonMappingModelTests(unittest.TestCase):
 @unittest.skipUnless(_HAS_PYSIDE6, _SKIP_REASON)
 class SettingsControllerTests(unittest.TestCase):
     def setUp(self):
+        fetch_catalog = mock.patch.object(application_update, "fetch_compatibility_catalog",
+                                           side_effect=application_update.ApplicationUpdateError("offline", "offline"))
+        self.catalog_fetch = fetch_catalog.start()
+        self.addCleanup(fetch_catalog.stop)
         profile_patch = mock.patch.object(
             qt_settings_app.wetype_control_windows, "begin_input_profile_selection",
             return_value=mock.Mock(result=mock.Mock(return_value=False)),
@@ -650,7 +655,7 @@ class SettingsControllerTests(unittest.TestCase):
         controller, _model = self._make_controller()
         self.assertFalse(controller.launchAtLogin)
         self.assertFalse(controller.launchBridgeOnAppStart)
-        self.assertFalse(controller.diagnosticTraceEnabled)
+        self.assertTrue(controller.diagnosticTraceEnabled)
         self.assertEqual(controller.closeBehavior, "hide_to_tray")
         self.assertEqual(controller.applicationVersion, qt_settings_app.__version__)
         self.assertEqual(
@@ -694,7 +699,7 @@ class SettingsControllerTests(unittest.TestCase):
             controller.trayIconSource.endswith("remote-mic-connected.svg")
         )
         self.assertIn(device_catalog.RC003_DISPLAY_NAME, controller.trayTooltip)
-        self.assertIn("正常", controller.trayTooltip)
+        self.assertIn("按键接收已就绪", controller.trayTooltip)
 
         controller._set_bridge_connected(False)
         self.assertTrue(controller.buttonReceiverUsable)
@@ -734,17 +739,16 @@ class SettingsControllerTests(unittest.TestCase):
         controller.remoteSelectionChanged.emit()
         controller._set_bridge_running(True)
         controller._set_bridge_connected(True)
-        controller._set_bridge_input_states(
-            bridge_runtime_status.BridgeRuntimeStatus(
-                schema=bridge_runtime_status.SCHEMA_VERSION,
-                state=bridge_runtime_status.BridgeConnectionState.CONNECTED,
-                pid=os.getpid(),
-                updated_at=time.time(),
-                raw_input_state="chromecast_ready",
-                hid_tap_state="failed",
-                voice_key_physicalizer_state="failed",
-            )
+        status = dict(
+            schema=bridge_runtime_status.SCHEMA_VERSION,
+            state=bridge_runtime_status.BridgeConnectionState.CONNECTED,
+            pid=os.getpid(),
+            updated_at=time.time(),
+            raw_input_state="chromecast_ready",
+            hid_tap_state="failed",
+            voice_key_physicalizer_state="failed",
         )
+        controller._set_bridge_input_states(bridge_runtime_status.BridgeRuntimeStatus(**status))
 
         self.assertTrue(controller.buttonReceiverUsable)
         self.assertTrue(
@@ -752,6 +756,15 @@ class SettingsControllerTests(unittest.TestCase):
         )
         self.assertIn("谷歌 Chromecast 遥控器", controller.trayTooltip)
         self.assertNotIn(device_catalog.RC003_DISPLAY_NAME, controller.trayTooltip)
+        self.assertFalse(controller.bridgeButtonReceived)
+        self.assertIn("按键接收已就绪", controller.trayTooltip)
+        controller._set_bridge_input_states(
+            bridge_runtime_status.BridgeRuntimeStatus(**status, last_button_at=time.time())
+        )
+        self.assertTrue(controller.bridgeButtonReceived)
+        self.assertIn("已收到按键", controller.trayTooltip)
+        controller._set_bridge_input_states(None)
+        self.assertFalse(controller.bridgeButtonReceived)
 
     def test_remote_battery_exposes_valid_level_and_clears_when_status_disappears(self):
         controller, _model = self._make_controller()
@@ -1635,12 +1648,14 @@ class SettingsControllerTests(unittest.TestCase):
             "reload_in_process_bridge_settings",
             return_value=True,
         ) as reload_settings:
-            controller.setDiagnosticTraceEnabled(True)
+            controller.setDiagnosticTraceEnabled(False)
         controller.setCloseBehaviorIndex(1)
 
         saved = config.load_config(config.config_path(Path(self._tmpdir.name) / "RemoteMic" / "RC003"))
         self.assertTrue(saved["launch_bridge_on_app_start"])
-        self.assertTrue(saved["diagnostic_trace_enabled"])
+        self.assertFalse(saved["diagnostic_trace_enabled"])
+        reopened, _model = self._make_controller()
+        self.assertFalse(reopened.diagnosticTraceEnabled)
         self.assertEqual(saved["close_behavior"], "quit")
         reload_settings.assert_called_once_with()
 
@@ -4946,6 +4961,51 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(controller.voiceKeyPhysicalizerState, "ready")
         self.assertFalse(controller.bridgeRestartRecommended)
 
+    def test_bridge_confirms_a_missing_status_before_clearing_the_connection(self):
+        controller, _ = self._make_controller(selected_remote=True)
+        bridge_runtime_status.publish_status(
+            config.config_root(),
+            bridge_runtime_status.BridgeConnectionState.CONNECTED,
+            pid=4321,
+            identity=bridge_runtime_status.current_runtime_identity(qt_settings_app.__version__),
+            raw_input_state="ready",
+            hid_tap_state=frida_compat.HidTapState.READY.value,
+            voice_key_physicalizer_state="ready",
+            complete_button_received=True,
+        )
+        status = bridge_runtime_status.read_status(config.config_root())
+        self.assertIsNotNone(status)
+        replacement = replace(status, pid=4322, complete_button_received=False)
+        disconnected = replace(replacement, state=bridge_runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE)
+        connected_changes = []
+        controller.bridgeConnectedChanged.connect(lambda: connected_changes.append(controller.bridgeConnected))
+
+        with mock.patch.object(single_instance, "bridge_instance_running", return_value=True), mock.patch.object(
+            bridge_runtime_status, "read_status",
+            side_effect=[status, None, status, None, replacement, disconnected, status, None, None],
+        ):
+            controller.refreshBridgeState()
+            controller.refreshBridgeState()
+            self.assertTrue(controller.bridgeConnected)
+            self.assertEqual(controller.deviceButtonReceiptState, "received")
+            controller.refreshBridgeState()
+            self.assertEqual(connected_changes, [True])
+
+            controller.refreshBridgeState()
+            controller.refreshBridgeState()
+            self.assertTrue(controller.bridgeConnected)
+            self.assertEqual(controller.deviceButtonReceiptState, "")
+            self.assertEqual(connected_changes, [True, False, True])
+
+            controller.refreshBridgeState()
+            self.assertFalse(controller.bridgeConnected)
+            controller.refreshBridgeState()
+            controller.refreshBridgeState()
+            self.assertTrue(controller.bridgeConnected)
+            controller.refreshBridgeState()
+            self.assertFalse(controller.bridgeConnected)
+            self.assertEqual(controller.deviceButtonReceiptState, "")
+
     def test_missing_bridge_status_requires_restart_after_the_bounded_wait(self):
         self._bridge_status_patch.stop()
         self._bridge_status_patch = mock.patch.object(
@@ -5711,6 +5771,31 @@ class SettingsControllerTests(unittest.TestCase):
         ):
             controller.openMicrophonePrivacySettings()
         self.assertEqual(controller.feedbackPageIndex, 2)
+
+    def test_background_results_and_clears_keep_each_pages_feedback(self):
+        controller, _ = self._make_controller()
+        controller._set_error_message("设备错误", controller._DEVICE_PAGE_INDEX)
+        controller._set_status_message("按键设置已保存", controller._BUTTONS_PAGE_INDEX)
+        controller._set_error_message("语音错误", controller._VOICE_PAGE_INDEX)
+        controller.activePageIndex = controller._VOICE_PAGE_INDEX
+        controller.reportSupportProjectOpened(False)
+        self.assertEqual(controller.currentPageErrorMessage, "语音错误")
+        result = qt_settings_app.log_export.ExportResult("exported", Path(self._tmpdir.name) / "logs.zip", 1)
+        controller._on_log_export_ready(result)
+        for page, status, error in (
+            (controller._DEVICE_PAGE_INDEX, "", "设备错误"),
+            (controller._BUTTONS_PAGE_INDEX, "按键设置已保存", ""),
+            (controller._VOICE_PAGE_INDEX, "", "语音错误"),
+            (controller._SUPPORT_PAGE_INDEX, "已导出诊断报告", ""),
+        ):
+            with self.subTest(page=page):
+                controller.activePageIndex = page
+                self.assertEqual(controller.currentPageStatusMessage.split("：")[0], status)
+                self.assertEqual(controller.currentPageErrorMessage, error)
+        controller._set_status_message("", controller._BUTTONS_PAGE_INDEX)
+        self.assertIn("已导出诊断报告", controller.currentPageStatusMessage)
+        controller.activePageIndex = controller._BUTTONS_PAGE_INDEX
+        self.assertEqual(controller.currentPageStatusMessage, "")
 
     def test_output_endpoint_selection_auto_saves_without_mapping_changes(self):
         endpoints = [
@@ -6860,6 +6945,9 @@ class SettingsControllerTests(unittest.TestCase):
                 self.stop_calls = 0
                 listeners.append(self)
 
+            def set_physical_bindings(self, bindings):
+                self.bindings = bindings
+
             def start(self, device_path):
                 self.started_with = device_path
 
@@ -6878,9 +6966,10 @@ class SettingsControllerTests(unittest.TestCase):
             qt_settings_app.raw_input_windows,
             "RawInputButtonListener",
             FakeListener,
-        ):
+        ), mock.patch("ovb_rc003.xiaomi_input_recovery_windows.enhanced_keys_bound", return_value=False), mock.patch.object(qt_settings_app.frida_compat, "RC003HidReportTap") as legacy:
             controller.startKeyDetection()
 
+        legacy.assert_not_called()
         self.assertTrue(controller.keyDetectionActive)
         controller._background_task_runner = None
         try:
@@ -6908,161 +6997,30 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertIn("电源键", controller.keyDetectionText)
         self.assertIn("修改完成后会自动保存", controller.keyDetectionText)
 
-    def test_real_key_detection_failure_is_reported_in_the_ui(self):
+    def test_system_key_detection_failure_does_not_start_another_receiver(self):
         controller, _ = self._make_controller(selected_remote=True)
-        class UnavailableTap:
-            status = frida_compat.HidTapState.UNAVAILABLE.value
-
-            def __init__(self, _report_handler, *, status_handler, selected_key):
-                self.status_handler = status_handler
-
-            def start(self):
-                return False
-
-        with mock.patch.object(
-            qt_settings_app.raw_input_windows,
-            "enumerate_matching_device_paths",
-            side_effect=RuntimeError("Raw Input unavailable"),
-        ), mock.patch.object(
-            qt_settings_app.frida_compat,
-            "RC003HidReportTap",
-            UnavailableTap,
-        ):
+        with mock.patch("ovb_rc003.xiaomi_input_recovery_windows.enhanced_keys_bound", return_value=False), \
+             mock.patch.object(qt_settings_app.raw_input_windows, "enumerate_matching_device_paths",
+                               side_effect=RuntimeError("unavailable")), \
+             mock.patch.object(qt_settings_app.frida_compat, "RC003HidReportTap") as legacy:
             controller.startKeyDetection()
         self.assertFalse(controller.keyDetectionActive)
         self.assertIn("Windows 按键通道启动失败", controller.keyDetectionText)
-        self.assertIn("补充按键通道启动失败", controller.keyDetectionText)
-        self.assertNotIn("Raw Input", controller.keyDetectionText)
-        self.assertNotIn("HID tap", controller.keyDetectionText)
+        legacy.assert_not_called()
 
-    def test_closed_supplemental_key_channel_explains_temporary_limit(self):
-        controller, _ = self._make_controller()
-        controller._key_detection_active = True
-        controller._set_input_operation_state("key_detection", "active")
-
-        controller._on_hid_tap_detection_status(
-            frida_compat.HidTapState.UNHEALTHY.value,
-            "gadget_connection_closed",
-        )
-
-        self.assertIn("补充按键通道暂不可用", controller.keyDetectionText)
-        self.assertIn("返回键、音量键", controller.keyDetectionText)
-        self.assertIn("正在重连", controller.keyDetectionText)
-        self.assertNotIn("gadget_connection_closed", controller.keyDetectionText)
-        self.assertNotIn("Raw Input", controller.keyDetectionText)
-        self.assertNotIn("HID tap", controller.keyDetectionText)
-
-    def test_local_detection_distinguishes_connecting_from_ready(self):
+    def test_enhanced_detection_tracks_connection_and_reconnection(self):
         controller, _ = self._make_controller(selected_remote=True)
-        tap_instances = []
-
-        class FakeListener:
-            def __init__(self, _button_callback, _raw_callback):
-                pass
-
-            def start(self, _device_path):
-                pass
-
-            def stop(self):
-                pass
-
-        class ConnectingTap:
-            def __init__(self, _report_handler, *, status_handler, selected_key):
-                self.status_handler = status_handler
-                tap_instances.append(self)
-
-            def start(self):
-                return True
-
-            def stop(self):
-                pass
-
-        with mock.patch.object(
-            qt_settings_app.raw_input_windows,
-            "enumerate_matching_device_paths",
-            return_value=["rc003-device-path"],
-        ), mock.patch.object(
-            qt_settings_app.raw_input_windows.hid_identity,
-            "select_single_device_path",
-            return_value="rc003-device-path",
-        ), mock.patch.object(
-            qt_settings_app.raw_input_windows,
-            "RawInputButtonListener",
-            FakeListener,
-        ), mock.patch.object(
-            qt_settings_app.frida_compat,
-            "RC003HidReportTap",
-            ConnectingTap,
-        ):
+        with mock.patch("ovb_rc003.xiaomi_input_recovery_windows.enhanced_keys_bound", return_value=True), \
+             mock.patch("ovb_rc003.quarbor_input_windows.QuarborReceiver") as receiver:
+            receiver.return_value.status = "starting"
             controller.startKeyDetection()
-
-        self.assertEqual(
-            controller._KEY_DETECTION_TIMEOUT_SECONDS,
-            key_detection_bridge.STALE_AFTER_SECONDS,
-        )
-        self.assertIn("Windows 按键通道已启动", controller.keyDetectionText)
-        self.assertIn("等待补充通道连接", controller.keyDetectionText)
-        self.assertIn("约 1 分钟", controller.keyDetectionText)
-        self.assertNotIn("均已就绪", controller.keyDetectionText)
-        self.assertGreater(controller._key_detection_started_at, 0.0)
-
-        tap_instances[0].status_handler(
-            frida_compat.HidTapState.ATTACHED_WAITING_IO.value,
-            "",
-        )
-
-        self.assertIn("补充按键通道已连接", controller.keyDetectionText)
-        self.assertIn("请按要检测的按键", controller.keyDetectionText)
-
-        tap_instances[0].status_handler(frida_compat.HidTapState.READY.value, "")
-
-        self.assertIn("两条按键通道均已就绪", controller.keyDetectionText)
-        self.assertIn("13 个已知按键", controller.keyDetectionText)
-
-    def test_tap_only_detection_tells_the_user_to_press_after_connection(self):
-        controller, model = self._make_controller(selected_remote=True)
-        tap_instances = []
-
-        class ConnectingTap:
-            def __init__(self, report_handler, *, status_handler, selected_key):
-                self.report_handler = report_handler
-                self.status_handler = status_handler
-                tap_instances.append(self)
-
-            def start(self):
-                return True
-
-            def stop(self):
-                pass
-
-        with mock.patch.object(
-            qt_settings_app.raw_input_windows,
-            "enumerate_matching_device_paths",
-            side_effect=RuntimeError("Windows channel unavailable"),
-        ), mock.patch.object(
-            qt_settings_app.frida_compat,
-            "RC003HidReportTap",
-            ConnectingTap,
-        ):
-            controller.startKeyDetection()
-
-        self.assertTrue(controller.keyDetectionActive)
-        self.assertIn("补充按键通道连接中", controller.keyDetectionText)
-        self.assertIn("连接后请按要检测的按键", controller.keyDetectionText)
-
-        tap_instances[0].status_handler(
-            frida_compat.HidTapState.ATTACHED_WAITING_IO.value,
-            "",
-        )
-
-        self.assertIn("请按要检测的按键", controller.keyDetectionText)
-
-        tap_instances[0].report_handler(1, bytes.fromhex("520000000000"))
-
-        self.assertFalse(controller.keyDetectionActive)
-        self.assertEqual(controller.selectedButtonId, "up")
-        self.assertEqual(model.selected_button_id(), "up")
-        self.assertIn("修改完成后会自动保存", controller.keyDetectionText)
+            self.assertIn("正在连接增强按键", controller.keyDetectionText)
+            receiver.call_args.args[2]("recovering", "Quarbor")
+            self.assertIn("正在重新连接", controller.keyDetectionText)
+            receiver.call_args.args[2]("ready", "Quarbor")
+            self.assertIn("请按要检测的按键", controller.keyDetectionText)
+            controller.stopKeyDetection()
+            receiver.return_value.stop.assert_called_once_with()
 
     def test_tap_detection_ignores_unknown_or_empty_reports(self):
         controller, _ = self._make_controller()
@@ -7077,7 +7035,7 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertTrue(controller.keyDetectionActive)
         self.assertEqual(controller.selectedButtonId, "ok")
 
-    def test_local_detection_times_out_and_releases_both_channels(self):
+    def test_system_key_detection_times_out_and_releases_only_the_raw_listener(self):
         controller, _ = self._make_controller(selected_remote=True)
         listener = mock.Mock()
         tap = mock.Mock()
@@ -7113,7 +7071,7 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertIsNone(controller._key_detection_listener)
         self.assertIsNone(controller._key_detection_tap)
         listener.stop.assert_called_once_with()
-        tap.stop.assert_called_once_with()
+        tap_type.assert_not_called()
         self.assertIn("未检测到按键", controller.keyDetectionText)
 
     def test_local_detection_timeout_preserves_a_cleanup_error(self):
@@ -7246,7 +7204,7 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertTrue(controller.keyDetectionActive)
         self.assertIs(controller._key_detection_listener, listener)
         self.assertIn("检测未停止", controller.keyDetectionText)
-        self.assertIn("停止检测", controller.keyDetectionText)
+        self.assertIn("停止测试", controller.keyDetectionText)
 
     def test_hotkey_start_failure_retains_a_still_running_capture(self):
         controller, _ = self._make_controller()
@@ -7274,6 +7232,17 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(controller._input_operation_kind, "key_detection")
         self.assertEqual(controller._input_operation_phase, "active")
         self.assertEqual(errors, ["另一项按键输入操作正在进行，请先结束。"])
+
+    def test_hotkey_recorders_cannot_start_until_the_recording_has_finished(self):
+        controller, _ = self._make_controller()
+        with mock.patch.object(controller, "_begin_input_operation_start", return_value=True) as begin:
+            for state in bridge_runtime_status.VOICE_RUNTIME_BUSY_STATES:
+                controller._voice_runtime_state = state
+                self.assertFalse(controller.startHotkeyCapture())
+                self.assertFalse(controller.startMappingHotkeyCapture())
+            begin.assert_not_called()
+            controller._voice_runtime_state = bridge_runtime_status.VOICE_RUNTIME_SUCCESS
+            self.assertTrue(controller.startHotkeyCapture())
 
     def test_hotkey_start_is_available_for_wetype(self):
         controller, _ = self._make_controller()
@@ -7353,6 +7322,20 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(ready, [True])
         self.assertEqual(failed, [])
 
+    def test_restoring_window_cancels_only_the_pending_hide(self):
+        controller, _ = self._make_controller()
+        events = []
+        controller.windowHideReady.connect(lambda: events.append("hide"))
+        with mock.patch.object(controller, "_get_input_capture_in_use", return_value=True) as active:
+            with mock.patch.object(controller, "_request_input_stop", return_value=True) as stop:
+                controller.prepareForWindowHide()
+                stop.assert_called_once()
+                self.assertTrue(controller._window_hide_requested)
+            controller.cancelPendingWindowHide()
+            active.return_value = False
+            controller._after_input_operation_change()
+        self.assertEqual(events, [])
+
     def test_window_hide_failure_keeps_input_capture_for_retry(self):
         controller, _ = self._make_controller()
         capture = mock.Mock()
@@ -7429,62 +7412,22 @@ class SettingsControllerTests(unittest.TestCase):
         capture.stop.assert_called_once_with()
         self.assertIsNone(controller._hotkey_capture)
 
-    def test_real_key_detection_accepts_missing_usage_from_hid_tap_and_stops_both(self):
+    def test_enhanced_detection_reads_back_from_only_the_selected_device(self):
         controller, model = self._make_controller(selected_remote=True)
-        raw_instances = []
-        tap_instances = []
-
-        class FakeListener:
-            def __init__(self, _button_callback, _raw_callback):
-                self.stop_calls = 0
-                raw_instances.append(self)
-
-            def start(self, _device_path):
-                pass
-
-            def stop(self):
-                self.stop_calls += 1
-
-        class FakeTap:
-            def __init__(self, report_handler, *, status_handler, selected_key):
-                self.report_handler = report_handler
-                self.status_handler = status_handler
-                self.status = frida_compat.HidTapState.STARTING.value
-                self.stop_calls = 0
-                tap_instances.append(self)
-
-            def start(self):
-                return True
-
-            def stop(self):
-                self.stop_calls += 1
-
-        with mock.patch.object(
-            qt_settings_app.raw_input_windows,
-            "enumerate_matching_device_paths",
-            return_value=["rc003-device-path"],
-        ), mock.patch.object(
-            qt_settings_app.raw_input_windows.hid_identity,
-            "select_single_device_path",
-            return_value="rc003-device-path",
-        ), mock.patch.object(
-            qt_settings_app.raw_input_windows,
-            "RawInputButtonListener",
-            FakeListener,
-        ), mock.patch.object(
-            qt_settings_app.frida_compat,
-            "RC003HidReportTap",
-            FakeTap,
-        ):
+        with mock.patch("ovb_rc003.xiaomi_input_recovery_windows.enhanced_keys_bound", return_value=True), \
+             mock.patch("ovb_rc003.quarbor_input_windows.QuarborReceiver") as receiver, \
+             mock.patch.object(qt_settings_app.raw_input_windows, "RawInputButtonListener") as raw, \
+             mock.patch.object(qt_settings_app.frida_compat, "RC003HidReportTap") as legacy:
+            receiver.return_value.status = "ready"
             controller.startKeyDetection()
-            tap_instances[0].report_handler(1, bytes.fromhex("f10000000000"))
-
-        self.assertFalse(controller.keyDetectionActive)
-        self.assertEqual(controller.selectedButtonId, "back")
-        self.assertEqual(model.selected_button_id(), "back")
-        self.assertIn("修改完成后会自动保存", controller.keyDetectionText)
-        self.assertEqual(raw_instances[0].stop_calls, 1)
-        self.assertEqual(tap_instances[0].stop_calls, 1)
+            key, on_report, _ = receiver.call_args.args
+            self.assertEqual(key, controller.activeRemoteKey)
+            on_report(1, bytes.fromhex("f10000000000"))
+            self.assertFalse(controller.keyDetectionActive)
+            self.assertEqual(model.selected_button_id(), "back")
+            receiver.return_value.stop.assert_called_once_with()
+            raw.assert_not_called()
+            legacy.assert_not_called()
 
     def test_running_bridge_detection_returns_button_without_starting_local_hid(self):
         controller, model = self._make_controller(selected_remote=True)
@@ -7718,6 +7661,7 @@ class SettingsControllerTests(unittest.TestCase):
             restarted, _ = self._make_controller()
             self.assertTrue(restarted.checkForApplicationUpdateOnStartup())
             check.assert_called_once()
+            self.catalog_fetch.assert_called_once()
         self.assertEqual(dialogs, [])
         self.assertEqual(len(notices), 1)
         self.assertTrue(controller.applicationUpdateCanDownload)
@@ -7759,6 +7703,26 @@ class SettingsControllerTests(unittest.TestCase):
                 self.assertEqual((dialogs, notices), ([], []))
                 self.assertEqual(controller.applicationUpdateState, "idle")
                 self.assertFalse(controller.applicationUpdateBusy)
+
+    def test_signed_catalog_alone_is_applied_quietly_and_reused_by_voice(self):
+        controller, _ = self._make_controller()
+        catalog = qt_settings_app.wetype_catalog
+        source = Path(__file__).resolve().parents[4] / "compat" / catalog.FILENAME
+        raw = source.read_bytes()
+        expected = catalog.decode(raw)
+        self.catalog_fetch.side_effect = None
+        self.catalog_fetch.return_value = raw
+        current = application_update.ApplicationUpdateCheck(
+            application_update.UpdateCheckOutcome.CURRENT,
+            application_update.parse_application_version(qt_settings_app.__version__), None)
+        dialogs, notices = [], []
+        controller.applicationUpdateDialogRequested.connect(lambda: dialogs.append(True))
+        controller.applicationUpdateNotificationRequested.connect(notices.append)
+        with mock.patch.object(application_update, "check_for_update", return_value=current):
+            self.assertTrue(controller.checkForApplicationUpdateOnStartup())
+        self.assertEqual((dialogs, notices, controller.applicationUpdateState), ([], [], "idle"))
+        self.assertEqual(catalog.snapshot_for(controller._config_root), expected)
+        self.assertEqual(catalog.Store(controller._config_root).current, expected)
 
     def test_startup_update_preserves_manual_result_and_shutdown_blocks_it(self):
         controller, _ = self._make_controller()
@@ -8312,6 +8276,17 @@ class SettingsControllerTests(unittest.TestCase):
         self.assertEqual(reloaded["output_endpoint_host_api"], "Windows WASAPI")
         self.assertEqual(persisted, [True])
 
+    def test_reselecting_a_missing_saved_endpoint_is_a_failure_without_a_write(self):
+        controller, _ = self._make_controller()
+        controller._config.update(output_endpoint_name="Saved output", output_endpoint_host_api="Windows WASAPI")
+        with mock.patch.object(controller, "_request_endpoint_preflight",
+                               side_effect=lambda name, api, finish: finish(False, "设备已离线")) as preflight:
+            with mock.patch.object(config, "save_config_and_load") as save:
+                self.assertFalse(controller.selectAndPersistOutputEndpoint("Saved output", "Windows WASAPI"))
+                save.assert_not_called()
+        preflight.assert_called_once_with("Saved output", "Windows WASAPI", mock.ANY)
+        self.assertEqual(controller._config["output_endpoint_name"], "Saved output")
+
     def test_output_endpoint_change_rejects_bridge_and_driver_actions(self):
         blockers = (
             (
@@ -8461,9 +8436,17 @@ class DiagnosticsControllerTests(unittest.TestCase):
         qt_settings_app._driver_action_active_event.clear()
 
     def tearDown(self):
+        from ovb_rc003 import logging_setup
+
         qt_settings_app._diagnostics_shutdown_event.clear()
         qt_settings_app._vb_cable_test_active_event.clear()
         qt_settings_app._driver_action_active_event.clear()
+        logger = logging.getLogger("ovb_rc003")
+        for handler in list(logger.handlers):
+            if isinstance(handler, logging_setup.EvidenceFileHandler):
+                handler.flush_pending()
+                handler.close()
+                logger.removeHandler(handler)
         self._env_patch.stop()
         self._tmpdir.cleanup()
 
@@ -8588,6 +8571,8 @@ class DiagnosticsControllerTests(unittest.TestCase):
         self.assertTrue(self._pump_until(lambda: not diag.isRefreshing))
         self.assertEqual(len(diag.checkResults), 5)  # a real prior run populated these
         self.assertEqual(diag.diagnosticsErrorMessage, "")
+        audio_checks = diag.lastDeviceAudioChecks
+        self.assertEqual(len(audio_checks), 2)
 
         with mock.patch.object(
             windows_diagnostics, "run_diagnostics", side_effect=RuntimeError("boom")
@@ -8596,8 +8581,9 @@ class DiagnosticsControllerTests(unittest.TestCase):
             self.assertTrue(self._pump_until(lambda: not diag.isRefreshing))
 
         self.assertEqual(diag.checkResults, [])
+        self.assertEqual(diag.lastDeviceAudioChecks, audio_checks)
         self.assertNotEqual(diag.diagnosticsErrorMessage, "")
-        self.assertIn("重新检测", diag.diagnosticsErrorMessage)
+        self.assertIn("重新检查", diag.diagnosticsErrorMessage)
 
     def test_successful_refresh_after_a_failure_clears_the_page_error(self):
         settings_controller = self._make_settings_controller()
@@ -9086,7 +9072,7 @@ class DiagnosticsControllerTests(unittest.TestCase):
         self.assertEqual(diag.vbCableTestStatus, "pass")
         self.assertIn("不代表输入法", diag.vbCableTestMessage)
 
-    def test_refresh_invalidates_an_old_vb_cable_success(self):
+    def test_device_refresh_and_reconnection_keep_the_vb_cable_result(self):
         settings_controller = self._make_settings_controller()
         diag = self.DiagnosticsController(settings_controller, self._config_root)
         self._pump_until(lambda: not diag.isRefreshing)
@@ -9106,10 +9092,85 @@ class DiagnosticsControllerTests(unittest.TestCase):
             "run_diagnostics",
             return_value=windows_diagnostics.DiagnosticsReport(checks=()),
         ):
+            diag._vb_cable_test_endpoint = diag._saved_output_endpoint()
             diag.refreshDiagnostics()
-            self.assertEqual(diag.vbCableTestStatus, "idle")
-            self.assertEqual(diag.vbCableTestMessage, "")
             self.assertTrue(self._pump_until(lambda: not diag.isRefreshing))
+            settings_controller._set_bridge_connected(True)
+            self.assertTrue(self._pump_until(
+                lambda: not diag._bridge_diagnostics_refresh_pending and not diag.isRefreshing
+            ))
+            self.assertEqual(diag.vbCableTestStatus, "pass")
+            self.assertEqual(diag.vbCableTestMessage, "OLD_PASS")
+
+    def test_device_refresh_failure_leaves_the_check_retryable(self):
+        settings_controller = self._make_settings_controller()
+        diag = self.DiagnosticsController(settings_controller, self._config_root, auto_refresh=False)
+        for target, method in ((diag, "_saved_output_endpoint"), (threading.Thread, "start")):
+            with self.subTest(method=method):
+                with mock.patch.object(target, method, side_effect=OSError("test failure")):
+                    diag.refreshDiagnostics()
+                self.assertFalse(diag.isRefreshing)
+                self.assertTrue(diag.diagnosticsErrorMessage)
+        with mock.patch.object(
+            windows_diagnostics, "run_diagnostics",
+            return_value=windows_diagnostics.DiagnosticsReport(checks=()),
+        ) as check:
+            diag.refreshDiagnostics()
+            self.assertTrue(self._pump_until(lambda: not diag.isRefreshing))
+            check.assert_called_once()
+        self.assertFalse(diag.diagnosticsErrorMessage)
+
+    def test_device_checks_reuse_current_results_and_keep_audio_during_selection_change(self):
+        controller = self._make_settings_controller()
+        selection = {
+            "schema": 1,
+            "devices": [
+                {"key": "a" * 64, "profile": "xiaomi-rc003"},
+                {"key": "b" * 64, "profile": "xiaomi-rc003"},
+            ],
+            "active": "a" * 64,
+        }
+        controller._config["remote_selection"] = selection
+        diag = self.DiagnosticsController(controller, self._config_root, auto_refresh=False)
+        remote = windows_diagnostics.CheckResult(
+            "ble_candidate", "蓝牙设备", windows_diagnostics.CheckGroup.VOICE_BRIDGE,
+            windows_diagnostics.CheckStatus.PASS, "",
+        )
+        audio = windows_diagnostics.CheckResult(
+            "vb_cable_endpoints", "虚拟音频", windows_diagnostics.CheckGroup.OPTIONAL_DRIVER,
+            windows_diagnostics.CheckStatus.PASS, "",
+        )
+        failed_audio = windows_diagnostics.CheckResult(
+            "vb_cable_endpoints", "虚拟音频", windows_diagnostics.CheckGroup.OPTIONAL_DRIVER,
+            windows_diagnostics.CheckStatus.FAIL, "", "not_installed",
+        )
+        diag._on_diagnostics_ready(windows_diagnostics.DiagnosticsReport(checks=(remote, audio)))
+        release_check = threading.Event()
+
+        def run_diagnostics(**_kwargs):
+            release_check.wait(timeout=5)
+            return windows_diagnostics.DiagnosticsReport(checks=(remote, failed_audio))
+
+        with mock.patch.object(windows_diagnostics, "run_diagnostics", side_effect=run_diagnostics) as check:
+            try:
+                controller.remoteSelectionChanged.emit()
+                diag.startInitialDiagnostics()
+                self.assertFalse(diag.isRefreshing)
+                check.assert_not_called()
+
+                selection["active"] = "b" * 64
+                controller.remoteSelectionChanged.emit()
+                self.assertTrue(diag.isRefreshing)
+                self.assertEqual(diag.checkResults, [])
+                self.assertEqual(
+                    [(row["checkId"], row["status"]) for row in diag.lastDeviceAudioChecks],
+                    [("vb_cable_endpoints", "pass")],
+                )
+            finally:
+                release_check.set()
+            self.assertTrue(self._pump_until(lambda: not diag.isRefreshing))
+            check.assert_called_once()
+            self.assertEqual(diag.lastDeviceAudioChecks[-1]["resultCode"], "not_installed")
 
     def test_endpoint_selection_change_invalidates_an_old_vb_cable_success(self):
         settings_controller = self._make_settings_controller()
@@ -9125,8 +9186,12 @@ class DiagnosticsControllerTests(unittest.TestCase):
             )
         )
 
+        diag._vb_cable_test_endpoint = diag._saved_output_endpoint()
         settings_controller.selectedEndpointIndexChanged.emit()
+        self.assertEqual(diag.vbCableTestStatus, "pass")
 
+        settings_controller._config["output_endpoint_name"] = "another endpoint"
+        settings_controller.selectedEndpointIndexChanged.emit()
         self.assertEqual(diag.vbCableTestStatus, "idle")
         self.assertEqual(diag.vbCableTestMessage, "")
 
@@ -9512,6 +9577,8 @@ class RunSettingsWindowShutdownCoverageTests(unittest.TestCase):
         qt_settings_app._diagnostics_shutdown_event.clear()
 
     def tearDown(self):
+        from ovb_rc003 import logging_setup
+
         qt_settings_app._diagnostics_shutdown_event.clear()
         logger = logging.getLogger(qt_settings_app.logging_setup.LOGGER_NAME)
         for handler in list(logger.handlers):
@@ -9825,7 +9892,7 @@ def connect_application_exit_and_schedule(app, controller):
                 ]
                 controller._endpoint_values = [endpoint]
                 controller._selected_endpoint_index = 0
-                controller._mark_settings_dirty()
+                controller._mark_settings_dirty(controller._VOICE_PAGE_INDEX)
                 controller._model.setActionTextAt(
                     controller._model.index_of("power"),
                     "ctrl+l",
@@ -10021,7 +10088,8 @@ app.processEvents()
 mapping_dirty_on_buttons = bool(status_bar.property("hasStatus"))
 tab_bar.setProperty("currentIndex", 2)
 app.processEvents()
-mapping_dirty_on_voice = bool(status_bar.property("hasStatus"))
+mapping_dirty_on_voice = bool(status_bar.property("hasDirtySettings"))
+retained_voice_feedback = root_objects[0].findChild(QObject, "globalStatusText").property("text")
 root_window = root_objects[0]
 root_window.hide()
 app.processEvents()
@@ -10057,6 +10125,7 @@ result = {
     "voice_feedback_on_voice": voice_feedback_on_voice,
     "mapping_dirty_on_buttons": mapping_dirty_on_buttons,
     "mapping_dirty_on_voice": mapping_dirty_on_voice,
+    "retained_voice_feedback": retained_voice_feedback,
     "hidden_before_restore": hidden_before_restore,
     "restored_by_request": restored_by_request,
     "hidden_after_second_close": hidden_after_second_close,
@@ -10085,9 +10154,8 @@ import json
 import sys
 import time
 
-from PySide6.QtCore import QObject, QPointF, Qt
 from PySide6.QtTest import QTest
-from ovb_rc003 import qt_settings_app as m
+from ovb_rc003 import qt_settings_app as m, remote_selection
 
 
 def find_child(root, name):
@@ -10115,36 +10183,12 @@ def render_until(window, app, predicate, timeout=5.0):
     return False
 
 
-def item_geometry(item):
-    assert item is not None
-    position = item.mapToScene(QPointF(0.0, 0.0))
-    width = float(item.property("width"))
-    height = float(item.property("height"))
-    return {
-        "x": position.x(),
-        "y": position.y(),
-        "width": width,
-        "height": height,
-        "right": position.x() + width,
-        "bottom": position.y() + height,
-    }
-
-
-def popup_geometry(popup):
-    x = float(popup.property("x"))
-    y = float(popup.property("y"))
-    width = float(popup.property("width"))
-    height = float(popup.property("height"))
-    return {
-        "x": x,
-        "y": y,
-        "width": width,
-        "height": height,
-        "right": x + width,
-        "bottom": y + height,
-    }
-
-
+key = "a" * 64
+cfg = m.config.default_config()
+cfg[remote_selection.KEY] = remote_selection.select_device(
+    remote_selection.add_device(remote_selection.empty_selection(),
+                                dict(key=key, profile=remote_selection.RC003_PROFILE)), key)
+m.config.save_config(m.config.config_path(), cfg)
 setattr(sys, "frozen", True)
 m.single_instance.bridge_instance_running = lambda: False
 m.startup_windows.rebind_owned_frozen_startup = (
@@ -10201,72 +10245,23 @@ window.setProperty("height", 480)
 window.show()
 
 dialog = find_child(window, "hidHelperSetupDialog")
-body = find_child(window, "hidHelperSetupBody")
-decline = find_child(window, "cancelHidHelperSetupButton")
-confirm = find_child(window, "confirmHidHelperSetupButton")
 repair = find_child(window, "repairHidHelperButton")
-assert all(item is not None for item in (dialog, body, decline, confirm, repair))
-if "--elevated" in sys.argv:
-    assert render_until(window, app, lambda: bool(window.property("portableHidSetupPromptAttempted")))
-    saved = m.config.load_config(m.config.config_path(m.config.config_root()))
-    result = {
-        "warnings": [warning.toString() for warning in warnings],
-        "window_visible": bool(window.property("visible")),
-        "dialog_visible": bool(dialog.property("visible")),
-        "repair_visible": bool(repair.property("visible")),
-        "install_call_count": len(install_calls),
-        "saved_offer_id": saved.get("hid_helper_setup_prompted_offer_id", ""),
-    }
-    controller.shutdownBackgroundTasks()
-    m._shutdown_diagnostics_workers()
-    print(json.dumps(result))
-    sys.exit(0)
-assert render_until(window, app, lambda: bool(dialog.property("visible")))
-
-dialog_geometry = popup_geometry(dialog)
-body_geometry = item_geometry(body)
-decline_geometry = item_geometry(decline)
-confirm_geometry = item_geometry(confirm)
-initial = {
-    "dialog_visible": bool(dialog.property("visible")),
-    "dialog_title": str(dialog.property("title")),
-    "body_text": str(body.property("text")),
-    "body_height": float(body.property("height")),
-    "body_implicit_height": float(body.property("implicitHeight")),
-    "dialog": dialog_geometry,
-    "body": body_geometry,
-    "decline": decline_geometry,
-    "confirm": confirm_geometry,
-    "decline_text": str(decline.property("text")),
-    "decline_flat": bool(decline.property("flat")),
-    "decline_highlighted": bool(decline.property("highlighted")),
-    "confirm_text": str(confirm.property("text")),
-    "confirm_flat": bool(confirm.property("flat")),
-    "confirm_highlighted": bool(confirm.property("highlighted")),
-}
-
-decline_point = decline.mapToScene(
-    QPointF(float(decline.property("width")) / 2.0, float(decline.property("height")) / 2.0)
-).toPoint()
-QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, decline_point)
-assert render_until(window, app, lambda: not bool(dialog.property("visible")))
-
-repair_point = repair.mapToScene(
-    QPointF(float(repair.property("width")) / 2.0, float(repair.property("height")) / 2.0)
-).toPoint()
-QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, repair_point)
-assert render_until(window, app, lambda: bool(dialog.property("visible")))
-
+assert dialog is not None and repair is not None
+assert render_until(window, app, lambda: bool(window.property("initialDiagnosticsStarted")))
+assert controller.isRc003Device and controller.activeRemoteKey == key
+controller._bridge_running = True
+controller._raw_input_state = "ready"
+controller._hid_tap_state = "system_keys"
+device_page = find_child(window, "deviceScroll").parentItem()
+assert device_page.buttonReceiverStateText() == "系统基础按键"
 saved = m.config.load_config(m.config.config_path(m.config.config_root()))
 result = {
     "warnings": [warning.toString() for warning in warnings],
-    "window_width": float(window.property("width")),
-    "window_height": float(window.property("height")),
-    "initial": initial,
-    "dialog_reopened": bool(dialog.property("visible")),
+    "window_visible": bool(window.property("visible")),
+    "dialog_visible": bool(dialog.property("visible")),
     "repair_visible": bool(repair.property("visible")),
     "install_call_count": len(install_calls),
-    "saved_offer_id": saved.get("hid_helper_setup_prompted_offer_id"),
+    "saved_offer_id": saved.get("hid_helper_setup_prompted_offer_id", ""),
 }
 controller.shutdownBackgroundTasks()
 m._shutdown_diagnostics_workers()
@@ -10381,9 +10376,7 @@ render(window, app)
 
 update_button = find_child(window, "checkApplicationUpdateButton")
 usage_link = find_child(window, "deviceUsageLink")
-log_button = find_child(window, "deviceOpenLogButton")
-location_link = find_child(window, "deviceLogLocationLink")
-assert all(item is not None for item in (update_button, log_button, usage_link, location_link))
+assert update_button is not None and usage_link is not None
 usage_link.forceActiveFocus(Qt.TabFocusReason)
 render(window, app, 3)
 QTest.keyClick(window, Qt.Key_Tab)
@@ -10392,19 +10385,6 @@ tab_forward = bool(update_button.property("activeFocus"))
 QTest.keyClick(window, Qt.Key_Backtab)
 render(window, app, 3)
 tab_backward = bool(usage_link.property("activeFocus"))
-log_button.forceActiveFocus(Qt.TabFocusReason)
-QTest.keyClick(window, Qt.Key_Tab)
-render(window, app, 3)
-assert location_link.property("activeFocus")
-QTest.keyClick(window, Qt.Key_Tab)
-render(window, app, 3)
-assert find_child(window, "diagnosticTraceSwitch").property("activeFocus")
-QTest.keyClick(window, Qt.Key_Backtab)
-render(window, app, 3)
-assert location_link.property("activeFocus")
-QTest.keyClick(window, Qt.Key_Backtab)
-render(window, app, 3)
-assert log_button.property("activeFocus")
 from unittest import mock
 
 def click_item(item):
@@ -10418,6 +10398,100 @@ with mock.patch.object(m.shell_targets, "open_external_target", return_value=
     click_item(usage_link)
     opener.assert_called_once_with(target)
 
+assert find_child(window, "supportExportLink") is None
+click_item(find_child(window, "supportTabButton"))
+assert controller.activePageIndex == 3
+footer = find_child(window, "globalStatusText")
+assert footer.property("text") == ""
+log_button = find_child(window, "supportExportLink")
+location_link = find_child(window, "supportLogLocationLink")
+trace_switch = find_child(window, "diagnosticTraceSwitch")
+assert log_button.property("visible") and location_link.property("visible")
+
+def feedback_baseline(row_name, *text_items):
+    row = find_child(window, row_name)
+    title = find_child(row, row_name + "_titleLabel")
+    baselines = [item.mapToScene(QPointF(0, item.property("baselineOffset"))).y()
+                 for item in (title, *text_items)]
+    assert all(abs(y - baselines[0]) < 0.01 for y in baselines), (row_name, baselines)
+    return baselines[0] - row.mapToScene(QPointF()).y() - row.height() / 2
+
+log_baseline = feedback_baseline(
+    "diagnosticTraceRow", find_child(window, "diagnosticTraceRow_descriptionLabel"),
+    log_button.property("contentItem"), location_link.property("contentItem"))
+for name in ("feedbackQqRow", "feedbackEmailRow"):
+    column = find_child(window, name + "_editorColumn")
+    contacts = [child for child in column.childItems() if child.property("text")]
+    assert contacts and feedback_baseline(name, *contacts) == log_baseline
+
+for name in ("wechatSponsorCode", "alipaySponsorCode"):
+    code = find_child(window, name)
+    assert code.property("ready")
+    assert item_geometry(code)["y"] >= item_geometry(find_child(window, "sponsorDescription"))["bottom"]
+from PySide6.QtCore import QObject, Slot
+from PySide6.QtGui import QDesktopServices
+class LinkRecorder(QObject):
+    @Slot(QUrl)
+    def record(self, url):
+        self.url = url.toString()
+recorder = LinkRecorder()
+QDesktopServices.setUrlHandler("https", recorder, "record")
+try:
+    for name, slug in (("starProjectLine", "windows-remote-mic-app"), ("shixuProjectLine", "shixu")):
+        find_child(window, name).forceActiveFocus(Qt.TabFocusReason)
+        QTest.keyClick(window, Qt.Key_Return)
+        assert recorder.url == "https://github.com/ZSTDJan/" + slug
+        assert footer.property("text") == "已打开项目主页。"
+        if app.platformName() == "offscreen":
+            # A deliberately unhandled scheme exercises Qt's real rejection path.
+            line = find_child(window, name)
+            original = line.property("target")
+            line.setProperty("target", QUrl("remote-mic-test-no-handler://project"))
+            QTest.keyClick(window, Qt.Key_Return)
+            assert "默认浏览器" in footer.property("text")
+            line.setProperty("target", original)
+finally:
+    QDesktopServices.unsetUrlHandler("https")
+from ovb_rc003 import remote_selection
+selection = controller._remote_selection()
+title = find_child(window, "supportFeedbackSectionTitle")
+notice = find_child(window, "supportLogUsageNotice")
+for profile in ("", remote_selection.RC003_PROFILE, remote_selection.CHROMECAST_PROFILE):
+    key = "a" * 64 if profile else ""
+    controller._config[remote_selection.KEY] = {
+        "schema": 1, "active": key, "devices": [{"key": key, "profile": profile}] if key else [],
+    }
+    controller.remoteSelectionChanged.emit()
+    render(window, app, 2)
+    assert find_child(window, "bluetoothTraceRow") is None
+    assert find_child(window, "voiceTraceLink") is None
+    assert log_button.property("visible")
+    assert notice.property("visible") and not notice.property("truncated")
+    assert notice.property("text") == "稳定使用后，可自行关闭日志开关，反馈时需要提前打开记录问题。"
+    assert notice.property("font").underline()
+    assert notice.property("color") == notice.property("tokens").property("textSecondary")
+    baselines = [item.mapToScene(QPointF(0, item.property("baselineOffset"))).y()
+                 for item in (title, notice)]
+    assert abs(baselines[0] - baselines[1]) < 1
+controller._config[remote_selection.KEY] = selection
+controller.remoteSelectionChanged.emit()
+click_item(trace_switch)
+assert not controller.diagnosticTraceEnabled and controller.feedbackPageIndex == 3
+click_item(trace_switch)
+assert controller.diagnosticTraceEnabled and controller.feedbackPageIndex == 3
+log_button.forceActiveFocus(Qt.TabFocusReason)
+QTest.keyClick(window, Qt.Key_Tab)
+render(window, app, 3)
+assert location_link.property("activeFocus")
+QTest.keyClick(window, Qt.Key_Tab)
+render(window, app, 3)
+assert find_child(window, "diagnosticTraceSwitch").property("activeFocus")
+QTest.keyClick(window, Qt.Key_Backtab)
+render(window, app, 3)
+assert location_link.property("activeFocus")
+QTest.keyClick(window, Qt.Key_Backtab)
+render(window, app, 3)
+assert log_button.property("activeFocus")
 log_dialog = find_child(window, "logExportDialog")
 assert log_dialog is not None
 # Keep this isolated GUI check off the actual Windows desktop/native save dialog.
@@ -10447,15 +10521,40 @@ for enabled in (False, True):
         log_directory.mkdir()
         for name in ("app.log", "hid-helper.log", "diagnostic-trace.jsonl"):
             (log_directory / name).write_bytes(b'event\n')
-    with mock.patch.object(receiver_startup_report, "_collect_evidence",
-                           return_value=("child_failed", 17, None)):
-        QMetaObject.invokeMethod(log_dialog, "accept", Qt.DirectConnection)
+    with (mock.patch.object(receiver_startup_report, "_collect_evidence",
+                            return_value=("child_failed", 17, None)),
+          mock.patch.object(m.audio_output, "vb_cable_endpoint_presence",
+                            return_value={"CABLE Input": "detected", "CABLE Output": "detected"})):
+        if enabled:
+            # Complete the real ZIP after a different page reports a browser failure.
+            jobs = []
+            with mock.patch.object(controller, "_start_background_task",
+                                   side_effect=lambda job, name: jobs.append(job)):
+                QMetaObject.invokeMethod(log_dialog, "accept", Qt.DirectConnection)
+            render(window, app, 3)
+            assert len(jobs) == 1 and controller.logExportBusy
+            assert location_link.property("activeFocus")
+            click_item(find_child(window, "deviceTabButton"))
+            with mock.patch.object(m.shell_targets, "open_external_target", return_value=
+                    m.shell_targets.ExternalTargetResult(m.shell_targets.ExternalTargetOutcome.OPEN_FAILED,
+                                                         target, "浏览器不可用")):
+                click_item(usage_link)
+            device_error = footer.property("text")
+            assert "浏览器不可用" in device_error
+            jobs[0]()
+            render(window, app, 2)
+            assert not controller.logExportBusy and footer.property("text") == device_error
+            click_item(find_child(window, "supportTabButton"))
+            assert "已导出诊断报告" in footer.property("text")
+        else:
+            QMetaObject.invokeMethod(log_dialog, "accept", Qt.DirectConnection)
         for _ in range(60):
             render(window, app, 1)
             if not controller.logExportBusy:
                 break
     import zipfile
     assert "已导出诊断报告" in controller.statusMessage
+    assert controller.feedbackPageIndex == 3
     assert destination.exists(), controller.statusMessage
     with zipfile.ZipFile(destination) as archive:
         assert "receiver-startup-report.json" in archive.namelist()
@@ -10487,6 +10586,12 @@ with mock.patch.object(m.logging_setup.os, "startfile") as opener:
 controller._log_export_busy = False
 controller.logExportBusyChanged.emit()
 
+assert item_geometry(location_link)["right"] < item_geometry(trace_switch)["x"]
+assert item_geometry(log_button)["right"] < item_geometry(location_link)["x"]
+click_item(find_child(window, "deviceTabButton"))
+assert controller.activePageIndex == 0
+render(window, app)
+
 state_column = item_geometry(find_child(window, "currentDeviceRow_stateColumn"))
 main_actions = [item_geometry(find_child(window, name)) for name in (
     "refreshDeviceChecksButton", "openButtonSettingsButton",
@@ -10498,15 +10603,12 @@ for action in main_actions[1:]:
 assert abs(main_actions[0]["x"] - state_column["right"] - 6) <= 0.5
 bluetooth_button = item_geometry(find_child(window, "openBluetoothSettingsButton"))
 assert bluetooth_button["right"] < state_column["x"]
-note_color = find_child(window, "currentDeviceRow_descriptionLabel").property("color")
+note_color = find_child(window, "currentDeviceNameLabel").property("color")
 for link in (usage_link, log_button, location_link):
     assert link.property("contentItem").property("color") == note_color
     assert link.property("background").property("color") is None
     assert link.property("font").underline()
 assert abs(item_geometry(usage_link)["right"] - state_column["right"]) <= 0.5
-assert abs(item_geometry(location_link)["right"] - state_column["right"]) <= 1.1
-assert item_geometry(log_button)["right"] < item_geometry(location_link)["x"]
-assert item_geometry(find_child(window, "diagnosticTraceSwitch"))["right"] == item_geometry(find_child(window, "launchAtLoginSwitch"))["right"]
 if os.environ.get("PROBE_SCREENSHOT_DIR"):
     window.grabWindow().save(os.path.join(os.environ["PROBE_SCREENSHOT_DIR"], "device-links.png"))
 update_button.forceActiveFocus(Qt.TabFocusReason)
@@ -10819,7 +10921,9 @@ def row_snapshot(row, description_name=""):
         "state_implicit_width": float(state_label.property("implicitWidth")),
         "detail_truncated": bool(description_label.property("truncated")),
         "detail_width": float(description_label.property("width")),
-        "detail_implicit_width": float(description_label.property("implicitWidth")),
+        "detail_height": float(description_label.property("height")),
+        "detail_content_width": float(description_label.property("contentWidth")),
+        "detail_content_height": float(description_label.property("contentHeight")),
         "center_delta": center_delta,
         "title_center_delta": title_center_delta,
     }
@@ -10840,6 +10944,8 @@ result["device_columns"] = {
             "currentDeviceRow",
             "buttonReceiverRow",
             "remoteServiceRow",
+            "virtualAudioStatusRow",
+            "microphoneTestRow",
             "runtimeLogRow",
         )
     ],
@@ -10886,6 +10992,7 @@ def runtime_case(
             raw_input_state=raw_state,
             hid_tap_state=tap_state,
             voice_key_physicalizer_state=voice_state,
+            last_button_at=None,
         )
     )
     settle()
@@ -10973,6 +11080,11 @@ def helper_case(*, available, detail, portable, can_elevate=True):
     }
 
 
+current_device_name = find_child(window, "currentDeviceNameLabel")
+result["current_device_name"] = {
+    "text": str(current_device_name.property("text")),
+    "width": float(current_device_name.property("width")),
+}
 result["status_cases"] = {
     "partial_raw_ready": runtime_case("ready", "failed", connected=True),
     "shared_host": runtime_case("ready", "selected_device_shared_host", connected=True),
@@ -11940,20 +12052,24 @@ capture_page(
         "devicePrerequisiteSection",
         "devicePrerequisiteSectionTitle",
         "currentDeviceRow",
-        "buttonReceiverRow",
         "remoteServiceRow",
+        "buttonReceiverRow",
+        "virtualAudioStatusRow",
+        "microphoneTestRow",
         "runtimeLogRow",
         "checkApplicationUpdateButton",
         "deviceUsageLink",
-        "deviceOpenLogButton",
-        "deviceLogLocationLink",
         "desktopBehaviorSection",
         "desktopBehaviorSectionTitle",
         "launchAtLoginRow",
         "launchBridgeOnAppStartRow",
-        "diagnosticTraceRow",
         "closeBehaviorRow",
     ),
+)
+capture_page(
+    3, "support", "supportPageContent",
+    ("diagnosticTraceRow", "supportExportLink", "supportLogLocationLink",
+     "feedbackQqRow", "feedbackEmailRow", "wechatSponsorCode", "alipaySponsorCode"),
 )
 capture_page(
     1,
@@ -12073,6 +12189,8 @@ result["navigation_backgrounds"] = {
         "mappingTabButton_background",
         "voiceTabButton",
         "voiceTabButton_background",
+        "supportTabButton",
+        "supportTabButton_background",
     )
 }
 
@@ -12088,6 +12206,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         qml_dir = Path(qt_settings_app.__file__).resolve().parent / "qml"
         self.main_qml = (qml_dir / "main.qml").read_text(encoding="utf-8")
         self.device_qml = (qml_dir / "DevicePage.qml").read_text(encoding="utf-8")
+        self.support_qml = (qml_dir / "SupportPage.qml").read_text(encoding="utf-8")
         self.voice_qml = (qml_dir / "VoicePage.qml").read_text(encoding="utf-8")
         self.buttons_qml = (qml_dir / "ButtonsPage.qml").read_text(
             encoding="utf-8"
@@ -12174,7 +12293,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn("root.enableHidHelperRequested()", self.device_qml)
         self.assertIn("SettingsController.repairHidHelper()", self.main_qml)
         self.assertIn("SettingsController.hidHelperRepairVisible", self.device_qml)
-        self.assertIn("SettingsController.hidHelperSetupRequired", self.device_qml)
+        self.assertIn("SettingsController.hidHelperCleanupPending && SettingsController.hidHelperRepairVisible", self.device_qml)
         self.assertIn("SettingsController.hidHelperCleanupPending", self.device_qml)
         self.assertIn("SettingsController.hidHelperAccountUnsupported", self.device_qml)
         self.assertIn("启用改键", self.device_qml)
@@ -12211,7 +12330,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn('objectName: "removeHidHelperButton"', self.device_qml)
         self.assertIn("本机所有无线麦版本都不能使用自定义按键映射", self.main_qml)
         self.assertIn(
-            "SettingsController.feedbackPageIndex === tabBar.currentIndex",
+            "SettingsController.currentPageErrorMessage",
             self.main_qml,
         )
         self.assertIn(
@@ -12320,17 +12439,18 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         )
 
     def test_log_export_has_one_formal_entry_point(self):
+        self.assertNotIn("SettingsController.exportLogs(", self.device_qml)
         self.assertNotIn("SettingsController.exportLogs(", self.voice_qml)
         self.assertNotIn("SettingsController.exportLogs(", self.buttons_qml)
         self.assertEqual(
-            self.device_qml.count("SettingsController.exportLogs(selectedFile)"),
+            self.support_qml.count("SettingsController.exportLogs(selectedFile)"),
             1,
         )
-        self.assertIn('fileMode: FileDialog.SaveFile', self.device_qml)
-        self.assertIn('qsTr("导出日志")', self.device_qml)
-        self.assertIn('titleText: qsTr("诊断日志")', self.device_qml)
-        self.assertEqual(self.device_qml.count('SettingsController.openLogLocation()'), 1)
-        self.assertIn('text: qsTr("打开日志位置")', self.device_qml)
+        self.assertIn('fileMode: FileDialog.SaveFile', self.support_qml)
+        self.assertIn('qsTr("导出日志")', self.support_qml)
+        self.assertIn('titleText: qsTr("诊断日志")', self.support_qml)
+        self.assertEqual(self.support_qml.count('SettingsController.openLogLocation()'), 1)
+        self.assertIn('text: qsTr("打开日志位置")', self.support_qml)
 
     def test_device_start_and_virtual_audio_apply_keep_distinct_commands(self):
         self.assertIn("SettingsController.startBridge()", self.device_qml)
@@ -12340,7 +12460,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             self.voice_qml,
         )
         self.assertNotIn("SettingsController.saveSettings()", self.voice_qml)
-        self.assertIn("连接遥控器，接收按键和语音", self.device_qml)
+        self.assertIn("在语音页安装虚拟声卡驱动，并<u>重启电脑</u>", self.device_qml)
         self.assertNotIn(
             "descriptionText: SettingsController.launchStatusText", self.device_qml
         )
@@ -12348,8 +12468,8 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertNotIn("stopBridge", self.device_qml)
 
     def test_diagnostics_keep_details_in_the_rows_that_use_them(self):
-        self.assertIn("function currentDeviceDetailText()", self.device_qml)
-        self.assertIn("让遥控器按键在电脑上生效", self.device_qml)
+        self.assertIn('objectName: "currentDeviceNameLabel"', self.device_qml)
+        self.assertIn("检查收键是否完整。漏键可重启电脑或导出日志反馈。", self.device_qml)
         self.assertIn("function checkDetail(checkId, fallback)", self.voice_qml)
         for check_id in ("ble_candidate", "os_version", "raw_input"):
             self.assertIn(f'"{check_id}"', self.device_qml)
@@ -12381,15 +12501,13 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             self.device_qml,
         )
         self.assertIn("SettingsController.restartBridge()", self.device_qml)
+        self.assertIn('qsTr("连接遥控")', self.device_qml)
+        self.assertIn('qsTr("重新连接")', self.device_qml)
+        self.assertIn('qsTr("遥控器已连接")', self.device_qml)
+        self.assertNotIn('qsTr("服务已就绪")', self.device_qml)
         self.assertIn("SettingsController.reconnectBridgeNow()", self.device_qml)
         self.assertIn("SettingsController.bridgeReconnectAvailable", self.device_qml)
-        self.assertIn('return qsTr("重新连接")', self.device_qml)
-        self.assertIn('return qsTr("重启服务")', self.device_qml)
-        self.assertIn('return qsTr("点击“重启服务”")', self.device_qml)
-        self.assertIn('return qsTr("已连接")', self.device_qml)
-        self.assertIn('case "waiting_remote": return qsTr("未连接")', self.device_qml)
         self.assertNotIn("请按遥控器方向键", self.device_qml)
-        self.assertIn('return qsTr("点击“重新连接”")', self.device_qml)
         self.assertNotIn('qsTr("确认中")', self.device_qml)
         self.assertNotIn('return qsTr("等待连接")', self.device_qml)
         self.assertIn("function bridgeNeedsRestartAction()", self.device_qml)
@@ -12399,7 +12517,6 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertNotIn('objectName: "mappingBridgeWarning"', self.buttons_qml)
         self.assertNotIn('objectName: "mappingListFrame"', self.buttons_qml)
         self.assertIn("SettingsController.bridgeRunning", self.device_qml)
-        self.assertIn('return qsTr("点击“启动服务”")', self.device_qml)
         self.assertNotIn("语音和真实按键检测不可用", self.buttons_qml)
 
     def test_device_status_columns_are_fixed_and_never_elided(self):
@@ -12409,25 +12526,24 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             self.device_qml.count(
                 "stateColumnWidth: root.deviceStateColumnWidth"
             ),
-            3,
+            5,
         )
         self.assertEqual(
             self.device_qml.count(
                 "actionColumnWidth: root.deviceActionColumnWidth"
             ),
-            4,
+            6,
         )
         self.assertIn("wrapMode: Text.NoWrap", self.inline_settings_row_qml)
         self.assertIn("elide: Text.ElideNone", self.inline_settings_row_qml)
         self.assertIn(
-            "elide: root.descriptionNeverElide ? Text.ElideNone : Text.ElideRight",
+            "elide: root.descriptionNeverElide || root.wrapDescription ? Text.ElideNone : Text.ElideRight",
             self.inline_settings_row_qml,
         )
         self.assertEqual(
-            self.device_qml.count("descriptionNeverElide: true"),
-            1,
+            self.device_qml.count("wrapDescription: true"),
+            4,
         )
-        self.assertIn("descriptionNeverElide: SettingsController.isRc003Device", self.device_qml)
         self.assertIn(
             "Math.max(\n                root.stateColumnWidth",
             self.inline_settings_row_qml,
@@ -12438,7 +12554,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             ),
             4,
         )
-        for too_long in ("版本不兼容", "等待遥控器", "系统不支持"):
+        for too_long in ("版本不兼容", "系统不支持"):
             self.assertNotIn(too_long, self.device_qml)
 
     def test_settings_rows_share_the_global_row_divider(self):
@@ -12455,11 +12571,11 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             "自动连接遥控器",
             "保留右下角图标；关闭此项则完全退出",
             "未连接",
-            "让遥控器按键在电脑上生效",
-            "连接遥控器，接收按键和语音",
-            "点击“重新连接”",
-            "点击“重启服务”",
-            "点击“重新检查”",
+            "检查收键是否完整。漏键可重启电脑或导出日志反馈。",
+            "在语音页安装虚拟声卡驱动，并<u>重启电脑</u>",
+            "重新连接",
+            "连接遥控",
+            "重新检查",
         ):
             self.assertIn(expected, self.device_qml)
 
@@ -12493,7 +12609,8 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn("SettingsController.rawInputState", self.device_qml)
         self.assertIn("SettingsController.hidTapState", self.device_qml)
         self.assertIn("SettingsController.voiceKeyPhysicalizerState", self.device_qml)
-        self.assertNotIn("待唤醒", self.device_qml)
+        self.assertIn('qsTr("等待唤醒")', self.device_qml)
+        self.assertNotIn('qsTr("待唤醒")', self.device_qml)
         self.assertNotIn("function bridgeDetailText()", self.device_qml)
         self.assertNotIn("function buttonReceiverDetailText()", self.device_qml)
 
@@ -12529,7 +12646,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         for inset in ("leftInset", "rightInset", "topInset", "bottomInset"):
             self.assertIn(f"{inset}: 0", self.nav_button_qml)
         self.assertIn('objectName: root.objectName + "_background"', self.nav_button_qml)
-        self.assertEqual(self.main_qml.count("onPressed: window.requestPage("), 3)
+        self.assertEqual(self.main_qml.count("onPressed: window.requestPage("), 4)
         self.assertNotIn("onPressed: tabBar.currentIndex =", self.main_qml)
         self.assertNotIn("onClicked: tabBar.currentIndex =", self.main_qml)
 
@@ -12597,20 +12714,14 @@ class SettingsShellSourceContractTests(unittest.TestCase):
             3,
         )
 
-    def test_first_hid_setup_waits_for_a_visible_rendered_window(self):
+    def test_first_render_starts_diagnostics_without_offering_the_legacy_helper(self):
         frame_handler = self.main_qml[
             self.main_qml.index("onFrameSwapped:"):
             self.main_qml.index("color: tokens.windowFrame")
         ]
-        self.assertIn(
-            "property bool portableHidSetupPromptAttempted: false",
-            self.main_qml,
-        )
-        self.assertIn("window.visible", frame_handler)
-        self.assertIn(
-            "SettingsController.claimPortableHidSetupPrompt()", frame_handler
-        )
-        self.assertIn("window.openHidHelperSetupPrompt()", frame_handler)
+        self.assertIn("DiagnosticsController.startInitialDiagnostics()", frame_handler)
+        self.assertNotIn("claimPortableHidSetupPrompt()", self.main_qml)
+        self.assertNotIn("openHidHelperSetupPrompt()", frame_handler)
 
     def test_device_page_owns_the_three_desktop_behavior_options(self):
         self.assertIn('objectName: "desktopBehaviorSection"', self.device_qml)
@@ -12620,11 +12731,12 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn('text: qsTr("通用设置")', self.device_qml)
         self.assertIn('objectName: "launchAtLoginSwitch"', self.device_qml)
         self.assertIn('objectName: "launchBridgeOnAppStartSwitch"', self.device_qml)
-        self.assertIn('objectName: "diagnosticTraceSwitch"', self.device_qml)
+        self.assertIn('objectName: "diagnosticTraceSwitch"', self.support_qml)
         self.assertIn('objectName: "closeBehaviorSwitch"', self.device_qml)
         self.assertIn("SettingsController.setLaunchAtLogin", self.device_qml)
         self.assertIn("SettingsController.setLaunchBridgeOnAppStart", self.device_qml)
-        self.assertIn("SettingsController.setDiagnosticTraceEnabled", self.device_qml)
+        self.assertNotIn("SettingsController.setDiagnosticTraceEnabled", self.device_qml)
+        self.assertIn("SettingsController.setDiagnosticTraceEnabled", self.support_qml)
         self.assertIn("SettingsController.setCloseBehaviorIndex", self.device_qml)
         self.assertIn('titleText: qsTr("启动程序时自动运行服务")', self.device_qml)
         self.assertIn("自动连接遥控器", self.device_qml)
@@ -12649,8 +12761,8 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         first_option_index = self.device_qml.index(
             'objectName: "launchAtLoginRow"'
         )
-        self.assertLess(runtime_log_index, general_title_index)
-        self.assertLess(general_title_index, first_option_index)
+        self.assertLess(general_title_index, runtime_log_index)
+        self.assertLess(runtime_log_index, first_option_index)
         self.assertNotIn("iconGlyph:", self.device_qml)
         self.assertNotIn("property string iconGlyph", self.settings_list_row_qml)
         self.assertNotIn("IconGlyph {", self.settings_list_row_qml)
@@ -12745,9 +12857,9 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn("SettingsController.bridgeLaunchBusy", self.device_qml)
         self.assertIn("SettingsController.bridgeConnected", self.device_qml)
         self.assertIn("SettingsController.bridgeRunning", self.device_qml)
-        self.assertIn("SettingsController.bridgeLaunchPhase", self.device_qml)
-        self.assertIn('qsTr("启动中…")', self.device_qml)
-        self.assertIn("enabled: !SettingsController.bridgeLaunchBusy", self.device_qml)
+        self.assertIn("SettingsController.bridgeConnectionState", self.device_qml)
+        self.assertIn('qsTr("正在连接")', self.device_qml)
+        self.assertIn("&& !SettingsController.bridgeLaunchBusy", self.device_qml)
 
     def test_voice_page_states_real_windows_boundaries_without_fake_grants(self):
         for object_name in (
@@ -12913,7 +13025,7 @@ class SettingsShellSourceContractTests(unittest.TestCase):
         self.assertIn('objectName: "voiceProgramCombo"', self.voice_qml)
         self.assertIn('objectName: "holdVoiceHotkeyField"', self.voice_qml)
         self.assertIn("SettingsController.restoreMappingDefaults()", self.buttons_qml)
-        self.assertIn('qsTr("检测真实按键")', self.buttons_qml)
+        self.assertIn('qsTr("测试遥控器按键")', self.buttons_qml)
         self.assertNotIn('objectName: "saveMappingButton"', self.buttons_qml)
         self.assertNotIn('text: qsTr("保存映射")', self.buttons_qml)
         self.assertIn('objectName: "retryMappingAutoSaveButton"', self.main_qml)
@@ -13015,6 +13127,7 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
         self.main_qml = (qml_dir / "main.qml").read_text(encoding="utf-8")
         self.tokens_qml = (qml_dir / "Tokens.qml").read_text(encoding="utf-8")
         self.device_qml = (qml_dir / "DevicePage.qml").read_text(encoding="utf-8")
+        self.support_qml = (qml_dir / "SupportPage.qml").read_text(encoding="utf-8")
         self.voice_qml = (qml_dir / "VoicePage.qml").read_text(encoding="utf-8")
         self.buttons_qml = (qml_dir / "ButtonsPage.qml").read_text(encoding="utf-8")
         self.inline_row_qml = (qml_dir / "InlineSettingsRow.qml").read_text(
@@ -13039,11 +13152,12 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-    def test_navigation_has_only_device_buttons_and_voice(self):
+    def test_navigation_has_device_buttons_voice_and_support(self):
         for object_name, label in (
             ("deviceTabButton", "设备"),
             ("mappingTabButton", "按键"),
             ("voiceTabButton", "语音"),
+            ("supportTabButton", "支持"),
         ):
             self.assertIn(f'objectName: "{object_name}"', self.main_qml)
             self.assertIn(f'text: qsTr("{label}")', self.main_qml)
@@ -13060,6 +13174,7 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
         self.assertIn("DevicePage {", self.main_qml)
         self.assertIn("ButtonsPage {", self.main_qml)
         self.assertIn("VoicePage {", self.main_qml)
+        self.assertIn("SupportPage {", self.main_qml)
 
     def test_window_uses_the_inset_rounded_client_shell(self):
         for token_name in (
@@ -13134,7 +13249,6 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
             "runtimeLogRow",
             "launchAtLoginRow",
             "launchBridgeOnAppStartRow",
-            "diagnosticTraceRow",
             "closeBehaviorRow",
         ):
             self.assertIn(f'objectName: "{object_name}"', self.device_qml)
@@ -13144,7 +13258,6 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
             "openButtonSettingsButton",
             "bridgeActionButton",
             "checkApplicationUpdateButton",
-            "deviceOpenLogButton",
         ):
             self.assertIn(f'objectName: "{button_name}"', self.device_qml)
         self.assertIn("SettingsController.startBridge()", self.device_qml)
@@ -13152,10 +13265,10 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
         self.assertNotIn("stopBridge", self.device_qml)
         self.assertNotIn('text: qsTr("设备")', self.device_qml)
         self.assertIn("SettingsController.activeRemoteLabel", self.device_qml)
-        self.assertIn('return qsTr("启动服务")', self.device_qml)
+        self.assertIn('qsTr("连接遥控")', self.device_qml)
 
     def test_device_toggles_share_the_compact_accent_switch(self):
-        self.assertEqual(self.device_qml.count("CompactSwitch {"), 4)
+        self.assertEqual(self.device_qml.count("CompactSwitch {"), 3)
         self.assertNotIn("                    Switch {", self.device_qml)
         self.assertIn("implicitWidth: 28", self.compact_switch_qml)
         self.assertIn("implicitHeight: 14", self.compact_switch_qml)
@@ -13269,7 +13382,8 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
         detect_index = self.buttons_qml.index('objectName: "detectRealKeyButton"')
         note_index = self.buttons_qml.index('objectName: "voiceGestureRestrictionText"')
         self.assertLess(detect_index, note_index)
-        self.assertIn("SettingsController.isRc003Device ? SettingsController.keyDetectionText", self.buttons_qml)
+        self.assertIn("每次点测试，再按一个遥控键，列表会选中对应键。", self.buttons_qml)
+        self.assertNotIn("SettingsController.keyDetectionText", self.buttons_qml)
         self.assertIn(
             "if (!SettingsController.startMappingHotkeyCapture()",
             self.buttons_qml,
@@ -13298,11 +13412,6 @@ class ThreePageSettingsSourceContractTests(unittest.TestCase):
             self.buttons_qml,
             r'(?s)text: qsTr\("取消"\).*?'
             r'onClicked: shortcutRecorder\.requestClose\(\)',
-        )
-        self.assertNotIn(
-            "SettingsController.keyDetectionActive\n"
-            "                                ? SettingsController.keyDetectionText",
-            self.buttons_qml,
         )
         self.assertIn('qsTr("语音模式下暂停")', self.mapping_card_qml)
 
@@ -13560,6 +13669,7 @@ class OffscreenQmlLoadTests(unittest.TestCase):
         self.assertTrue(data["voice_feedback_on_voice"])
         self.assertTrue(data["mapping_dirty_on_buttons"])
         self.assertFalse(data["mapping_dirty_on_voice"])
+        self.assertEqual(data["retained_voice_feedback"], data["voice_save_status"])
         self.assertTrue(data["hidden_before_restore"])
         self.assertTrue(data["restored_by_request"])
         self.assertTrue(data["hidden_after_second_close"])
@@ -13645,90 +13755,27 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                 self.assertTrue(downloaded["progress_visible"])
                 self.assertAlmostEqual(downloaded["progress"], 1.0, delta=0.001)
 
-    def test_elevated_window_opens_without_the_first_hid_permission_prompt(self):
+    def test_basic_mode_opens_without_the_legacy_hid_permission_prompt(self):
         import json
         import subprocess
 
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env = dict(os.environ)
-            env["QT_QPA_PLATFORM"] = "offscreen"
-            env["LOCALAPPDATA"] = tmpdir
-            env["RC003_DISABLE_LIVE_INPUT"] = "1"
-            result = subprocess.run(
-                [sys.executable, "-c", _HID_HELPER_DIALOG_PROBE_SCRIPT, "--elevated"],
-                env=env, capture_output=True, text=True, timeout=60,
-            )
-
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        data = json.loads(result.stdout.strip().splitlines()[-1])
-        self.assertEqual(data["warnings"], [])
-        self.assertTrue(data["window_visible"])
-        self.assertFalse(data["dialog_visible"])
-        self.assertFalse(data["repair_visible"])
-        self.assertEqual(data["install_call_count"], 0)
-        self.assertFalse(data["saved_offer_id"])
-
-    def test_first_hid_permission_prompt_is_compact_clear_and_non_elevating(self):
-        import json
-        import subprocess
-
-        with tempfile.TemporaryDirectory() as tmpdir:
-            env = dict(os.environ)
-            env.setdefault("QT_QPA_PLATFORM", "offscreen")
-            env["LOCALAPPDATA"] = tmpdir
-            env["RC003_DISABLE_LIVE_INPUT"] = "1"
-            result = subprocess.run(
-                [sys.executable, "-c", _HID_HELPER_DIALOG_PROBE_SCRIPT],
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=60,
-            )
-
-        self.assertEqual(
-            result.returncode,
-            0,
-            f"HID helper dialog probe failed: {result.stdout}\n{result.stderr}",
-        )
-        data = json.loads(result.stdout.strip().splitlines()[-1])
-        self.assertEqual(data["warnings"], [])
-        self.assertEqual((data["window_width"], data["window_height"]), (640, 480))
-
-        initial = data["initial"]
-        self.assertTrue(initial["dialog_visible"])
-        self.assertEqual(initial["dialog_title"], "建议打开管理员按键权限")
-        self.assertIn("用于自定义改键和遥控器语音键", initial["body_text"])
-        self.assertIn("成功后普通启动和自启动不再询问", initial["body_text"])
-        self.assertIn("现在不打开时，只保留 Windows 原始按键", initial["body_text"])
-        self.assertGreaterEqual(
-            initial["body_height"] + 0.5,
-            initial["body_implicit_height"],
-        )
-        self.assertEqual(initial["decline_text"], "不打开")
-        self.assertTrue(initial["decline_flat"])
-        self.assertFalse(initial["decline_highlighted"])
-        self.assertEqual(initial["confirm_text"], "打开")
-        self.assertFalse(initial["confirm_flat"])
-        self.assertTrue(initial["confirm_highlighted"])
-
-        def assert_inside(item, container):
-            self.assertGreaterEqual(item["x"], container["x"] - 0.5)
-            self.assertGreaterEqual(item["y"], container["y"] - 0.5)
-            self.assertLessEqual(item["right"], container["right"] + 0.5)
-            self.assertLessEqual(item["bottom"], container["bottom"] + 0.5)
-
-        viewport = {"x": 0, "y": 0, "right": 640, "bottom": 480}
-        assert_inside(initial["dialog"], viewport)
-        assert_inside(initial["body"], initial["dialog"])
-        assert_inside(initial["decline"], initial["dialog"])
-        assert_inside(initial["confirm"], initial["dialog"])
-        self.assertLessEqual(initial["body"]["bottom"], initial["decline"]["y"] + 0.5)
-        self.assertLessEqual(initial["decline"]["right"], initial["confirm"]["x"] + 0.5)
-
-        self.assertTrue(data["dialog_reopened"])
-        self.assertTrue(data["repair_visible"])
-        self.assertEqual(data["install_call_count"], 0)
-        self.assertEqual(data["saved_offer_id"], "4:" + ("a" * 64))
+        for args in ([], ["--elevated"]):
+            with self.subTest(args=args), tempfile.TemporaryDirectory() as tmpdir:
+                env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LOCALAPPDATA=tmpdir,
+                           RC003_DISABLE_LIVE_INPUT="1")
+                env.pop("REMOTE_MIC_ISOLATED_TEST", None)
+                result = subprocess.run(
+                    [sys.executable, "-c", _HID_HELPER_DIALOG_PROBE_SCRIPT, *args],
+                    env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                data = json.loads(result.stdout.strip().splitlines()[-1])
+                self.assertEqual(data["warnings"], [])
+                self.assertTrue(data["window_visible"])
+                self.assertFalse(data["dialog_visible"])
+                self.assertFalse(data["repair_visible"])
+                self.assertEqual(data["install_call_count"], 0)
+                self.assertFalse(data["saved_offer_id"])
 
     def test_rc003_only_three_page_shell_is_rendered(self):
         import json
@@ -13786,234 +13833,34 @@ class OffscreenQmlLoadTests(unittest.TestCase):
             )
 
         cases = data["status_cases"]
-        self.assertEqual(
-            cases["partial_raw_ready"]["buttons"]["state"], "点击“重启服务”"
-        )
-        self.assertEqual(
-            cases["partial_raw_ready"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(cases["partial_raw_ready"]["action"]["text"], "重启服务")
-        self.assertEqual(
-            cases["partial_raw_ready"]["service"]["state"], "点击“重启服务”"
-        )
-        self.assertTrue(cases["partial_raw_ready"]["action"]["visible"])
-        self.assertEqual(cases["conflict"]["buttons"]["state"], "设备识别异常")
-        self.assertEqual(cases["shared_host"]["buttons"]["state"], "按键来源待区分")
-        self.assertEqual(
-            cases["conflict"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(cases["conflict"]["service"]["state"], "请先处理设备")
-        self.assertFalse(cases["conflict"]["action"]["visible"])
-        self.assertEqual(
-            cases["asleep"]["buttons"]["state"], "未连接"
-        )
-        self.assertEqual(
-            cases["asleep"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["asleep"]["service"]["detail"],
-            "连接遥控器，接收按键和语音",
-        )
-        self.assertFalse(cases["asleep"]["action"]["visible"])
-        self.assertEqual(
-            cases["unpaired_running"]["buttons"]["state"],
-            "请先配对遥控器",
-        )
-        self.assertEqual(
-            cases["unpaired_running"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertFalse(cases["unpaired_running"]["action"]["visible"])
-        self.assertEqual(
-            cases["connected_input_wait"]["buttons"]["state"],
-            "未连接",
-        )
-        self.assertEqual(
-            cases["connected_input_wait"]["service"]["state"], "已连接"
-        )
-        self.assertEqual(
-            cases["connected_input_wait"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertFalse(cases["connected_input_wait"]["action"]["visible"])
-        self.assertEqual(
-            cases["armed_before_first_report"]["buttons"]["state"],
-            "正常",
-        )
-        self.assertEqual(
-            cases["armed_before_first_report"]["service"]["state"],
-            "已连接",
-        )
-        self.assertFalse(
-            cases["armed_before_first_report"]["action"]["visible"]
-        )
-        self.assertEqual(
-            cases["first_hid_input_wait"]["buttons"]["state"],
-            "正在恢复",
-        )
-        self.assertEqual(
-            cases["first_hid_input_wait"]["service"]["state"],
-            "正在等待连接",
-        )
-        self.assertFalse(cases["first_hid_input_wait"]["action"]["visible"])
-        self.assertEqual(
-            cases["first_hid_input_wait_connected"]["buttons"]["state"],
-            "正在恢复",
-        )
-        self.assertEqual(
-            cases["first_hid_input_wait_connected"]["service"]["state"],
-            "已连接",
-        )
-        self.assertFalse(
-            cases["first_hid_input_wait_connected"]["action"]["visible"]
-        )
-        self.assertEqual(
-            cases["verified_hid_without_raw"]["buttons"]["state"],
-            "正在恢复",
-        )
-        self.assertEqual(
-            cases["verified_hid_without_raw"]["service"]["state"],
-            "正在等待连接",
-        )
-        self.assertFalse(cases["verified_hid_without_raw"]["action"]["visible"])
-        self.assertEqual(cases["verified_hid_without_raw"]["action"]["text"], "重新连接")
-        self.assertEqual(cases["first_hid_input_wait_connected"]["buttons"]["detail"],
-                         "按键设备尚未就绪，正在自动重试")
-        self.assertEqual(
-            cases["restart"]["service"]["state"], "点击“重启服务”"
-        )
-        self.assertEqual(cases["restart"]["action"]["text"], "重启服务")
-        self.assertEqual(
-            cases["restart"]["service"]["detail"],
-            "连接遥控器，接收按键和语音",
-        )
-        self.assertNotEqual(
-            cases["restart"]["service"]["color"],
-            cases["connected_input_wait"]["service"]["color"],
-        )
-        self.assertEqual(
-            cases["reconnect"]["service"]["detail"],
-            "连接遥控器，接收按键和语音",
-        )
-        self.assertEqual(
-            cases["reconnect"]["service"]["state"], "点击“重新连接”"
-        )
-        self.assertEqual(cases["reconnect"]["action"]["text"], "重新连接")
-        self.assertEqual(
-            cases["retry_wait"]["service"]["state"], "点击“重新连接”"
-        )
-        self.assertEqual(cases["retry_wait"]["action"]["text"], "重新连接")
-        self.assertEqual(
-            cases["connecting"]["service"]["state"], "正在连接遥控器"
-        )
-        self.assertFalse(cases["connecting"]["action"]["visible"])
-        self.assertEqual(
-            cases["voice_recovering"]["buttons"]["state"], "正在检查"
-        )
-        self.assertEqual(
-            cases["voice_recovering"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(cases["voice_recovering"]["service"]["state"], "已连接")
-        self.assertEqual(
-            cases["voice_recovering"]["service"]["detail"],
-            "连接遥控器，接收按键和语音",
-        )
-        self.assertFalse(cases["voice_recovering"]["action"]["visible"])
-        self.assertEqual(cases["hid_recovering"]["buttons"]["state"], "正在检查")
-        self.assertFalse(cases["hid_recovering"]["action"]["visible"])
-        self.assertEqual(
-            cases["voice_failed"]["buttons"]["state"], "点击“重启服务”"
-        )
-        self.assertEqual(
-            cases["voice_failed"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["unknown"]["service"]["state"], "正在等待连接"
-        )
-        self.assertEqual(
-            cases["unknown"]["service"]["detail"],
-            "连接遥控器，接收按键和语音",
-        )
-        self.assertEqual(
-            cases["raw_ready_hid_wait"]["buttons"]["state"],
-            "未连接",
-        )
-        self.assertEqual(
-            cases["raw_ready_hid_wait"]["service"]["state"], "已连接"
-        )
-        self.assertFalse(cases["raw_ready_hid_wait"]["action"]["visible"])
-        self.assertEqual(
-            cases["raw_failed_hid_wait"]["buttons"]["state"],
-            "点击“重启服务”",
-        )
-        self.assertEqual(
-            cases["raw_failed_hid_wait"]["service"]["state"],
-            "点击“重启服务”",
-        )
-        self.assertEqual(
-            cases["raw_failed_hid_wait"]["action"]["text"], "重启服务"
-        )
-        self.assertEqual(
-            cases["raw_failure"]["buttons"]["state"], "点击“重新检查”"
-        )
-        self.assertEqual(
-            cases["raw_failure"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["raw_asleep"]["buttons"]["state"], "未连接"
-        )
-        self.assertEqual(
-            cases["raw_asleep"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["raw_unpaired"]["buttons"]["state"], "请先配对遥控器"
-        )
-        self.assertEqual(
-            cases["raw_unpaired"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["helper_disabled"]["buttons"]["state"], "点击“启用改键”"
-        )
-        self.assertEqual(
-            cases["helper_disabled"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["helper_permission"]["buttons"]["state"], "点击“修复权限”"
-        )
-        self.assertEqual(
-            cases["helper_permission"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["helper_version"]["buttons"]["state"], "请安装兼容版"
-        )
-        self.assertEqual(
-            cases["helper_version"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["helper_cleanup"]["buttons"]["state"], "点击“完成清理”"
-        )
-        self.assertEqual(
-            cases["helper_cleanup"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
-        self.assertEqual(
-            cases["helper_account"]["buttons"]["state"], "请更换账号"
-        )
-        self.assertEqual(
-            cases["helper_account"]["buttons"]["detail"],
-            "让遥控器按键在电脑上生效",
-        )
+        confirmed_connected = {
+            "partial_raw_ready", "shared_host", "connected_input_wait",
+            "armed_before_first_report", "first_hid_input_wait_connected",
+            "restart", "voice_recovering", "hid_recovering", "voice_failed",
+            "raw_ready_hid_wait",
+        }
+        button_evidence = {
+            "shared_host": "按键来源无法确认",
+            "helper_cleanup": "请完成清理",
+        }
+        for name, case in cases.items():
+            with self.subTest(state=name):
+                self.assertEqual(case["buttons"]["state"], button_evidence.get(name, ""))
+                self.assertEqual(case["buttons"]["detail"], "检查收键是否完整。漏键可重启电脑或导出日志反馈。")
+                self.assertEqual(case["service"]["detail"], "将遥控与无线麦软件连接。")
+                service = ("遥控器已连接" if name in confirmed_connected else
+                           "连接失败" if name == "retry_wait" else
+                           "正在连接" if name == "connecting" else "未连接")
+                self.assertEqual(case["service"]["state"], service)
+                if name in confirmed_connected:
+                    self.assertFalse(case["action"]["visible"])
+        for name in ("raw_failed_hid_wait", "reconnect", "retry_wait"):
+            self.assertTrue(cases[name]["action"]["visible"])
+            self.assertEqual(cases[name]["action"]["text"], "重新连接")
+        for name in ("raw_failure", "raw_asleep", "raw_unpaired"):
+            self.assertEqual(cases[name]["action"]["text"], "连接遥控")
+        for name in ("asleep", "unpaired_running", "connecting", "conflict"):
+            self.assertFalse(cases[name]["action"]["visible"])
 
         for style, style_data in style_results.items():
             with self.subTest(style=style, check="status_geometry"):
@@ -14037,6 +13884,9 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                         style_action_columns[0]["width"],
                         delta=0.5,
                     )
+                current_device_name = style_data["current_device_name"]
+                self.assertTrue(current_device_name["text"].endswith(" · AAAAAA"))
+                self.assertGreater(current_device_name["width"], 0)
                 for case in style_data["status_cases"].values():
                     for row_name in ("device", "buttons", "service"):
                         row = case[row_name]
@@ -14046,21 +13896,21 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                             row["state_implicit_width"],
                         )
                         if row_name == "device":
-                            # The physical-remote label can elide in the fixed
-                            # first row; InlineSettingsRow supplies its tooltip.
-                            self.assertTrue(row["detail"].endswith(" · AAAAAA"))
-                            self.assertGreater(row["detail_width"], 0)
+                            self.assertEqual(row["detail"], "")
                         else:
                             self.assertFalse(row["detail_truncated"])
                             self.assertGreaterEqual(
-                                row["detail_width"] + 0.5,
-                                row["detail_implicit_width"],
+                                row["detail_width"] + 0.5, row["detail_content_width"]
+                            )
+                            self.assertGreaterEqual(
+                                row["detail_height"] + 0.5, row["detail_content_height"]
                             )
                         if row["center_delta"] is not None:
                             self.assertLessEqual(row["center_delta"], 0.5)
                         if row["title_center_delta"] is not None:
                             self.assertLessEqual(row["title_center_delta"], 0.5)
-    def test_three_page_shell_fits_compact_viewports_without_horizontal_overflow(self):
+
+    def test_settings_pages_fit_compact_viewports_without_horizontal_overflow(self):
         import json
         import subprocess
 
@@ -14109,15 +13959,16 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                 device_items = data["pages"]["device"]["items"]
                 runtime_row = device_items["runtimeLogRow"]
                 update_button = device_items["checkApplicationUpdateButton"]
-                log_button = device_items["deviceOpenLogButton"]
-                location_link = device_items["deviceLogLocationLink"]
+                support_items = data["pages"]["support"]["items"]
+                log_button = support_items["supportExportLink"]
+                location_link = support_items["supportLogLocationLink"]
                 usage_link = device_items["deviceUsageLink"]
-                diagnostic_row = device_items["diagnosticTraceRow"]
+                diagnostic_row = support_items["diagnosticTraceRow"]
                 self.assertTrue(update_button["visible"])
                 self.assertTrue(log_button["visible"])
                 self.assertLessEqual(usage_link["right"], update_button["x"] + 0.5)
                 self.assertTrue(location_link["visible"])
-                self.assertAlmostEqual(usage_link["right"], location_link["right"], delta=1.1)
+                self.assertLessEqual(diagnostic_row["bottom"], support_items["feedbackQqRow"]["y"] + 1)
                 self.assertLess(log_button["right"], location_link["x"])
                 for button, row in (
                     (update_button, runtime_row), (usage_link, runtime_row),
@@ -14148,6 +13999,7 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                     "deviceTabButton",
                     "mappingTabButton",
                     "voiceTabButton",
+                    "supportTabButton",
                 ):
                     background = nav[button_name + "_background"]
                     button = nav[button_name]
@@ -14178,15 +14030,16 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                     device_items["currentDeviceRow"]["y"] + 1,
                 )
                 for first, second in (
-                    ("currentDeviceRow", "buttonReceiverRow"),
-                    ("buttonReceiverRow", "remoteServiceRow"),
-                    ("remoteServiceRow", "runtimeLogRow"),
+                    ("currentDeviceRow", "remoteServiceRow"),
+                    ("remoteServiceRow", "buttonReceiverRow"),
+                    ("buttonReceiverRow", "virtualAudioStatusRow"),
+                    ("virtualAudioStatusRow", "microphoneTestRow"),
                 ):
                     self.assertLessEqual(
                         device_items[first]["bottom"], device_items[second]["y"] + 1
                     )
                 self.assertLessEqual(
-                    device_items["runtimeLogRow"]["bottom"],
+                    device_items["remoteServiceRow"]["bottom"],
                     device_items["desktopBehaviorSection"]["y"] + 1,
                 )
                 self.assertGreaterEqual(
@@ -14194,10 +14047,10 @@ class OffscreenQmlLoadTests(unittest.TestCase):
                     device_items["desktopBehaviorSection"]["y"],
                 )
                 for first, second in (
-                    ("desktopBehaviorSectionTitle", "launchAtLoginRow"),
+                    ("desktopBehaviorSectionTitle", "runtimeLogRow"),
+                    ("runtimeLogRow", "launchAtLoginRow"),
                     ("launchAtLoginRow", "launchBridgeOnAppStartRow"),
-                    ("launchBridgeOnAppStartRow", "diagnosticTraceRow"),
-                    ("diagnosticTraceRow", "closeBehaviorRow"),
+                    ("launchBridgeOnAppStartRow", "closeBehaviorRow"),
                 ):
                     self.assertLessEqual(
                         device_items[first]["bottom"],
@@ -15687,6 +15540,7 @@ for key, object_name in value_names.items():
     value_geometries[key] = _geometry(item)
 
 power_card = cards["power"]
+scrollable = float(mapping_list.property("contentHeight")) > float(mapping_list.property("height")) + 0.5
 click_point = power_card.mapToScene(
     QPointF(power_card.property("width") / 2.0, power_card.property("height") / 2.0)
 ).toPoint()
@@ -15783,6 +15637,14 @@ results_out = {
     },
     "actions_panel": _geometry(actions_panel),
     "mapping_list": _geometry(mapping_list),
+    "mapping_list_content_height": float(mapping_list.property("contentHeight")),
+    "mapping_list_scrollable": scrollable,
+    "connector_z_ordered": (
+        float(mapping_lines.property("z")) < float(left_cards.property("z"))
+        and float(active_mapping_line.property("z")) < float(left_cards.property("z"))
+        and float(mapping_lines.property("z")) < float(right_cards.property("z"))
+        and float(active_mapping_line.property("z")) < float(right_cards.property("z"))
+    ),
     "canvases": {
         "base": _geometry(mapping_lines),
         "active": _geometry(active_mapping_line),
@@ -15810,6 +15672,30 @@ results_out = {
     "viewport_width": window.property("width"),
     "viewport_height": window.property("height"),
 }
+if scrollable:
+    assert QMetaObject.invokeMethod(editor, "close", Qt.ConnectionType.DirectConnection)
+    QTest.qWait(250)
+    _render(window, app, 5)
+    assert not editor.property("visible")
+    bottom_button_id, bottom_card = max(cards.items(), key=lambda kv: _geometry(kv[1])["y"])
+    mapping_list.setProperty(
+        "contentY",
+        float(mapping_list.property("contentHeight")) - float(mapping_list.property("height")),
+    )
+    _render(window, app, 5)
+    results_out["scrolled_bottom_card"] = _geometry(bottom_card)
+    QTest.mouseClick(
+        window,
+        Qt.LeftButton,
+        Qt.NoModifier,
+        bottom_card.mapToScene(
+            QPointF(bottom_card.property("width") / 2.0, bottom_card.property("height") / 2.0)
+        ).toPoint(),
+    )
+    _render(window, app, 5)
+    results_out["scrolled_bottom_clickable"] = (
+        bool(editor.property("visible")) and controller.property("selectedButtonId") == bottom_button_id
+    )
 controller.shutdownBackgroundTasks()
 m._shutdown_diagnostics_workers()
 print(json.dumps(results_out))
@@ -16025,11 +15911,12 @@ class ButtonsPageMappingCardTests(unittest.TestCase):
         self.assertAlmostEqual(right_center, ok_center, delta=1)
         self.assertNotAlmostEqual(right_hotspot["right"], ok_hotspot["right"], delta=1)
         board = data["mapping_list"]
+        content_bottom = board["y"] + max(board["height"], data["mapping_list_content_height"])
         for canvas in data["canvases"].values():
             self.assertAlmostEqual(canvas["x"], board["x"], delta=1)
             self.assertAlmostEqual(canvas["y"], board["y"], delta=1)
             self.assertAlmostEqual(canvas["right"], board["right"], delta=1)
-            self.assertAlmostEqual(canvas["bottom"], board["bottom"], delta=1)
+            self.assertAlmostEqual(canvas["bottom"], content_bottom, delta=1)
 
     def test_board_fits_default_minimum_and_large_windows(self):
         viewports = (
@@ -16047,7 +15934,13 @@ class ButtonsPageMappingCardTests(unittest.TestCase):
             self.assertLessEqual(
                 data["view_switcher"]["bottom"], data["mapping_list"]["y"] + 1
             )
+            content_bottom = data["mapping_list"]["y"] + max(
+                data["mapping_list"]["height"], data["mapping_list_content_height"]
+            )
             self.assertLessEqual(data["mapping_list"]["bottom"], data["actions_panel"]["y"] + 1)
+            self.assertTrue(data["connector_z_ordered"])
+            self.assertEqual(data["selected_after_power_click"], "power")
+            self.assertTrue(data["editor_visible"])
             self.assertEqual(data["device_track"]["current_text"], "小米遥控器2 Pro")
             self.assertEqual(data["device_track"]["future_text"], "谷歌 Chromecast 遥控器")
             self.assertTrue(data["device_track"]["current_highlighted"])
@@ -16061,14 +15954,24 @@ class ButtonsPageMappingCardTests(unittest.TestCase):
             self.assertLess(data["photo"]["sidebar"]["x"], data["right_cards"]["x"])
             for card_column in (data["left_cards"], data["right_cards"]):
                 self.assertGreaterEqual(card_column["y"], data["mapping_list"]["y"] - 1)
-                self.assertLessEqual(
-                    card_column["bottom"], data["mapping_list"]["bottom"] + 1
-                )
+                if data["mapping_list_scrollable"]:
+                    self.assertLessEqual(card_column["bottom"], content_bottom + 1)
+                else:
+                    self.assertLessEqual(
+                        card_column["bottom"], data["mapping_list"]["bottom"] + 1
+                    )
+            if data["mapping_list_scrollable"]:
+                bottom_card = data["scrolled_bottom_card"]
+                self.assertGreaterEqual(bottom_card["y"], data["mapping_list"]["y"] - 1)
+                self.assertLessEqual(bottom_card["bottom"], data["mapping_list"]["bottom"] + 1)
+                self.assertLessEqual(bottom_card["bottom"], height + 1)
+                self.assertTrue(data["scrolled_bottom_clickable"])
             for card in data["cards"].values():
                 self.assertGreaterEqual(card["height"], 48)
                 self.assertLessEqual(card["height"], 50)
                 self.assertLessEqual(card["right"], width + 1)
-                self.assertLessEqual(card["bottom"], height + 1)
+                if not data["mapping_list_scrollable"]:
+                    self.assertLessEqual(card["bottom"], height + 1)
     def test_power_card_gesture_cells_are_equal_and_aligned(self):
         for style, width, height in (("Basic", 720, 500), ("Basic", 640, 480), ("FluentWinUI3", 720, 500)):
             data = self._run_probe(width, height, style)

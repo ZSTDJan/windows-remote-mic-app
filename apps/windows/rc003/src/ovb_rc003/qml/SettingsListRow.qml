@@ -9,6 +9,7 @@ Rectangle {
     property string descriptionText: ""
     property string descriptionObjectName: ""
     property bool inlineDescription: false
+    property bool wrapDescription: false
     property bool showDivider: true
     default property alias actionData: actionRow.data
 
@@ -62,9 +63,9 @@ Rectangle {
                 Layout.fillWidth: true
                 Layout.alignment: Qt.AlignVCenter
                 text: root.descriptionText
-                maximumLineCount: 1
-                elide: Text.ElideRight
-                wrapMode: Text.NoWrap
+                maximumLineCount: root.wrapDescription ? 2147483647 : 1
+                elide: root.wrapDescription ? Text.ElideNone : Text.ElideRight
+                wrapMode: root.wrapDescription ? Text.Wrap : Text.NoWrap
                 HoverHandler { id: descriptionHover }
                 CompactToolTip {
                     tokens: root.tokens

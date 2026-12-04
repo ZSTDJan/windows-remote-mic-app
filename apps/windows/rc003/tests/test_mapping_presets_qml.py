@@ -201,6 +201,22 @@ try:
     assert combo.property('count') == 3 and combo.property('currentIndex') == 2
     assert json.dumps(controller._bindings, sort_keys=True) == legacy_before
     invoke('mappingPresetsDialog', 'reject')
+    # An unrecognized current mapping is explained before copy/export.
+    # Known backups stay usable while the voice shortcut is being processed.
+    controller._bindings['bindings']['mic'] = {'kind': 'voice_toggle_switch', 'keys': []}
+    controller._voice_hotkey_busy = True
+    click('manageMappingPresetsButton')
+    assert dialog.property('visible') and combo.property('count') == 3
+    assert '单击' in find('mappingPresetMessage').property('text')
+    assert '动作无法识别' in find('mappingPresetMessage').property('text')
+    assert not find('copyMappingPresetButton').property('enabled')
+    assert not find('exportMappingPresetButton').property('enabled')
+    dialog.setProperty('selectedId', compatible)
+    tick()
+    assert find('exportMappingPresetButton').property('enabled')
+    assert find('mappingPresetMessage').property('text') == ''
+    controller._voice_hotkey_busy = False
+    invoke('mappingPresetsDialog', 'reject')
     assert not warnings, warnings
     print(json.dumps({'profile': profile, 'warnings': warnings, 'width': 640, 'height': 480}))
     window.hide()

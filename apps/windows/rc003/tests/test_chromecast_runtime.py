@@ -159,13 +159,22 @@ class LayoutTests(unittest.TestCase):
             self.resolve([])
 
 
-class DeviceDiscoveryTests(unittest.IsolatedAsyncioTestCase):
-    @staticmethod
-    def _paired_id(radio_address, peer_address=0xAABBCCDDEEFF):
-        radio = radio_address.to_bytes(6, "big").hex(":")
-        peer = peer_address.to_bytes(6, "big").hex(":")
-        return f"BluetoothLE#BluetoothLE{radio}-{peer}"
+_WATCHED_RADIO_ADDRESS = 0x102030405060
+_STALE_RADIO_ADDRESS = 0x112233445566
+_OTHER_RADIO_ADDRESS = 0x112233445567
+_PEER_ADDRESS = 0xAABBCCDDEEFF
+_OTHER_PEER_ADDRESS = 0xAABBCCDDEE00
 
+
+def _ble_endpoint_id(radio: int, peer: int, *, upper_peer: bool = False) -> str:
+    radio_hex = radio.to_bytes(6, "big").hex(":")
+    peer_hex = peer.to_bytes(6, "big").hex(":")
+    if upper_peer:
+        peer_hex = peer_hex.upper()
+    return f"BluetoothLE#BluetoothLE{radio_hex}-{peer_hex}"
+
+
+class DeviceDiscoveryTests(unittest.IsolatedAsyncioTestCase):
     @staticmethod
     def _discovery(records):
         callbacks = {}
@@ -178,7 +187,7 @@ class DeviceDiscoveryTests(unittest.IsolatedAsyncioTestCase):
             callbacks["enumeration_completed"](None, None)
         watcher.start = start
         adapter = SimpleNamespace(get_device_selector=lambda: "radio", from_id_async=mock.AsyncMock(
-            return_value=SimpleNamespace(device_id="radio", bluetooth_address=0x102030405060)))
+            return_value=SimpleNamespace(device_id="radio", bluetooth_address=_WATCHED_RADIO_ADDRESS)))
         ble = SimpleNamespace(get_device_selector_from_pairing_state=lambda _: "paired", from_id_async=mock.AsyncMock(
             side_effect=lambda endpoint: SimpleNamespace(device_id=endpoint, close=mock.Mock())))
         infos = SimpleNamespace(create_watcher_aqs_filter=lambda _: watcher,
@@ -204,8 +213,8 @@ class DeviceDiscoveryTests(unittest.IsolatedAsyncioTestCase):
         watcher.stop.assert_called_once()
 
     async def test_duplicate_pairing_opens_only_the_endpoint_on_the_watched_radio(self):
-        current = self._paired_id(0x102030405060).upper()
-        stale = self._paired_id(0x112233445566)
+        current = _ble_endpoint_id(_WATCHED_RADIO_ADDRESS, _PEER_ADDRESS, upper_peer=True)
+        stale = _ble_endpoint_id(_STALE_RADIO_ADDRESS, _PEER_ADDRESS)
         other = SimpleNamespace(id="other-device", name="Chromecast Remote", entity="b" * 64)
         for ids in ((stale, current), (current, stale)):
             with self.subTest(stale_first=ids[0] == stale):
@@ -226,10 +235,10 @@ class DeviceDiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 watcher.stop.assert_called_once()
 
     async def test_unverified_duplicate_pairing_never_opens_an_endpoint(self):
-        current = self._paired_id(0x102030405060)
-        stale = self._paired_id(0x112233445566)
-        other_peer = self._paired_id(0x112233445566, 0xAABBCCDDEE00)
-        other_radio = self._paired_id(0x112233445567)
+        current = _ble_endpoint_id(_WATCHED_RADIO_ADDRESS, _PEER_ADDRESS)
+        stale = _ble_endpoint_id(_STALE_RADIO_ADDRESS, _PEER_ADDRESS)
+        other_peer = _ble_endpoint_id(_STALE_RADIO_ADDRESS, _OTHER_PEER_ADDRESS)
+        other_radio = _ble_endpoint_id(_OTHER_RADIO_ADDRESS, _PEER_ADDRESS)
         for ids, change, reason in (
             ((current, "opaque"), None, "source_unconfirmed"),
             ((current, other_peer), None, "source_unconfirmed"),
@@ -1049,6 +1058,19 @@ class ProductRoutingTests(_AppWiringTestCase):
         xiaomi_release.assert_not_called()
         self.assertEqual(self.app._runtime_raw_input_state, "chromecast_ready")
 
+    def test_button_evidence_is_reset_for_a_new_receiver(self):
+        self.app._set_runtime_input_state(raw_input_state="chromecast_ready")
+        self.app._record_runtime_button("chromecast")
+        first = bridge_runtime_status.read_status(self.app._config_root)
+        self.assertIsNotNone(first.last_button_at)
+        self.app._set_runtime_input_state(raw_input_state="chromecast_recovering")
+        self.app._set_runtime_input_state(raw_input_state="chromecast_ready")
+        new = bridge_runtime_status.read_status(self.app._config_root)
+        self.assertIsNone(new.last_button_at)
+        self.app._record_runtime_button("chromecast")
+        new = bridge_runtime_status.read_status(self.app._config_root)
+        self.assertIsNotNone(new.last_button_at)
+
     def test_product_start_reaches_default_wetype_sender_with_keyboard_safety(self):
         from ovb_rc003 import wetype_control_windows, win32_input
         from ovb_rc003.chromecast_voice_host import VoiceHost
@@ -1201,7 +1223,7 @@ class DetectionUiTests(unittest.TestCase):
              mock.patch.object(controller, "_begin_input_operation_start") as start:
             controller.startKeyDetection()
         start.assert_not_called()
-        self.assertIn("另一项按键操作尚未结束", controller.errorMessage)
+        self.assertIn("请先结束正在进行的按键操作", controller.errorMessage)
         self.assertEqual(controller.errorMessage, controller.keyDetectionText)
         logger.info.assert_called_once_with("key detection start blocked: %s", "input_capture_busy")
 
@@ -1250,7 +1272,7 @@ class DetectionUiTests(unittest.TestCase):
         status = bridge_runtime_status.BridgeRuntimeStatus(3, bridge_runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE,
             os.getpid(), time.time(), raw_input_state="chromecast_sensitive_logging_disabled", hid_tap_state="not_used")
         text = controller._describe_runtime_status(status)
-        self.assertIn("重新使用谷歌遥控器", text)
+        self.assertIn("启动遥控器服务", text)
         self.assertIn("语音请先用微信输入法验证", text)
         self.assertNotIn("小米", text)
         status = dataclasses.replace(status, voice_runtime_state="host_start_failed")

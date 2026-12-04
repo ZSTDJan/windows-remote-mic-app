@@ -152,12 +152,6 @@ jobs:
           ./build/fetch-vb-cable.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Fetch and verify Frida Gadget
-        shell: pwsh
-        run: |
-          ./build/fetch-frida-gadget.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
       - name: Capture checked build inputs
         shell: pwsh
         run: |
@@ -284,6 +278,9 @@ jobs:
           $env:RC003_BUILD_SOURCE_ROOT = (Resolve-Path "build/cython-stage/src").Path
           python -m PyInstaller build/RemoteMicRC003.spec --distpath dist --workpath build/pyinstaller-work --noconfirm
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          . ./build/portable-layout.ps1
+          $builtPaths = Get-RC003BuildProductPaths -RC003Root $rc003Root -BuildRoot $buildRoot -PythonExecutable "python"
+          Copy-RC003PortableKeyboardRuntime -RC003Root $rc003Root -RuntimeDirectory $builtPaths.RuntimeRoot
           $inputStateAfterBuild = Get-RC003BuildInputState -RC003Root $rc003Root -RepoRoot $repoRoot
           if (
             $inputStateAfterBuild.FileCount -ne $inputState.FileCount -or
@@ -303,7 +300,7 @@ jobs:
               [string[]]$ArgumentList,
               [string]$Step
             )
-            $process = Start-Process -FilePath $FilePath -ArgumentList $ArgumentList -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+            $process = Start-Process -FilePath $FilePath -WorkingDirectory (Split-Path -Parent $FilePath) -ArgumentList $ArgumentList -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
             if ($process.ExitCode -ne 0) {
               throw "$Step failed with exit code $($process.ExitCode)"
             }
@@ -433,6 +430,7 @@ jobs:
           Copy-Item -Path "../../../THIRD_PARTY_LICENSES" -Destination (Join-Path $documentationDir "THIRD_PARTY_LICENSES") -Recurse -Force
           Copy-Item -Path "ATTRIBUTION.md" -Destination (Join-Path $documentationDir "ATTRIBUTION.md") -Force
           Copy-Item -Path "installer/readme-portable-rc003.txt" -Destination (Join-Path $documentationDir ([string]$productPresentation.portable_readme_name)) -Force
+          Copy-RC003PortableReportLauncher -RC003Root $rc003Root -DocumentationDirectory $documentationDir -ProductPresentation $productPresentation
 
           Assert-RC003PortableStagingRoot -StagingDirectory $stagingDir -ProductPresentation $productPresentation
           $zipPath = "dist/portable/无线麦-Windows-$version-免安装.zip"

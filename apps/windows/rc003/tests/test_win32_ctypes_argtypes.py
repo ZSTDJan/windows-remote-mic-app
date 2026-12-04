@@ -222,14 +222,14 @@ class PostMessageWArgtypeTests(unittest.TestCase):
         self.assertEqual(received["hwnd"], self._PLAUSIBLE_X64_HANDLE)
         self.assertEqual(received["msg"], self._WM_CLOSE)
 
-    def test_post_close_message_declares_the_full_real_prototype(self):
-        # Structural source check: _post_close_message must declare all
+    def test_post_window_message_declares_the_full_real_prototype(self):
+        # Structural source check: the window message helper must declare all
         # four parameter types plus a restype, not rely on ctypes defaults
         # for any of them - defends against a partial fix that only
         # prototypes some of PostMessageW's four parameters.
         from tests.source_contract import source_text
 
-        source = source_text(raw_input_windows.RawInputButtonListener._post_close_message)
+        source = source_text(raw_input_windows.RawInputButtonListener._post_window_message)
         self.assertIn("PostMessageW.argtypes", source)
         self.assertIn("PostMessageW.restype", source)
         for token in (

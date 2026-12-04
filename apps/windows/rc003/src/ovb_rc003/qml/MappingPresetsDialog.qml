@@ -14,6 +14,7 @@ SettingsDialog {
         && !importDialog.visible && !exportDialog.visible
     property string selectedId: ""
     property string message: ""
+    readonly property bool readOnly: SettingsController.configurationReadOnly
     readonly property var rows: SettingsController.mappingPresets
     readonly property int selectedIndex: {
         for (let i = 0; i < rows.length; ++i)
@@ -22,6 +23,7 @@ SettingsDialog {
     }
     readonly property string selectedName: selectedIndex >= 0 ? rows[selectedIndex].name : ""
     readonly property bool selectedAutomatic: selectedIndex >= 0 && rows[selectedIndex].automatic
+    readonly property string selectedProblem: selectedIndex >= 0 ? rows[selectedIndex].problem : ""
     readonly property int appliedIndex: {
         for (let i = 0; i < rows.length; ++i)
             if (rows[i].applied) return i
@@ -33,7 +35,7 @@ SettingsDialog {
         message = result.message
         if (result.ok && operation !== "export") selectedId = result.id
         Qt.callLater(syncSelection)
-        return result.ok
+        return result
     }
     function askName(operation) {
         nameDialog.operation = operation
@@ -76,14 +78,17 @@ SettingsDialog {
                 displayText: root.selectedIndex >= 0 ? root.selectedName
                     : qsTr("请选择配置")
                 enabled: count > 0
-                onActivated: index => root.selectedId = model[index].id
+                onActivated: index => {
+                    root.message = ""
+                    root.selectedId = model[index].id
+                }
                 onModelChanged: Qt.callLater(root.syncSelection)
                 onCountChanged: Qt.callLater(root.syncSelection)
             }
             CompactButton {
                 objectName: "applyMappingPresetButton"
                 tokens: root.tokens; text: qsTr("应用配置"); highlighted: true
-                enabled: root.selectedIndex >= 0 && !root.selectedAutomatic
+                enabled: !root.readOnly && root.selectedIndex >= 0 && !root.selectedAutomatic && !root.selectedProblem
                 onClicked: root.confirm("apply")
             }
         }
@@ -93,26 +98,26 @@ SettingsDialog {
             CompactButton {
                 objectName: "copyMappingPresetButton"
                 tokens: root.tokens; text: qsTr("复制配置")
-                enabled: root.selectedIndex >= 0
+                enabled: !root.readOnly && root.selectedIndex >= 0 && !root.selectedProblem
                 onClicked: root.askName("copy")
             }
             CompactButton {
                 objectName: "renameMappingPresetButton"
                 tokens: root.tokens; text: qsTr("重命名")
-                enabled: root.selectedIndex >= 0 && !root.selectedAutomatic
+                enabled: !root.readOnly && root.selectedIndex >= 0 && !root.selectedAutomatic
                 onClicked: root.askName("rename")
             }
             CompactButton {
                 objectName: "deleteMappingPresetButton"
                 tokens: root.tokens; text: qsTr("删除")
-                enabled: root.selectedIndex >= 0 && !root.selectedAutomatic
+                enabled: !root.readOnly && root.selectedIndex >= 0 && !root.selectedAutomatic
                 onClicked: root.confirm("delete")
             }
             Item { Layout.fillWidth: true }
             CompactButton {
                 objectName: "exportMappingPresetButton"
                 tokens: root.tokens; text: qsTr("导出")
-                enabled: root.selectedIndex >= 0
+                enabled: root.selectedIndex >= 0 && !root.selectedProblem && (!root.readOnly || !root.selectedAutomatic)
                 onClicked: {
                     exportDialog.targetId = root.selectedId
                     exportDialog.open()
@@ -121,6 +126,7 @@ SettingsDialog {
             CompactButton {
                 objectName: "importMappingPresetButton"
                 tokens: root.tokens; text: qsTr("导入")
+                enabled: !root.readOnly
                 onClicked: importDialog.open()
             }
         }
@@ -132,7 +138,7 @@ SettingsDialog {
                 tokens: root.tokens; kind: noteKind
                 Layout.fillWidth: true
                 textFormat: Text.PlainText
-                text: root.message
+                text: root.message || root.selectedProblem
                 visible: text.length > 0
                 wrapMode: Text.WrapAnywhere
             }
@@ -140,7 +146,9 @@ SettingsDialog {
                 objectName: "mappingPresetHelp"
                 tokens: root.tokens; kind: noteKind
                 Layout.fillWidth: true
-                text: qsTr("按键自动保存；复制可保留副本，导出可备份。仅含当前型号的按键和备注。")
+                text: root.readOnly
+                    ? qsTr("可导出已有的配置备份")
+                    : qsTr("配置包含按键映射和备注，仅适用于同型号遥控器。")
                 wrapMode: Text.WordWrap
             }
         }
@@ -164,6 +172,7 @@ SettingsDialog {
                 Layout.fillWidth: true
                 maximumLength: 64
                 placeholderText: qsTr("输入配置名称")
+                Accessible.name: placeholderText
                 onAccepted: nameDialog.accept()
             }
             UiLabel {
@@ -176,7 +185,8 @@ SettingsDialog {
             }
         }
         onAccepted: {
-            if (!root.run(operation, targetId, nameField.text)) {
+            const result = root.run(operation, targetId, nameField.text)
+            if (!result.ok && result.retryName) {
                 errorText = root.message
                 Qt.callLater(function() { nameDialog.open(); nameField.forceActiveFocus() })
             }

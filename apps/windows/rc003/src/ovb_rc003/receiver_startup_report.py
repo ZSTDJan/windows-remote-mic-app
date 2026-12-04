@@ -47,7 +47,7 @@ def _error(exc):
 
 
 def temporary_roots():
-    """Report sources separately; Python fallback is not Frida's effective root."""
+    """Report configured sources separately, including the Windows default."""
     roots = {key: os.environ.get(key, '') for key in ('TEMP', 'TMP', 'TMPDIR')}
     buffer = C.create_unicode_buffer(32768)
     kernel = C.WinDLL('kernel32', use_last_error=True)
@@ -161,9 +161,13 @@ def event_query(channel):
 
 def worker(folder):
     from .hid_elevation_windows import query_process_elevated
+    from . import chromecast_diagnostics_windows, remote_selection
 
     directory = Path(folder)
     request = json.loads((directory / 'request.json').read_text(encoding='utf-8'))
+    selected = request.pop('selected', '') if isinstance(request, dict) else ''
+    if selected and not remote_selection.valid_key(selected):
+        return 2
     if request != {'kind': 'receiver_startup_report', 'schema': 1}:
         return 2
     with (directory / 'evidence.jsonl').open('x', encoding='utf-8') as stream:
@@ -175,7 +179,6 @@ def worker(folder):
                            temp_probe_scope='new_owned_files_only', receiver_attach_performed=False)
         for name, fetch in (
             ('elevated', query_process_elevated),
-            ('frida_version', lambda: __import__('frida').__version__),
             ('executable_sha256', lambda: hashlib.sha256(Path(sys.executable).read_bytes()).hexdigest()),
         ):
             try:
@@ -183,6 +186,7 @@ def worker(folder):
             except Exception as exc:
                 emit('collection_error', dict(section=name, **_error(exc)))
         emit('environment', environment)
+        emit('bluetooth_radios', chromecast_diagnostics_windows.radio_snapshot(selected))
         try:
             checked_roots = {}
             for label, value in temporary_roots().items():
@@ -249,7 +253,12 @@ def collect(destination, *, root=None, timeout=TIMEOUT, cancel=None, overwrite=F
     except OSError:
         return log_export.ExportResult('write_failed')
     try:
-        outcome, child_code, error = _collect_evidence(directory, timeout, cancel)
+        from . import config, remote_selection
+        try:
+            selected = remote_selection.active_key(config.load_config(config.config_path(root)))
+        except (OSError, ValueError, TypeError):
+            selected = ''
+        outcome, child_code, error = _collect_evidence(directory, timeout, cancel, selected)
         if discard_on_cancel and cancel is not None and cancel.is_set():
             return log_export.ExportResult('cancelled')
         records = []
@@ -275,6 +284,7 @@ def collect(destination, *, root=None, timeout=TIMEOUT, cancel=None, overwrite=F
         if outcome == 'complete':
             if not any(row.get('kind') == 'completion' for row in records) or any(
                 row.get('kind') in {'capture_loss', 'collection_error'}
+                or (row.get('kind') == 'bluetooth_radios' and row['data'].get('state') != 'read')
                 or (row.get('kind') == 'windows_events' and row['data'].get('outcome') != 'captured')
                 for row in records
             ):
@@ -300,12 +310,13 @@ def collect(destination, *, root=None, timeout=TIMEOUT, cancel=None, overwrite=F
             pass
 
 
-def _collect_evidence(directory, timeout, cancel):
+def _collect_evidence(directory, timeout, cancel, selected=''):
     job = process = None
     error = None
     outcome = 'timeout'
     try:
-        (directory / 'request.json').write_text(json.dumps({'kind': 'receiver_startup_report', 'schema': 1}), encoding='utf-8')
+        request = {'kind': 'receiver_startup_report', 'schema': 1, 'selected': selected}
+        (directory / 'request.json').write_text(json.dumps(request), encoding='utf-8')
         job = _Job()
         process = subprocess.Popen(_child_command(directory), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)

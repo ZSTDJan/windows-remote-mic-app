@@ -139,6 +139,67 @@ class EntitySettingsTests(unittest.TestCase):
         self.assertEqual(restored["gain_db"], 7)
         self.assertEqual(mappings["display_notes"]["ok"]["single_click"], "原设备")
 
+    def test_ambiguous_legacy_settings_only_move_to_the_explicitly_chosen_xiaomi(self):
+        data = config.load_config(self.settings)
+        data[selection.KEY] = selection.empty_selection()
+        config.save_config(self.settings, data)
+        registered = selected(A, selection.RC003_PROFILE)
+        first, _ = config.switch_remote_settings(
+            self.settings, self.bindings, registered, allow_legacy_binding=False)
+        self.assertTrue(config.has_unassigned_remote_settings(self.settings, self.bindings))
+        self.assertNotEqual(first["gain_db"], 7)
+        target, mappings = config.switch_remote_settings(
+            self.settings, self.bindings, selected(B, selection.RC003_PROFILE), restore_unassigned=True)
+        self.assertEqual(target["gain_db"], 7)
+        self.assertEqual(mappings["display_notes"]["ok"]["single_click"], "原设备")
+        self.assertFalse(config.has_unassigned_remote_settings(self.settings, self.bindings))
+        self.assertEqual(self.switch(A, selection.RC003_PROFILE)[0]["gain_db"], first["gain_db"])
+
+    def test_first_google_selection_never_creates_a_fake_xiaomi_backup(self):
+        folder = self.root / "fresh"
+        settings = config.config_path(folder)
+        bindings = config.key_bindings_path(folder)
+        current, mappings = config.switch_remote_settings(settings, bindings, selected(B))
+        self.assertEqual(current[records.STORE]["unassigned"], {})
+        self.assertEqual(mappings[records.STORE]["unassigned"], {})
+        self.assertFalse(config.has_unassigned_remote_settings(settings, bindings))
+
+    def test_previous_default_only_stash_cannot_overwrite_existing_settings(self):
+        self.switch(A)
+        for path, default, fields in (
+            (self.settings, config.default_config(), records.CONFIG_FIELDS),
+            (self.bindings, config.default_key_bindings(), records.BINDING_FIELDS),
+        ):
+            stored = config._read_settings_document(path)
+            stored[records.STORE]["unassigned"] = records.capture(default, fields)
+            config._save_json_atomic(path, stored)
+        snapshots = [path.read_bytes() for path in (self.settings, self.bindings)]
+        self.assertFalse(config.has_unassigned_remote_settings(self.settings, self.bindings))
+        with self.assertRaisesRegex(records.RemoteSettingsError, "没有待恢复"):
+            config.switch_remote_settings(self.settings, self.bindings, selected(A), restore_unassigned=True)
+        self.assertEqual([p.read_bytes() for p in (self.settings, self.bindings)], snapshots)
+
+    def test_old_desktop_only_file_does_not_make_a_restorable_remote_backup(self):
+        self.switch(A)
+        stored = config._read_settings_document(self.settings)
+        old_normalized = config._normalize_loaded_config({"launch_at_login": True})
+        stored[records.STORE]["unassigned"] = records.capture(old_normalized, records.CONFIG_FIELDS)
+        config._save_json_atomic(self.settings, stored)
+        self.assertFalse(config.has_unassigned_remote_settings(self.settings, self.bindings))
+
+    def test_restore_only_updates_document_fields_actually_saved_in_legacy(self):
+        current, _ = self.switch(A)
+        current["output_endpoint_name"] = "test output"
+        config.save_config(self.settings, current)
+        stored = config._read_settings_document(self.settings)
+        stored[records.STORE]["unassigned"] = {"gain_db": 13}
+        config._save_json_atomic(self.settings, stored)
+        restored, restored_mapping = config.switch_remote_settings(
+            self.settings, self.bindings, selected(A), restore_unassigned=True)
+        self.assertEqual(restored["gain_db"], 13)
+        self.assertEqual(restored["output_endpoint_name"], "test output")
+        self.assertEqual(restored_mapping["display_notes"]["ok"]["single_click"], "原设备")
+
     def test_stale_view_cannot_write_after_switch(self):
         for migrated in (False, True):
             if migrated:

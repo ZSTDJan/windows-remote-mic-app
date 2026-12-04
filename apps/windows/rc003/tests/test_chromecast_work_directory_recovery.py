@@ -12,6 +12,7 @@ from ovb_rc003 import chromecast_client, chromecast_hid_tap_windows, chromecast_
 from ovb_rc003.chromecast_channel import Channel, ChannelError, SessionIdentity
 from ovb_rc003.chromecast_runtime import ChromecastRuntime, RuntimeServices
 from ovb_rc003.receiver_startup_errors import WORK_DIRECTORY_FAILED
+from tests.fakes.legacy_attach import PermissionDeniedError
 
 
 ENTITY = "a" * 64
@@ -19,8 +20,6 @@ ENTITY = "a" * 64
 
 class WorkDirectoryContractTests(unittest.TestCase):
     def test_only_frida_directory_creation_is_classified(self):
-        from frida import PermissionDeniedError
-
         tap = chromecast_hid_tap_windows.HidTap(ENTITY)
         errors = [
             (PermissionDeniedError(r"error creating directory C:\private\frida: Permission denied"),

@@ -21,7 +21,6 @@ _REQUIRED_LICENSE_FILES = (
     "NumPy-2.4.3/LICENSE.txt",
     "sounddevice-0.5.5/LICENSE.txt",
     "PortAudio/LICENSE.txt",
-    "Frida-17.15.3/COPYING.txt",
     "uiautomation-2.0.29/LICENSE.txt",
     "comtypes-1.4.16/LICENSE.txt",
     "pywinrt-3.2.1/LICENSE.txt",

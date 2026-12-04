@@ -1,9 +1,12 @@
 """Synthetic environment/IPC failure regressions; no live device operations."""
 import json
 import asyncio
+from hashlib import sha256
 import itertools
+from pathlib import Path
 import threading
 import subprocess
+from tempfile import TemporaryDirectory
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -135,14 +138,16 @@ class EnvironmentTests(unittest.TestCase):
         settings = {"MaxEtwBytes": {"state": "missing", "ready": False}}
         with mock.patch.object(evidence, "_raw_snapshot", return_value={"total": 0}), \
              mock.patch.object(evidence, "_hid_driver_snapshot", return_value={"state": "read", "version": [10, 0, 22631, 1]}), \
+             mock.patch.object(evidence, "_bthport_driver_snapshot", return_value={"state": "read", "sha256": "b" * 64}), \
              mock.patch("ovb_rc003.chromecast_etw_windows.capture_settings_snapshot", return_value=settings), \
              mock.patch.object(evidence, "_environment", side_effect=subprocess.TimeoutExpired("private-command", 25)), \
              self.assertLogs("ovb_rc003", level="INFO") as logs:
             evidence._collect(ENTITY, "ready", 123)
         self.assertIn('"raw_input":{"total":0}', logs.output[0])
         self.assertIn('"version":[10,0,22631,1]', logs.output[0])
+        self.assertIn('"bthport_driver":{"state":"read","sha256":"' + "b" * 64 + '"}', logs.output[0])
         self.assertIn('"capture_settings":{"MaxEtwBytes":{"state":"missing","ready":false}}', logs.output[0])
-        self.assertEqual(sum('query_timeout' in line for line in logs.output), 4)
+        self.assertEqual(sum('query_timeout' in line for line in logs.output), len(evidence._QUERY_PARTS))
         self.assertNotIn("private-command", str(logs.output))
 
     def test_requests_are_bounded_throttled_and_never_run_inline(self):
@@ -236,22 +241,49 @@ function Get-WinEvent { @() }
         self.assertNotIn('PRIVATE', json.dumps(result))
 
     def test_driver_fingerprint_uses_fixed_file_and_retains_digest_on_parse_failure(self):
-        from ovb_rc003.chromecast_hid_tap_windows import MODULE
         version = SimpleNamespace(FileVersionMS=(10 << 16), FileVersionLS=(22631 << 16) + 1)
         image = SimpleNamespace(FILE_HEADER=SimpleNamespace(Machine=0x8664),
                                 VS_FIXEDFILEINFO=[version], parse_data_directories=mock.Mock(), close=mock.Mock())
-        with mock.patch('ovb_rc003.frida_hid_tap_runtime.sha256_file', return_value='b' * 64) as digest, \
-             mock.patch('pefile.PE', return_value=image):
-            result = evidence._hid_driver_snapshot()
-        digest.assert_called_once_with(MODULE)
+        with (TemporaryDirectory() as system_root,
+              mock.patch.dict(evidence.os.environ, {"SystemRoot": system_root}),
+              mock.patch.object(evidence.sys, "frozen", True, create=True)):
+            module = (Path(system_root) / "System32" / "drivers" / "umdf" /
+                      "microsoft.bluetooth.profiles.hidovergatt.dll")
+            module.parent.mkdir(parents=True)
+            payload = b"simulated HID driver"
+            module.write_bytes(payload)
+            with mock.patch('pefile.PE', return_value=image) as load_image:
+                result = evidence._hid_driver_snapshot()
+            load_image.assert_called_once_with(str(module), fast_load=True)
+            with mock.patch('pefile.PE', side_effect=ValueError('PRIVATE')):
+                unavailable = evidence._hid_driver_snapshot()
+        self.assertEqual(result['sha256'], sha256(payload).hexdigest())
         self.assertEqual(result['version'], [10, 0, 22631, 1])
         self.assertEqual(result['machine'], 0x8664)
         self.assertEqual(result['state'], 'read')
-        self.assertFalse(result['known_layout'])
+        self.assertNotIn('known_layout', result)
         image.close.assert_called_once()
-        with mock.patch('ovb_rc003.frida_hid_tap_runtime.sha256_file', return_value='c' * 64), \
-             mock.patch('pefile.PE', side_effect=ValueError('PRIVATE')):
-            result = evidence._hid_driver_snapshot()
-        self.assertEqual(result['sha256'], 'c' * 64)
-        self.assertEqual(result['state'], 'unavailable')
-        self.assertNotIn('PRIVATE', str(result))
+        self.assertEqual(unavailable['sha256'], result['sha256'])
+        self.assertEqual(unavailable['state'], 'unavailable')
+        self.assertNotIn('PRIVATE', str(unavailable))
+
+    def test_bthport_fingerprint_cannot_be_confused_with_the_hid_driver(self):
+        version = SimpleNamespace(FileVersionMS=(10 << 16), FileVersionLS=(26100 << 16) + 1)
+        image = SimpleNamespace(FILE_HEADER=SimpleNamespace(Machine=0x8664), VS_FIXEDFILEINFO=[version],
+                                parse_data_directories=mock.Mock(), close=mock.Mock())
+        with (TemporaryDirectory() as system_root,
+              mock.patch.dict(evidence.os.environ, {"SystemRoot": system_root})):
+            module = Path(system_root) / "System32" / "drivers" / "bthport.sys"
+            module.parent.mkdir(parents=True)
+            module.write_bytes(b"simulated BTHPORT driver")
+            with mock.patch("pefile.PE", return_value=image) as load_image:
+                result = evidence._bthport_driver_snapshot()
+            load_image.assert_called_once_with(str(module), fast_load=True)
+            module.unlink()
+            unavailable = evidence._bthport_driver_snapshot()
+        self.assertEqual(result["sha256"], sha256(b"simulated BTHPORT driver").hexdigest())
+        self.assertEqual(result["version"], [10, 0, 26100, 1])
+        self.assertEqual(result["scope"], "on_disk_not_loaded_module")
+        self.assertNotIn("known_layout", result)
+        self.assertEqual(unavailable["state"], "unavailable")
+        self.assertEqual(unavailable["error_type"], "FileNotFoundError")

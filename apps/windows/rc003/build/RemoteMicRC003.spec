@@ -4,10 +4,7 @@
 # matching the layout pattern this project's
 # upstream reference uses for its own standalone products, minus everything
 # out of scope for this candidate: no other-device (T1/V60) code, and no
-# licensing/DRM modules (none exist in this tree to begin with). The pinned,
-# hash-verified Frida archive is required for every frozen build so a package
-# cannot silently lose the HID path for Back and volume buttons. The explicit
-# fetch step supplies it; this spec verifies it again and never downloads it.
+# licensing/DRM modules. Historical process adapters are excluded.
 #
 # Build with (inside a Windows virtual environment with requirements-dev.txt
 # installed):
@@ -17,6 +14,7 @@
 # code signing is out of scope for this source/build candidate.
 
 import os
+import subprocess
 import sys
 import importlib.machinery
 from pathlib import Path
@@ -41,7 +39,7 @@ APP_ICON_DIR = SRC_ROOT / "ovb_rc003" / "assets" / "icons"
 APP_ICON = APP_ICON_DIR / "remote-mic.ico"
 ELEMENT_NAVIGATION_SOURCE_DIR = RC003_ROOT / "scripts"
 sys.path.insert(0, str(RC003_ROOT / "build"))
-from native_inventory import NAVIGATION_MODULES, import_closure
+from native_inventory import NAVIGATION_MODULES, RETIRED_INPUT_MODULES, import_closure
 ELEMENT_NAVIGATION_SOURCE_FILES = tuple(name + ".py" for name in NAVIGATION_MODULES)
 
 LEGACY_COMPARISON = os.environ.get("RC003_BUILD_LEGACY_COMPARISON") == "1"
@@ -68,17 +66,13 @@ DEVICE_PROFILES_DIR = REPO_ROOT / "device-profiles"
 # extraction) so the frozen build's optional driver-helper page works fully
 # offline on the end-user machine.
 VB_CABLE_BUNDLE_ZIP = RC003_ROOT / "build" / "third_party" / "VBCABLE_Driver_Pack45.zip"
-FRIDA_ASSET_DIR = SRC_ROOT / "ovb_rc003" / "frida_assets"
 VERSION_FILE = SRC_ROOT / "ovb_rc003" / "VERSION"
 HID_HELPER_NAME = "RemoteMicRC003HidHelper"
 
-# Import only the stdlib-only pin/runtime helper so the build contract has one
-# authoritative filename and SHA-256. Source execution may omit the asset, but
-# every frozen build must contain the exact pinned archive.
 if not VERSION_FILE.is_file():
     raise SystemExit(f"required application version file is missing: {VERSION_FILE}")
 sys.path.insert(0, str(SRC_ROOT))
-from ovb_rc003 import frida_hid_tap_runtime, product_identity  # noqa: E402
+from ovb_rc003 import product_identity  # noqa: E402
 
 APP_VERSION = product_identity.validate_version(
     VERSION_FILE.read_text(encoding="ascii").strip()
@@ -146,22 +140,6 @@ HID_HELPER_VERSION_INFO = _version_resource(
     product_identity.windows_hid_helper_version_metadata(APP_VERSION)
 )
 
-FRIDA_GADGET_ARCHIVE = (
-    FRIDA_ASSET_DIR / frida_hid_tap_runtime.GADGET_ARCHIVE_NAME
-)
-if not FRIDA_GADGET_ARCHIVE.is_file():
-    raise SystemExit(
-        "required verified Frida Gadget archive is missing; run "
-        "build/fetch-frida-gadget.ps1 before PyInstaller"
-    )
-frida_archive_hash = frida_hid_tap_runtime.sha256_file(FRIDA_GADGET_ARCHIVE)
-if frida_archive_hash != frida_hid_tap_runtime.GADGET_ARCHIVE_SHA256:
-    raise SystemExit(
-        "Frida Gadget archive SHA-256 mismatch: "
-        f"expected {frida_hid_tap_runtime.GADGET_ARCHIVE_SHA256}, "
-        f"got {frida_archive_hash}"
-    )
-
 if not REMOTE_PHOTO.is_file():
     raise SystemExit(
         "required 小米遥控器2 Pro photo is missing: "
@@ -224,7 +202,6 @@ if VB_CABLE_BUNDLE_ZIP.is_file():
     # this spec ever runs for a real candidate build; this spec itself stays
     # defensive/optional, matching the existing photo/qml pattern above.
     datas.append((str(VB_CABLE_BUNDLE_ZIP), "vb_cable_bundle"))
-datas.append((str(FRIDA_GADGET_ARCHIVE), "ovb_rc003/frida_assets"))
 
 hiddenimports = [
     # Imports made inside the two Cython extension modules are opaque to
@@ -268,10 +245,6 @@ hiddenimports = [
     "ovb_rc003.audio_playback",
     "ovb_rc003.win32_input",
     "ovb_rc003.connection_supervisor",
-    "ovb_rc003.doubao_rpc",
-    "ovb_rc003.frida_compat",
-    "ovb_rc003.frida_hid_tap_runtime",
-    "ovb_rc003.frida_hid_tap_injector",
     "ovb_rc003.hid_elevation_windows",
     "ovb_rc003.hid_helper_consumers",
     "ovb_rc003.product_identity",
@@ -279,9 +252,10 @@ hiddenimports = [
     # Keep the whole first-party closure explicit: the contract test below
     # derives this inventory from every chromecast_*.py source file, so a new
     # runtime module cannot silently miss the frozen application.
-    "ovb_rc003.chromecast_attach_diagnostics_windows",
     "ovb_rc003.receiver_startup_errors",
     "ovb_rc003.receiver_startup_report",
+    "ovb_rc003.bluetooth_radio_diagnostics",
+    "ovb_rc003.chromecast_classic_input",
     "ovb_rc003.chromecast_buttons",
     "ovb_rc003.chromecast_channel",
     "ovb_rc003.chromecast_cleanup",
@@ -289,27 +263,32 @@ hiddenimports = [
     "ovb_rc003.chromecast_runtime",
     "ovb_rc003.chromecast_device_windows",
     "ovb_rc003.chromecast_diagnostics_windows",
-    "ovb_rc003.chromecast_doubao_handsfree",
     "ovb_rc003.chromecast_etw_windows",
-    "ovb_rc003.chromecast_gadget_windows",
-    "ovb_rc003.chromecast_hid_tap_windows",
     "ovb_rc003.chromecast_hid_worker",
     "ovb_rc003.chromecast_host_activity",
     "ovb_rc003.chromecast_observation",
     "ovb_rc003.chromecast_pipe_windows",
+    "ovb_rc003.chromecast_quarbor_input",
+    "ovb_rc003.chromecast_raw_observation",
     "ovb_rc003.chromecast_voice",
+    "ovb_rc003.chromecast_voice_audio",
     "ovb_rc003.chromecast_voice_host",
+    "ovb_rc003.doubao_voice_keyboard",
+    "ovb_rc003.xiaomi_input_reports",
     "ovb_rc003.voice_audio_session",
     "ovb_rc003.voice_shortcut_session",
     "ovb_rc003.chatterfly_control_windows",
     "ovb_rc003.chromecast_voice_receiver",
+    "ovb_rc003.chromecast_voice_trace",
     "ovb_rc003.chromecast_wetype_finish",
+    "ovb_rc003.wetype_catalog",
     "ovb_rc003.chromecast_wetype_toggle",
     "ovb_rc003.chromecast_worker",
+    "ovb_rc003.google_tv_input_windows",
+    "ovb_rc003.google_tv_remote",
     "ovb_rc003.single_instance",  # XRBM-021: imported lazily inside
     # __main__.py's _run_bridge(), same as the other lazily-imported
     # modules above.
-    "frida",
     "pefile",
     "uiautomation",
     "comtypes",
@@ -351,7 +330,7 @@ hiddenimports = [
 # Native imports cannot be discovered from bytecode. Keep runtime-generated
 # imports above, and derive ordinary imports from the original source inventory.
 if NATIVE_STAGE:
-    hiddenimports = sorted(set(hiddenimports) | (set(import_closure(RC003_ROOT))
+    hiddenimports = sorted(set(hiddenimports) | (set(import_closure(RC003_ROOT, excludes=RETIRED_INPUT_MODULES))
                                                 - set(NAVIGATION_MODULES)))
 
 a = Analysis(
@@ -374,6 +353,7 @@ a = Analysis(
     hooksconfig={},
     runtime_hooks=[str(SRC_ROOT / "remote_scan_runtime_hook.py")],
     excludes=[
+        *RETIRED_INPUT_MODULES,
         # Defensive: this tree never contains these, but excluding them keeps
         # the boundary explicit if the spec is ever copy-pasted elsewhere.
         "bridges.t1",
@@ -457,12 +437,10 @@ exe = EXE(
     contents_directory=WINDOWS_RUNTIME_DIRECTORY_NAME,
 )
 
-# The helper is deliberately a one-file executable because setup copies this
-# executable alone into Program Files. It contains only the fixed task
-# lifecycle, WUDFHost validation/injection code, and the pinned Gadget asset;
-# It reads only the validated remote-selection digest from user configuration;
-# UI, BLE scans, audio and configuration normalization dependencies are excluded.
+# The one-file helper supports cleanup of legacy registrations. Keep its
+# dependency closure separate from the application and the input providers.
 HELPER_EXCLUDES = (
+    *RETIRED_INPUT_MODULES,
     "PySide6", "numpy", "sounddevice", "winrt", "uiautomation",
     "ovb_rc003.app", "ovb_rc003.qt_settings_app", "ovb_rc003.ble_transport_winrt",
     "ovb_rc003.audio_playback", "ovb_rc003.windows_diagnostics",
@@ -470,7 +448,7 @@ HELPER_EXCLUDES = (
     "ovb_rc003.voice_hotkey_sync_windows", "ovb_rc003.voice_program_manager",
 )
 helper_native_imports = import_closure(
-    RC003_ROOT, ["ovb_rc003.hid_elevation_windows", "ovb_rc003.frida_hid_tap_injector"],
+    RC003_ROOT, ["ovb_rc003.hid_elevation_windows"],
     excludes=HELPER_EXCLUDES,
 ) if NATIVE_STAGE else []
 helper_a = Analysis(
@@ -479,7 +457,6 @@ helper_a = Analysis(
     binaries=[],
     datas=[
         (str(VERSION_FILE), "ovb_rc003"),
-        (str(FRIDA_GADGET_ARCHIVE), "ovb_rc003/frida_assets"),
     ],
     hiddenimports=[
         "argparse",
@@ -505,8 +482,6 @@ helper_a = Analysis(
         "ovb_rc003.product_identity",
         "ovb_rc003.remote_selection",
         "ovb_rc003.config",
-        "ovb_rc003.frida_hid_tap_injector",
-        "ovb_rc003.frida_hid_tap_runtime",
         "ovb_rc003.single_instance",
         "comtypes",
         "comtypes.client",
@@ -548,12 +523,21 @@ helper_collect_toc = [
     *helper_exe.dependencies,
 ]
 
+# Keep the independently installed vendor files byte-for-byte, outside the EXE.
+quarbor_files = subprocess.check_output(
+    [sys.executable, "-B", "-X", "utf8", str(RC003_ROOT / "build" / "fetch-quarbor-driver.py")],
+    encoding="utf-8",
+).splitlines()
+quarbor_data = [(Path(path).parent.name + "/" + Path(path).name, path, "DATA")
+                for path in quarbor_files]
+
 coll = COLLECT(
     exe,
     helper_collect_toc,
     a.binaries,
     a.zipfiles,
     a.datas,
+    quarbor_data,
     strip=False,
     upx=False,
     name="RemoteMicRC003",

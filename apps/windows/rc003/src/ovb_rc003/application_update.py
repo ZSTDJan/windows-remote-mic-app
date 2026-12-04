@@ -606,6 +606,7 @@ def _fetch_bytes(
     opener: Callable[..., Any],
     timeout: float,
     cancel_event: Any = None,
+    deadline: Optional[float] = None,
 ) -> bytes:
     request = _request(url, accept)
     response = _open_response(request, opener=opener, timeout=timeout)
@@ -616,9 +617,21 @@ def _fetch_bytes(
             allowed_final_hosts=allowed_final_hosts,
             maximum_bytes=maximum_bytes,
             cancel_event=cancel_event,
+            deadline=deadline,
         )
     finally:
         _close_response(response)
+
+
+def fetch_compatibility_catalog(filename: str, maximum_bytes: int, cancel_event: Any) -> bytes:
+    """Read a small data file from this project's main branch, outside the Release feed."""
+    if not re.fullmatch(r"[a-z0-9-]+\.json", filename):
+        raise ValueError("invalid catalog name")
+    url = f"https://api.github.com/repos/{REPOSITORY_SLUG}/contents/compat/{filename}?ref=main"
+    return _fetch_bytes(url, accept="application/vnd.github.raw+json",
+                        allowed_final_hosts=frozenset({"api.github.com"}), maximum_bytes=maximum_bytes,
+                        opener=_default_open, timeout=4, cancel_event=cancel_event,
+                        deadline=time.monotonic() + 5)
 
 
 def _parse_github_digest(value: Any) -> Optional[str]:

@@ -18,10 +18,9 @@ from ovb_rc003.chromecast_channel import Channel, SessionIdentity
 from ovb_rc003.chromecast_observation import Observation, valid_record
 from tests import test_chromecast_hid_driver_layout as layout_tests
 from tests.test_chromecast_hid_identity import resolve, NEW, ENTITY, OTHER
+from tests.test_chromecast_pdb_download import DATA as PDB_DATA, PDB_KEY, pdb_data
 
 
-PDB_KEY = 'A' * 32 + '1'
-PDB_DATA = b'Microsoft C/C++ MSF 7.00' + bytes(100_000)
 
 
 class SymbolDiagnosticsTests(unittest.TestCase):
@@ -113,6 +112,27 @@ class SymbolDiagnosticsTests(unittest.TestCase):
                 self.assertEqual(hits[-1]['details']['cache_valid'], 1)
                 self.assertNotIn('pdb_download', [r['step'] for r in hits])
             self.assertEqual(run.call_count, 1)
+
+    def test_mismatched_pdb_is_replaced_only_after_a_matching_download(self):
+        wrong = pdb_data(guid='B' * 32)
+        with self.cache() as target:
+            target.parent.mkdir(parents=True)
+            target.write_bytes(wrong)
+            with self.download(wrong), self.observe() as rejected:
+                with self.assertRaises(tap.TapError):
+                    tap._ensure_pdb(self.module)
+                self.failed(rejected, 'download_validate', 'download_identity')
+                self.assertEqual(target.read_bytes(), wrong)
+                self.assertEqual(list(target.parent.glob('*.tmp')), [])
+            with self.download() as run, self.observe() as recovered:
+                self.assertEqual(tap._ensure_pdb(self.module), target)
+                lookup = next(row for row in self.rows(recovered)
+                              if row['step'] == 'cache_lookup' and row['state'] == 'success')
+                self.assertEqual(lookup['details']['cache_present'], 1)
+                self.assertEqual(lookup['details']['cache_valid'], 0)
+                self.assertEqual(target.read_bytes(), PDB_DATA)
+                self.assertEqual(tap._ensure_pdb(self.module), target)
+                self.assertEqual(run.call_count, 1)
 
     def test_download_exit_size_signature_and_timeout_are_separate(self):
         cases = [(b'', 22, b'404', None, 'pdb_download', 'download_exit'),

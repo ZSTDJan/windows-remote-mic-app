@@ -21,7 +21,8 @@ from .chromecast_voice import MAX_INPUT_EPOCH, parse_lifecycle, parse_start_epoc
 from .chromecast_observation import valid_record
 from .receiver_startup_errors import WORK_DIRECTORY_FAILED
 
-VERSION = 32
+VERSION = 34
+VOICE_LOG_EVENTS = frozenset({"probe", "lifecycle", "voice_keyboard_shortcut", "voice_keyboard_sent"})
 MAX_MESSAGE_BYTES = 2048
 HEARTBEAT_TIMEOUT = 10.0
 RECOVERY_DELAYS = (1.0, 3.0, 5.0)
@@ -30,14 +31,15 @@ RECOVERABLE_RECEIVE_REASONS = frozenset({
 })
 _BUTTONS = frozenset(remote_layout.CHROMECAST_REPORT_CODES)
 _BASE = frozenset({"version", "entity", "generation", "token", "seq", "type"})
-_REASONS = frozenset({"source_unconfirmed", "unsupported_layout", "radio_ambiguous",
-    "input_interface_unavailable", "input_identity_unconfirmed",
+_REASONS = frozenset({"source_unconfirmed", "source_timeout", "unsupported_layout", "radio_ambiguous",
+    "input_interface_unavailable", "input_identity_unconfirmed", "classic_link_unconfirmed",
+    "classic_device_info_unavailable", "classic_link_query_timeout",
     "permission_required", "sensitive_logging_disabled", "sensitive_logging_enable_failed", "configured", "capture_lost", "capture_failed",
-    "peer_lost", "stopped", "connection_changed", "input_payload_unavailable",
+    "peer_lost", "stopped", "connection_changed", "input_payload_unavailable", "invalid_acl_length",
     "hid_source_unconfirmed", "hid_symbol_unavailable", "hid_capture_failed", "invalid_message",
     WORK_DIRECTORY_FAILED})
 DIAGNOSTIC_REASONS = _REASONS | STOP_REASONS | frozenset({"cleanup_unconfirmed", "cleanup_failed"})
-DIAGNOSTIC_STAGES = frozenset({"start", "selection", "logging", "device_open", "source_probe",
+DIAGNOSTIC_STAGES = frozenset({"start", "selection", "logging", "device_open", "source_probe", "ordinary_input",
     "capture", "receive", "working_directory", "voice_open", "voice_tick", "voice_stop", "voice_close",
     "capture_stop", "device_close",
     "initialize_cancel", "tap_start_wait", "device_voice_close", "input_release", "observation_flush",
@@ -136,7 +138,7 @@ def _valid_payload_diagnostic(message):
             and message["att_missing_length"] == -1
         )
     if not (
-        0 <= message["l2cap_declared_length"] <= 4096
+        0 <= message["l2cap_declared_length"] <= 65535
         and 0 <= message["l2cap_cid"] <= 65535
     ):
         return False
@@ -149,7 +151,7 @@ def _valid_payload_diagnostic(message):
     return (
         0 <= message["att_opcode"] <= 255
         and 0 <= message["att_attribute"] <= 65535
-        and 0 <= message["att_missing_length"] <= 4096
+        and 0 <= message["att_missing_length"] <= 65535
     )
 @dataclass(frozen=True)
 class SessionIdentity:
@@ -235,7 +237,7 @@ class Channel:
                 expected.update(("attempt", "result"))
                 if (self.mode != "run" or not self.voice_enabled or type(message.get("attempt")) is not int
                         or not 1 <= message["attempt"] <= 2**31
-                        or message.get("result") not in ("ready", "failed", "released", "release_failed", "stop")):
+                        or message.get("result") not in ("ready", "failed", "released", "release_failed", "stop", "voice_keyboard_start")):
                     raise ChannelError("invalid_voice_host")
             elif kind not in ("stop", "heartbeat") or self.sequence == 0:
                 raise ChannelError("invalid_command")
@@ -260,6 +262,8 @@ class Channel:
             if (message.get("stage") not in DIAGNOSTIC_STAGES
                     or message.get("phase") not in ("begin", "done", "failed")
                     or message.get("reason") not in DIAGNOSTIC_REASONS
+                    or (message["stage"] == "ordinary_input" and (
+                        message["reason"] != "input_payload_unavailable" or message["phase"] == "begin"))
                     or type(message.get("event_kind")) is not int or message["event_kind"] not in (0, 2, 3, 4)
                     or type(message.get("attribute")) is not int or not 0 <= message["attribute"] <= 65535
                     or type(message.get("length")) is not int or not 0 <= message["length"] <= 65535
@@ -278,12 +282,12 @@ class Channel:
                     or type(message.get("acl_payload_nonempty")) is not bool
                     or type(message.get("acl_length_match")) is not bool
                     or type(message.get("l2cap_header_parsed")) is not bool
-                    or type(message.get("l2cap_declared_length")) is not int or not -1 <= message["l2cap_declared_length"] <= 4096
+                    or type(message.get("l2cap_declared_length")) is not int or not -1 <= message["l2cap_declared_length"] <= 65535
                     or type(message.get("l2cap_cid")) is not int or not -1 <= message["l2cap_cid"] <= 65535
                     or type(message.get("att_header_parsed")) is not bool
                     or type(message.get("att_opcode")) is not int or not -1 <= message["att_opcode"] <= 255
                     or type(message.get("att_attribute")) is not int or not -1 <= message["att_attribute"] <= 65535
-                    or type(message.get("att_missing_length")) is not int or not -1 <= message["att_missing_length"] <= 4096
+                    or type(message.get("att_missing_length")) is not int or not -1 <= message["att_missing_length"] <= 65535
                     or type(message.get("capture_metadata_available")) is not bool
                     or message.get("capture_layout") not in CAPTURE_LAYOUTS
                     or type(message.get("capture_event_id")) is not int or not -1 <= message["capture_event_id"] <= 65535
@@ -301,7 +305,7 @@ class Channel:
             if (not self.ready or type(message.get("attempt")) is not int
                     or not 0 <= message["attempt"] <= 2**31
                     or not _finite_time(message.get("time"))
-                    or message.get("event") not in ("host_start", "host_stop", "state", "control", "audio", "available", "mic", "probe", "lifecycle")
+                    or message.get("event") not in ("host_start", "host_stop", "state", "control", "audio", "available", "mic", "probe", "lifecycle", "voice_keyboard_error", "voice_keyboard_shortcut", "voice_keyboard_sent")
                     or not isinstance(message.get("data"), str) or len(message["data"]) > 1024):
                 raise ChannelError("invalid_voice_event")
             if message["event"] in ("control", "audio"):
@@ -315,6 +319,18 @@ class Channel:
                     raise ChannelError("invalid_voice_host_payload") from exc
             elif message["event"] == "host_stop" and message["data"] not in ("", "second_press", "time_limit", "device_ended"):
                 raise ChannelError("invalid_voice_host_payload")
+            elif message["event"] == "voice_keyboard_error" and (message["attempt"] < 1 or message["data"] not in (
+                    "start", "stop", "stop_focus", "field_changed", "shortcut_mismatch",
+                    "shortcut_unreadable", "shortcut_unsupported", "keyboard_not_ready", "keys_busy")):
+                raise ChannelError("invalid_voice_keyboard_event")
+            elif message["event"] == "voice_keyboard_sent" and (message["attempt"] < 1 or message["data"]):
+                raise ChannelError("invalid_voice_keyboard_event")
+            elif message["event"] == "voice_keyboard_shortcut":
+                source, _, shortcut = message["data"].partition("/")
+                if (message["attempt"] < 1 or source not in ("read", "manual")
+                        or not shortcut or len(shortcut) > 64
+                        or any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789_+" for ch in shortcut)):
+                    raise ChannelError("invalid_voice_keyboard_event")
             elif message["event"] == "state" and message["data"] not in ("idle", "starting", "recording", "stopping", "blocked"):
                 raise ChannelError("invalid_voice_state")
             elif message["event"] == "available" and message["data"] not in ("ready", "unavailable"):

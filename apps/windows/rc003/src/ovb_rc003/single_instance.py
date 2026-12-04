@@ -391,6 +391,11 @@ def _restore_event_api():
 
 
 def _real_create_restore_event(hwnd: int, token: int) -> int:
+    return create_user_signal(_restore_event_name(hwnd, token))
+
+
+def create_user_signal(name: str) -> int:
+    """Create a same-user, session-local, auto-reset notification."""
     from . import hid_elevation_windows
 
     class SecurityAttributes(ctypes.Structure):
@@ -420,7 +425,7 @@ def _real_create_restore_event(hwnd: int, token: int) -> int:
         attributes = SecurityAttributes(ctypes.sizeof(SecurityAttributes), descriptor, False)
         # Auto-reset, initially nonsignaled; do not request EVENT_ALL_ACCESS.
         raw_handle = kernel32.CreateEventExW(
-            ctypes.byref(attributes), _restore_event_name(hwnd, token), 0,
+            ctypes.byref(attributes), name, 0,
             _SYNCHRONIZE | 0x0002,
         )
         error = ctypes.get_last_error()
@@ -436,8 +441,12 @@ def _real_create_restore_event(hwnd: int, token: int) -> int:
 
 
 def _real_signal_restore_event(hwnd: int, token: int) -> bool:
+    return send_user_signal(_restore_event_name(hwnd, token))
+
+
+def send_user_signal(name: str) -> bool:
     kernel32 = _restore_event_api()
-    handle = kernel32.OpenEventW(0x0002, False, _restore_event_name(hwnd, token))
+    handle = kernel32.OpenEventW(0x0002, False, name)
     if not handle:
         return False
     try:

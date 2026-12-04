@@ -12,7 +12,7 @@ import tempfile
 import threading
 import zipfile
 
-from . import __version__, diagnostic_trace, logging_setup
+from . import __version__, audio_output, diagnostic_trace, logging_setup
 from .receiver_startup_errors import private_identity_pattern, redact_private_text
 
 # Bound older logs from previous versions without changing the source files.
@@ -118,6 +118,9 @@ def export_logs(destination: Path, *, root: Path | None = None,
         if cancelled():
             return ExportResult('cancelled')
         directory = logging_setup.log_dir(root)
+        from .raw_input_windows import snapshot_button_observations
+
+        input_snapshot = snapshot_button_observations(directory)
         # Flush what already arrived; do not wait for the post-failure window.
         application_flushed = logging_setup.flush_application_logs(directory)
         diagnostic_flushed = diagnostic_trace.flush_diagnostic_logs(directory)
@@ -147,17 +150,21 @@ def export_logs(destination: Path, *, root: Path | None = None,
             stable = stable and not any(r.get('changed_during_read') for r in records)
             if stable:
                 break
-        incomplete = not all((application_flushed, diagnostic_flushed, report_flushed, stable)) or any(
+        incomplete = input_snapshot['state'] == 'incomplete' or not all((application_flushed, diagnostic_flushed, report_flushed, stable)) or any(
             r['status'] == 'unreadable' or r.get('truncated') or r.get('changed_during_read')
             for r in records)
         has_logs = any(content for _, content in captured)
         if not has_logs and receiver_report is None:
             return ExportResult('read_failed' if incomplete else 'no_logs')
+        if cancelled():
+            return ExportResult('cancelled')
         manifest = dict(schema_version=1, app_version=__version__,
+                        vb_cable_endpoints=audio_output.vb_cable_endpoint_presence(),
                         incomplete=incomplete, snapshot_stable=stable, snapshot_attempts=attempt,
                         fault_report_flushed=report_flushed,
                         application_log_flushed=application_flushed,
                         diagnostic_trace_flushed=diagnostic_flushed,
+                        raw_input_snapshot=input_snapshot,
                         exported_at=datetime.now().astimezone().isoformat(),
                         snapshot='bounded_live_files_not_atomic', files=records,
                         includes_configuration=False, includes_recordings=False)

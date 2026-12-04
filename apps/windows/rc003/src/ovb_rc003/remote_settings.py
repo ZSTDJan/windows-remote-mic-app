@@ -56,14 +56,6 @@ def project(document, fields, active):
     return result
 
 
-def migrate(document, fields, previous):
-    if STORE in document:
-        return validate(document[STORE], fields)
-    values = capture(document, fields)
-    return {"schema": 1, "records": {previous: values} if previous else {},
-            "unassigned": {} if previous else values}
-
-
 def pack(document, fields, active, latest=None):
     """Persist one view, retaining other records and rejecting stale saves."""
     result = deepcopy(document)
@@ -85,23 +77,33 @@ def pack(document, fields, active, latest=None):
     return result
 
 
-def switch_views(settings, bindings, selection, *, allow_legacy_binding=True):
+def switch_views(settings, bindings, selection, *, legacy, allow_legacy_binding=True,
+                 restore_unassigned=False):
     """Build a two-document transaction without assigning unbound legacy data."""
     selection = remote_selection.normalize(selection)
     previous = remote_selection.active_key(settings)
     active = selection["active"]
+    profile = remote_selection.profile_for_key(selection, active)
+    if restore_unassigned and profile != remote_selection.RC003_PROFILE:
+        raise RemoteSettingsError("旧设置只能恢复给明确选中的小米设备。")
     next_settings, next_bindings = deepcopy(settings), deepcopy(bindings)
-    for document, fields in ((next_settings, CONFIG_FIELDS), (next_bindings, BINDING_FIELDS)):
-        store = migrate(document, fields, previous)
+    legacy_config, legacy_bindings = legacy
+    for document, fields, saved_unassigned in (
+        (next_settings, CONFIG_FIELDS, legacy_config), (next_bindings, BINDING_FIELDS, legacy_bindings),
+    ):
+        store = (validate(document[STORE], fields) if STORE in document
+                 else {"schema": 1, "records": {}, "unassigned": {}})
+        store["unassigned"] = deepcopy(saved_unassigned)
         if previous:
             store["records"][previous] = capture(document, fields)
         # Pre-selection versions only supported Xiaomi. The user's explicit
         # choice of the sole registered Xiaomi establishes that legacy owner;
         # never apply it to Chromecast or overwrite an existing entity record.
-        if (allow_legacy_binding and not previous and active and active not in store["records"]
-                and remote_selection.profile_for_key(selection, active) == remote_selection.RC003_PROFILE
-                and sum(row["profile"] == remote_selection.RC003_PROFILE for row in selection["devices"]) == 1):
-            store["records"][active] = deepcopy(store["unassigned"])
+        if store["unassigned"] and (
+                restore_unassigned or (allow_legacy_binding and not previous
+                and active and active not in store["records"] and profile == remote_selection.RC003_PROFILE
+                and sum(row["profile"] == remote_selection.RC003_PROFILE for row in selection["devices"]) == 1)):
+            store["records"][active] = {**store["records"].get(active, {}), **store["unassigned"]}
             store["unassigned"] = {}
         document[STORE] = store
         document[OWNER] = active

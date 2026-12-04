@@ -2,6 +2,13 @@
 
 Release status: APPROVED
 
+## Support page QR codes
+
+The maintainer supplied the WeChat and Alipay sponsorship codes from the
+Shixu project's `prototype/wpf-risk-spike/Assets/About` directory for use
+on this page. The two `sponsor-*.png` files in
+`apps/windows/rc003/src/ovb_rc003/qml/images` are resized copies.
+
 ## Chromecast product photo
 
 - File: `Resources/Chromecast-remote-photo.png`
@@ -23,6 +30,15 @@ Release status: APPROVED
 - Permission: the owner approved public distribution of these exact finalized
   blue SVGs and the ICO generated from the connected SVG with Remote Mic on
   2026-09-24. This record does not authorize other changes to the designs.
+
+## Device settings remote controller icon
+
+- File: `apps/windows/rc003/src/ovb_rc003/qml/RemoteControllerIcon.qml`
+- Origin: [Solar Icons Set](https://www.figma.com/community/file/1166831539721848736),
+  Remote Controller 2 (Linear), by 480 Design
+- License: [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)
+- Modification: rotates the icon 180 degrees, applies the settings theme color,
+  adjusts the stroke weight, and scales the outline to the settings icon size
 
 ## RC003 product image
 

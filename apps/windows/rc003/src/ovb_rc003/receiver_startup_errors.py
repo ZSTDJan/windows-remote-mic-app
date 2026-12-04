@@ -129,7 +129,7 @@ class DeviceOpenLog:
                 self.omitted += 1
                 return
             import time
-            from .chromecast_hid_tap_windows import startup_record
+            from .chromecast_observation import startup_record
             self.rows += 1
             row = startup_record('device_open_summary' if summary else 'device_open_call', state,
                 started=started, error=error,

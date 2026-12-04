@@ -1538,7 +1538,10 @@ def _wetype_default_roots() -> Iterable[Path]:
 def _default_start_file(path: str, operation: str, cwd: str) -> None:
     if sys.platform != "win32" or not hasattr(os, "startfile"):
         raise OSError("voice program launch requires Windows")
-    os.startfile(path, operation, cwd=cwd)  # type: ignore[attr-defined,call-arg]
+    from . import shell_targets
+
+    if operation != "open" or not shell_targets.open_through_desktop_shell(path, directory=cwd):
+        os.startfile(path, operation, cwd=cwd)  # type: ignore[attr-defined,call-arg]
 
 
 def _default_start_file_with_arguments(
@@ -1549,6 +1552,12 @@ def _default_start_file_with_arguments(
 ) -> None:
     if sys.platform != "win32" or not hasattr(os, "startfile"):
         raise OSError("voice program settings require Windows")
+    from . import shell_targets
+
+    if operation == "open" and shell_targets.open_through_desktop_shell(
+        path, arguments=arguments, directory=cwd
+    ):
+        return
     os.startfile(  # type: ignore[attr-defined,call-arg]
         path,
         operation,

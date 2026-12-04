@@ -68,6 +68,37 @@ try:
         assert 0 <= point.x() <= window.width() and 0 <= point.y() <= window.height(), (name, point)
         QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point.toPoint())
         tick()
+    def check_layout(gesture):
+        prefix = 'actionEditor' + gesture
+        dropdown = find(prefix + 'Combo')
+        section = find(prefix + 'Content')
+        assert abs(dropdown.mapToScene(QPointF()).x() - section.mapToScene(QPointF()).x()) < 1
+        gap = section.mapToScene(QPointF()).y() - dropdown.mapToScene(QPointF()).y() - dropdown.height()
+        assert 0 <= gap < dropdown.height() / 2, 'text frame must follow its dropdown immediately'
+        hint = find(prefix + 'ContentHint')
+        typing = find(prefix + 'ContentTyping')
+        paste = find(prefix + 'ContentPaste')
+        show_hint = typing.property('checked')
+        assert hint.property('visible') == show_hint
+        assert paste.property('checked') != show_hint
+        assert paste.mapToItem(section, QPointF(paste.width(), 0)).x() <= typing.mapToItem(section, QPointF()).x()
+        if show_hint:
+            typing_center = typing.mapToItem(section, QPointF(typing.width(), typing.height() / 2))
+            hint_center = hint.mapToItem(section, QPointF(0, hint.height() / 2))
+            assert typing_center.x() <= hint_center.x()
+            assert abs(typing_center.y() - hint_center.y()) < 2
+        for choice in (typing, paste):
+            assert choice.property('checkState') is not None
+            indicator = choice.property('indicator')
+            font_size = choice.property('font').pixelSize()
+            assert indicator.width() == indicator.height() == font_size
+            bottom = indicator.mapToItem(section, QPointF(0, indicator.height())).y()
+            assert 0 <= section.height() - bottom <= choice.height() / 2
+        for suffix in ('Field', 'Typing', 'Paste') + (('Hint',) if show_hint else ()):
+            item = find(prefix + 'Content' + suffix)
+            point = item.mapToItem(section, QPointF())
+            assert 0 <= point.x() and point.x() + item.width() <= section.width() + 1, suffix
+            assert 0 <= point.y() and point.y() + item.height() <= section.height() + 1, suffix
     find('tabBar').setProperty('currentIndex', 1)
     tick()
     click('editMapping_ok')
@@ -75,22 +106,45 @@ try:
     combo = find('actionEditorPrimaryCombo')
     # Select the actual dropdown option; do not simulate a text body as a command.
     options = controller.primaryActionOptionsFor('ok')
+    assert '输入文字' not in options
     arrow = combo.mapToScene(QPointF(combo.width() - 8, combo.height()/2))
     QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, arrow.toPoint())
     tick()
     QTest.keyClick(window, Qt.Key_Home)
-    for _ in range(options.index('输入文字')):
+    for _ in range(options.index('预设文字')):
         QTest.keyClick(window, Qt.Key_Down)
     QTest.keyClick(window, Qt.Key_Return)
     tick()
     assert find('actionEditorPrimaryContent').property('visible')
     assert not find('actionEditorPrimaryRecordButton').property('visible')
+    assert find('actionEditorPrimaryContentTyping').property('checked')
+    check_layout('Primary')
+    def capture(mode):
+        screenshot = os.environ.get('TEXT_TEST_SCREENSHOT_DIR')
+        if not screenshot:
+            return
+        image = window.grabWindow()
+        scale = image.width() / window.width()
+        background = dialog.property('background')
+        origin = background.mapToScene(QPointF())
+        image.copy(round(origin.x() * scale), round(origin.y() * scale),
+                   round(background.width() * scale), round(background.height() * scale)).save(
+                       str(Path(screenshot) / (profile + '-preset-text-' + mode + '.png')))
+    capture('typing')
     click('actionEditorSaveButton')
     assert dialog.property('visible')
     assert '填写' in find('actionEditorValidationError').property('text')
     text = ' 你好😀\nCtrl+C\nEnter\nquicker:runaction:literal\t '
     find('actionEditorPrimaryContentField').setProperty('text', text)
     tick()
+    click('actionEditorSaveButton')
+    assert dialog.property('visible')
+    assert '单行' in find('actionEditorValidationError').property('text')
+    click('actionEditorPrimaryContentPaste')
+    assert find('actionEditorPrimaryContentPaste').property('checked')
+    assert not find('actionEditorPrimaryContentTyping').property('checked')
+    check_layout('Primary')
+    capture('paste')
     click('actionEditorSaveButton')
     assert not dialog.property('visible')
     assert controller._bindings['bindings']['ok']['text'] == text
@@ -99,27 +153,54 @@ try:
     assert controller._save_mapping()
     click('editMapping_ok')
     assert find('actionEditorPrimaryContentField').property('text') == text
+    assert find('actionEditorPrimaryContentPaste').property('checked')
     assert not dialog.property('draftDirty'), 'CRLF rendering must not count as an edit'
     # All three gestures can contain text without pushing Save out of the window.
     for name in ('Double', 'Long'):
-        find('actionEditor' + name + 'Combo').setProperty('editText', '输入文字')
-        find('actionEditor' + name + 'ContentField').setProperty('text', text + name)
+        find('actionEditor' + name + 'Combo').setProperty('editText', '预设文字')
+        find('actionEditor' + name + 'ContentField').setProperty('text', '单行😀 ' + name)
     tick()
     assert dialog.property('height') <= window.height()
-    screenshot = os.environ.get('TEXT_TEST_SCREENSHOT_DIR')
-    if screenshot:
-        window.grabWindow().save(str(Path(screenshot) / (profile + '-three-text.png')))
+    for name in ('Primary', 'Double', 'Long'):
+        check_layout(name)
+    for previous, current in (('Primary', 'Double'), ('Double', 'Long')):
+        dropdown = find('actionEditor' + previous + 'Combo')
+        detail = find('actionEditor' + previous + 'Content')
+        next_dropdown = find('actionEditor' + current + 'Combo')
+        detail_gap = detail.mapToScene(QPointF()).y() - dropdown.mapToScene(QPointF(0, dropdown.height())).y()
+        gesture_gap = next_dropdown.mapToScene(QPointF()).y() - detail.mapToScene(QPointF(0, detail.height())).y()
+        assert gesture_gap > detail_gap, (previous, detail_gap, gesture_gap)
+    scroll = find('actionEditorScroll')
+    viewport = scroll.property('contentItem')
+    assert viewport.property('contentHeight') > scroll.height()
+    viewport.setProperty('contentY', viewport.property('contentHeight') - scroll.height())
+    tick()
+    long_typing = find('actionEditorLongContentTyping')
+    center = long_typing.mapToItem(scroll, QPointF(long_typing.width()/2, long_typing.height()/2))
+    assert 0 < center.y() < scroll.height(), 'scrolling must expose the last gesture controls'
     click('actionEditorSaveButton')
     assert controller._bindings['bindings']['ok']['text'] == imported_text
     for name, trigger in (('Double', 'double_click'), ('Long', 'long_press')):
-        assert controller._bindings['secondary_bindings']['ok'][trigger]['text'] == text + name
+        assert controller._bindings['secondary_bindings']['ok'][trigger] == {
+            'kind': 'type_text', 'keys': [], 'text': '单行😀 ' + name,
+        }
     click('editMapping_ok')
+    assert abs(viewport.property('contentY') - viewport.property('originY')) < 1
     # Editing only the body must make a dirty draft and persist on completion.
     find('actionEditorPrimaryContentField').setProperty('text', '第二段')
     assert dialog.property('draftDirty')
     click('actionEditorSaveButton')
     assert controller._bindings['bindings']['ok']['text'] == '第二段'
     click('editMapping_ok')
+    click('actionEditorPrimaryContentTyping')
+    assert dialog.property('draftDirty'), 'changing only the input mode must save'
+    click('actionEditorSaveButton')
+    assert controller._bindings['bindings']['ok']['kind'] == 'type_text'
+    click('editMapping_ok')
+    assert find('actionEditorPrimaryContentTyping').property('checked')
+    click('actionEditorPrimaryContentTyping')
+    assert find('actionEditorPrimaryContentTyping').property('checked')
+    assert not dialog.property('draftDirty')
     find('actionEditorPrimaryContentField').setProperty('text', '不保存')
     click('actionEditorCancelButton')
     click('editMapping_ok')

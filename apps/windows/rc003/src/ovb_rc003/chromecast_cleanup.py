@@ -13,8 +13,8 @@ _CANCEL_SETTLE_TIMEOUT = .1
 
 
 class PendingCleanup(TimeoutError):
-    def __init__(self, task):
-        super().__init__("cleanup_unconfirmed")
+    def __init__(self, task, *, reason="cleanup_unconfirmed"):
+        super().__init__(reason)
         self.task = task
 
 
@@ -29,7 +29,7 @@ def _cancel_once(task):
         task.cancel()
 
 
-async def finish_cleanup(task, *, cancel=False):
+async def finish_cleanup(task, *, cancel=False, timeout=None):
     """Wait for completion, never await an unbounded cancellation handshake.
 
     The caller retains the task/resources on PendingCleanup. In particular,
@@ -39,7 +39,7 @@ async def finish_cleanup(task, *, cancel=False):
     if cancel:
         _cancel_once(task)
     try:
-        done, _ = await asyncio.wait((task,), timeout=CLEANUP_TIMEOUT)
+        done, _ = await asyncio.wait((task,), timeout=CLEANUP_TIMEOUT if timeout is None else timeout)
     except asyncio.CancelledError:
         if not task.done():
             _cancel_once(task)

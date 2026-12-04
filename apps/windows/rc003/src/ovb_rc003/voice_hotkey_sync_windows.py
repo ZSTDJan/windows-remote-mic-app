@@ -261,8 +261,78 @@ def _is_function_key(token: str) -> bool:
     return 1 <= int(token[1:]) <= 24
 
 
+# USB keyboard-page usages used by the bundled keyboard's boot report.
+_DOUBAO_HID_KEYS = {
+    **{0x41 + n: 0x04 + n for n in range(26)},
+    **{0x31 + n: 0x1E + n for n in range(9)},
+    **{0x70 + n: 0x3A + n for n in range(12)},
+    **{0x7C + n: 0x68 + n for n in range(12)},
+    **{0x61 + n: 0x59 + n for n in range(9)},
+    0x30: 0x27, 0x0D: 0x28, 0x1B: 0x29, 0x08: 0x2A, 0x09: 0x2B,
+    0x20: 0x2C, 0xBD: 0x2D, 0xBB: 0x2E, 0xDB: 0x2F, 0xDD: 0x30,
+    0xDC: 0x31, 0xBA: 0x33, 0xDE: 0x34, 0xC0: 0x35, 0xBC: 0x36,
+    0xBE: 0x37, 0xBF: 0x38, 0x14: 0x39, 0x2C: 0x46, 0x91: 0x47,
+    0x2D: 0x49, 0x24: 0x4A, 0x21: 0x4B, 0x2E: 0x4C, 0x23: 0x4D,
+    0x22: 0x4E, 0x27: 0x4F, 0x25: 0x50, 0x28: 0x51, 0x26: 0x52,
+    0x90: 0x53, 0x6F: 0x54, 0x6A: 0x55, 0x6D: 0x56, 0x6B: 0x57,
+    0x60: 0x62, 0x6E: 0x63, 0xE2: 0x64, 0x5D: 0x65,
+}
+_DOUBAO_MODIFIER_KEYS = (0xA2, 0xA0, 0xA4, 0x5B, 0xA3, 0xA1, 0xA5, 0x5C)
+_DOUBAO_GENERIC_MODIFIERS = {0x10: 0xA0, 0x11: 0xA2, 0x12: 0xA4}
+
+
+def doubao_keyboard_chord(shortcut: str) -> tuple[tuple[int, ...], int, str]:
+    """Resolve the exact Windows keys and the helper's USB report arguments."""
+    spec = hotkey.HotkeySpec.parse(shortcut)
+    codes = tuple(
+        _DOUBAO_GENERIC_MODIFIERS.get(vk, vk)
+        for vk in win32_keys.resolve_vk_codes((*spec.modifiers, spec.key))
+    )
+    modifiers, trigger = codes[:-1], codes[-1]
+    if len(set(codes)) != len(codes):
+        raise ValueError("豆包快捷键重复使用了同一个按键。")
+    mask = sum(1 << _DOUBAO_MODIFIER_KEYS.index(vk) for vk in modifiers)
+    if trigger in _DOUBAO_MODIFIER_KEYS:
+        usage = 0
+    else:
+        usage = _DOUBAO_HID_KEYS.get(trigger)
+        if usage is None:
+            raise ValueError("内置键盘无法发送这个按键，请改用普通键盘按键。")
+    return modifiers, trigger, f"{mask}:{usage}:{trigger}"
+
+
+def doubao_shortcuts_match(manual: str, detected: str) -> bool:
+    try:
+        modifiers, trigger, _ = doubao_keyboard_chord(manual)
+        expected = hotkey.HotkeySpec.parse(detected)
+        tokens = (*expected.modifiers, expected.key)
+        required = win32_keys.resolve_vk_codes(tokens)
+    except ValueError:
+        return False
+
+    def accepted_keys(token, key):
+        if key in _DOUBAO_GENERIC_MODIFIERS:
+            left = _DOUBAO_GENERIC_MODIFIERS[key]
+            return (left, left + 1)
+        if token == "win":
+            return (0x5B, 0x5C)
+        return (key,)
+
+    if len(modifiers) != len(expected.modifiers) or trigger not in accepted_keys(tokens[-1], required[-1]):
+        return False
+    remaining = set(modifiers)
+    choices = [accepted_keys(token, key) for token, key in zip(tokens[:-1], required[:-1])]
+    # Claim exact sides first, then match any remaining unsided modifiers.
+    for allowed in sorted(choices, key=len):
+        matching = remaining.intersection(allowed)
+        if not matching:
+            return False
+        remaining.remove(min(matching))
+    return True
+
+
 def validate_provider_hotkey(
-    provider_id: object, shortcut: str
+    provider_id: object, shortcut: str, *, for_execution: bool = False
 ) -> VoiceHotkeySyncResult:
     """Validate one shortcut against the selected program's input rules."""
 
@@ -272,6 +342,12 @@ def validate_provider_hotkey(
         return parsed
     normalized = parsed.hotkey
     tokens = (*spec.modifiers, spec.key)
+
+    if for_execution and provider == voice_program_manager.VOICE_PROGRAM_DOUBAO_IME:
+        try:
+            doubao_keyboard_chord(normalized)
+        except ValueError as exc:
+            return VoiceHotkeySyncResult(provider, False, "unsupported_key", message=str(exc))
 
     if provider == voice_program_manager.VOICE_PROGRAM_SOGOU:
         if any(token not in _REMOTE_TO_SOGOU_TOKEN for token in tokens):
@@ -434,7 +510,7 @@ def sync_provider_hotkey(
     expected_current_sha256: Optional[str] = None,
 ) -> VoiceHotkeySyncResult:
     provider = str(provider_id).strip().lower()
-    validation = validate_provider_hotkey(provider, shortcut)
+    validation = validate_provider_hotkey(provider, shortcut, for_execution=True)
     if not validation.ok:
         return validation
     normalized = validation.hotkey
@@ -473,13 +549,21 @@ def sync_provider_hotkey(
         if trigger == "toggle":
             return VoiceHotkeySyncResult(provider, True, "local_only", normalized,
                 "开关型快捷键已保存到无线麦；请确保与搜狗的点按开启快捷键一致。")
-        return _sync_sogou_hotkey(
+        result = _sync_sogou_hotkey(
             normalized,
             appdata=appdata,
             cancel_event=cancel_event,
             expected_current=expected_current,
             expected_current_sha256=expected_current_sha256,
         )
+        if result.code in {"process_check_failed", "restart_required", "not_found", "read_failed"}:
+            if cancel_event is not None and cancel_event.is_set():
+                return VoiceHotkeySyncResult(provider, False, "cancelled", message="已取消保存。")
+            return VoiceHotkeySyncResult(
+                provider, True, "local_only", normalized,
+                "快捷键已保存到无线麦，请在搜狗语音设置里确认两边一致。",
+            )
+        return result
     return VoiceHotkeySyncResult(
         provider, False, "unsupported_provider", message="暂不支持同步该程序。"
     )
@@ -723,10 +807,15 @@ def _read_doubao_hotkey(*, appdata: Optional[Path], trigger="hold") -> VoiceHotk
             raise ValueError("豆包配置缺少 voice")
         toggle = trigger == "toggle"
         label = "免按模式快捷键" if toggle else "按住型快捷键"
-        shortcut = _doubao_shortcut_to_hotkey(
-            voice.get("voiceShortcut" if toggle else "voiceLongPressShortcut"),
-            label=label,
-        )
+        field = "voiceShortcut" if toggle else "voiceLongPressShortcut"
+        raw = voice.get(field)
+        preset = "right_alt_space" if toggle else "right_alt"
+        if (raw == {"keyCode": 0, "modifierFlags": 0}
+                and voice.get(field + "Mode") == preset
+                and voice.get("enableVoiceShortcut") is True):
+            shortcut = "ralt+space" if toggle else "ralt"
+        else:
+            shortcut = _doubao_shortcut_to_hotkey(raw, label=label)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         return VoiceHotkeySyncResult(
             provider, False, "read_failed",

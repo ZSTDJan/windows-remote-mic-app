@@ -111,10 +111,14 @@ _AUTOSTART_MARKERS = ("CurrentVersion\\Run", "userstartup")
 # below, which proves this exemption is not a blank check).
 _REVIEWED_ELEVATION_MARKERS = {
     Path("src/ovb_rc003/action_executor.py"): {"ShellExecute"},
+    Path("src/ovb_rc003/shell_targets.py"): {"ShellExecute"},
     Path("src/ovb_rc003/chromecast_pipe_windows.py"): {"runas", "ShellExecute"},
     Path("src/ovb_rc003/hid_source_injector.py"): {"runas", "ShellExecute"},
     Path("scripts/sogou_normal_submit_test.py"): {"IsUserAnAdmin"},
     Path("scripts/sogou_stop_probe.py"): {"IsUserAnAdmin"},
+}
+_REVIEWED_USE_SHELL_EXECUTE_FALSE_PATHS = {
+    Path("tests/fixtures/device_read_capture_driver.ps1"),
 }
 _BRANDING_CHECK_EXEMPT_RELATIVE_PATHS = {
     Path("tests/test_privacy_contract.py"),
@@ -170,10 +174,16 @@ def _is_verified_optional_frida_gadget(path: Path, root: Path) -> bool:
 
 def _scan(root: Path):
     violations = []
-    all_files = [path for path in root.rglob("*") if path.is_file()]
-    all_files = [
-        path for path in all_files if not _is_excluded_generated_path(path, root)
-    ]
+    all_files = []
+    for directory, subdirectories, filenames in root.walk():
+        subdirectories[:] = [
+            name for name in subdirectories
+            if not _is_excluded_generated_path(directory / name, root)
+        ]
+        for name in filenames:
+            path = directory / name
+            if not _is_excluded_generated_path(path, root) and path.is_file():
+                all_files.append(path)
 
     for path in all_files:
         ext = path.suffix.lower()
@@ -225,7 +235,14 @@ def _scan(root: Path):
                 if pattern.search(effective_text):
                     violations.append(f"forbidden branding ({pattern.pattern!r}) in: {path}")
             for marker in _ELEVATION_MARKERS:
-                if marker in effective_text and marker not in _REVIEWED_ELEVATION_MARKERS.get(relative_path, set()):
+                elevation_text = effective_text
+                if marker == "runas" and relative_path == Path("src/ovb_rc003/__main__.py"):
+                    elevation_text = elevation_text.replace(
+                        'os.startfile(sys.executable, "runas", arguments)', "", 1
+                    )
+                if marker == "ShellExecute" and relative_path in _REVIEWED_USE_SHELL_EXECUTE_FALSE_PATHS:
+                    elevation_text = re.sub(r"\bUseShellExecute\s*=\s*false\b", "", elevation_text, count=1)
+                if marker in elevation_text and marker not in _REVIEWED_ELEVATION_MARKERS.get(relative_path, set()):
                     violations.append(f"elevation marker ({marker!r}) in: {path}")
         if not is_autostart_exempt:
             for marker in _AUTOSTART_MARKERS:
@@ -366,6 +383,40 @@ class BoundaryScanReplayTests(unittest.TestCase):
             violations, _ = _scan(root)
             self.assertEqual(len(violations), 1)
             self.assertIn("MAC-address", violations[0])
+
+    def test_fixture_use_shell_execute_false_exemption_stays_narrow(self):
+        source = (_RC003_ROOT / "tests" / "fixtures" / "device_read_capture_driver.ps1").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fixture = root / "tests" / "fixtures" / "device_read_capture_driver.ps1"
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+
+            fixture.write_text(source, encoding="utf-8")
+            violations, _ = _scan(root)
+            self.assertEqual(violations, [])
+
+            fixture.write_text(source.replace("UseShellExecute=false", "UseShellExecute=true", 1), encoding="utf-8")
+            violations, _ = _scan(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("ShellExecute", violations[0])
+
+            fixture.write_text(source + "\nShellExecute('open', 'cmd.exe')\n", encoding="utf-8")
+            violations, _ = _scan(root)
+            self.assertEqual(len(violations), 1)
+            self.assertIn("ShellExecute", violations[0])
+
+    def test_desktop_elevation_exemption_stays_narrow(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = root / "src" / "ovb_rc003" / "__main__.py"
+            path.parent.mkdir(parents=True)
+            launch = 'os.startfile(sys.executable, "runas", arguments)\n'
+            path.write_text(launch, encoding="utf-8")
+            self.assertEqual(_scan(root)[0], [])
+            path.write_text(launch + launch, encoding="utf-8")
+            self.assertIn("elevation marker", _scan(root)[0][0])
+            path.write_text(launch.replace("sys.executable", "other_program"), encoding="utf-8")
+            self.assertIn("elevation marker", _scan(root)[0][0])
 
     def test_generated_directories_are_excluded_but_source_tree_binaries_are_not(self):
         # XRBM-022 controller pre-review correction: build-candidate.ps1

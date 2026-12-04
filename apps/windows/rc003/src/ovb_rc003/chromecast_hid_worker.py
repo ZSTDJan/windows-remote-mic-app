@@ -1,22 +1,28 @@
 """Google receiver: selected HID input and same-device WinRT ATVV notifications.
 
-The legacy BTHPORT trace is never a readiness gate or an input source here.
+Chromecast A uses verified Windows Bluetooth events and a per-device GATT session.
 """
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import os
+import sys
 import time
 
-from . import config, hid_elevation_windows, remote_selection
+from . import config, doubao_voice_keyboard, hid_elevation_windows, remote_selection
 from .chromecast_buttons import HidButtonReceiver, empty_stop_details
 from .chromecast_channel import (Channel, ParentLease, SessionIdentity, DIAGNOSTIC_REASONS,
-                                RECOVERY_DELAYS, RECOVERABLE_RECEIVE_REASONS)
+                                RECOVERY_DELAYS, RECOVERABLE_RECEIVE_REASONS, VOICE_LOG_EVENTS)
 from .chromecast_device_windows import SelectedDevice
-from .chromecast_hid_tap_windows import HidTap, startup_record
+from .chromecast_etw_windows import enable_sensitive_logging
+if not getattr(sys, "frozen", False):
+    from .chromecast_hid_tap_windows import HidTap
+from .chromecast_observation import startup_record
+from .google_tv_input_windows import GoogleTvInput
 from .chromecast_observation import Observation
 from .chromecast_cleanup import PendingCleanup, RetireWorker, finish_cleanup
-from .chromecast_pipe_windows import PipeError, inspect_peer, verify_peer
+from .chromecast_pipe_windows import PipeError, inspect_peer, verify_peer, write_optional
 from .receiver_startup_errors import WORK_DIRECTORY_FAILED
 
 
@@ -42,8 +48,10 @@ def _use_private_work_directory():
 async def receive(identity, parent, pipe):
     # Reuse the authenticated elevated process, never launch another UAC prompt.
     # Every iteration owns and releases a complete device/voice/tap session.
-    for attempt in range(len(RECOVERY_DELAYS) + 1):
-        recovery = dict(attempt=attempt, retry=False)
+    attempt = 0
+    require_neutral = True
+    while attempt <= len(RECOVERY_DELAYS):
+        recovery = dict(attempt=attempt, retry=False, require_neutral=require_neutral)
         result = await _receive_once(identity, parent, pipe, recovery)
         if not recovery["retry"]:
             return result
@@ -65,12 +73,18 @@ async def receive(identity, parent, pipe):
                 return 0
             if command["type"] == "restart":
                 identity = SessionIdentity(identity.entity, command["next_generation"], identity.token)
+                attempt = 1 if recovery.get("confirmed_classic_disconnect") else attempt + 1
+                require_neutral = recovery.get("require_neutral", True) if recovery.get("confirmed_classic_disconnect") else True
                 break
             # Replies and cancellations already in flight belong to the closed
             # recording. Decode them for authentication/order, never replay them.
         else:
             return 2
     return 2
+
+
+def _write_evidence(events, pipe, record):
+    write_optional(pipe, events, "evidence", record=record)
 
 
 async def _receive_once(identity, parent, pipe, recovery):
@@ -84,18 +98,76 @@ async def _receive_once(identity, parent, pipe, recovery):
     reason, stage = "stopped", "start"
     voice_enabled = False
     input_epoch = 0
-    observation = Observation(lambda row: pipe.write(events.encode("evidence", record=row)))
+    voice_rounds = deque(maxlen=16)
+    voice_logs = deque(maxlen=16)
+
+    def send_evidence(row):
+        if row["kind"] != "voice_round":
+            _write_evidence(events, pipe, row)
+            return
+        if len(voice_rounds) == voice_rounds.maxlen:
+            observation.count("send_failed")
+        voice_rounds.append(row)
+
+    def send_voice(kind, attempt, data, stamp):
+        fields = dict(event=kind, attempt=attempt, data=data, time=stamp)
+        if kind in VOICE_LOG_EVENTS:
+            if len(voice_logs) == voice_logs.maxlen:
+                observation.count("send_failed")
+            voice_logs.append(fields)
+        else:
+            pipe.write(events.encode("voice", **fields))
+
+    def flush_voice_diagnostics():
+        for records, kind in ((voice_rounds, "evidence"), (voice_logs, "voice")):
+            while records:
+                row = records.popleft()
+                try:
+                    write_optional(pipe, events, kind, **(dict(record=row) if kind == "evidence" else row))
+                except Exception:
+                    observation.count("send_failed")
+
+    observation = Observation(send_evidence)
+    windows_voice_summary = None
     step_started = {}
     fallback_extended = False
     rearming = recovery["attempt"] > 0
+    classic_input = False
+    ordinary_input_blocked = False
+    keyboard_host = doubao_voice_keyboard.KeyboardHost()
+    prepare_doubao_keyboard = False
+    next_wait_notice = 0.0
+    link_notice = None
+    native_pending = False
+    unsettled_tasks = []
+
+    def retain_native(error):
+        nonlocal native_pending, cleanup_ok
+        native_pending = True
+        unsettled_tasks.append(error.task)
+        cleanup_ok = False
+
+    def prepare_keyboard():
+        try:
+            keyboard_host.warm_up()
+            state = keyboard_host.preparation_status()
+        except (OSError, RuntimeError):
+            state = "failed"
+        # Two connection milestones only; no additional polling or key action.
+        state, _, code = state.partition("/")
+        observation.keyboard_preparation(state, int(code) & 0xffffffff if code else -1)
 
     def start_voice(*, prepare_early=False):
         nonlocal voice, voice_open
         from .chromecast_voice_receiver import VoiceReceiver
-        voice = VoiceReceiver(device, lambda kind, attempt, data, stamp:
-            pipe.write(events.encode("voice", event=kind, attempt=attempt, data=data, time=stamp)),
+        voice = VoiceReceiver(device, send_voice,
             detect_only=start["mode"] == "detect", observation=observation,
-            direct_notifications=True, input_epoch=input_epoch)
+            direct_notifications=True, input_epoch=input_epoch,
+            selected_key=identity.entity)
+        voice.keyboard_host = keyboard_host
+        if start["mode"] == "run":
+            from .chromecast_voice_trace import ReceiverVoiceSummary
+            voice.voice_summary = ReceiverVoiceSummary(observation, windows_voice_summary)
         opening = voice.open(source_ready=source_ready) if prepare_early else voice.open()
         voice_open = asyncio.create_task(opening)
 
@@ -171,7 +243,7 @@ async def _receive_once(identity, parent, pipe, recovery):
                 if not _selected(identity.entity):
                     raise PipeError("source_unconfirmed")
                 if tap is not None and tap_start is None and not tap.source_alive():
-                    raise PipeError("hid_source_unconfirmed")
+                    raise PipeError("capture_lost" if classic_input else "hid_source_unconfirmed")
                 last_peer = now
             stop = False
             for _ in range(32):
@@ -194,8 +266,6 @@ async def _receive_once(identity, parent, pipe, recovery):
                     if voice:
                         voice.cancel_input(input_epoch)
             if stop:
-                if tap is not None:
-                    tap.abort_start()
                 break
             if device.changed.is_set():
                 raise PipeError("radio_ambiguous")
@@ -211,18 +281,68 @@ async def _receive_once(identity, parent, pipe, recovery):
                 initialize = None
                 stage = "capture"
                 receiver = HidButtonReceiver(identity.entity, identity.generation)
-                tap = HidTap(identity.entity)
-                tap_start = asyncio.create_task(asyncio.to_thread(tap.start))
+                classic_input = isinstance(getattr(device, "classic_input_model", None), tuple)
+                if classic_input:
+                    options = {}
+                    from .xiaomi_input_recovery_windows import chromecast_keyboard_binding
+
+                    try:
+                        binding = chromecast_keyboard_binding(identity.entity)
+                    except (OSError, ValueError):
+                        binding = None
+                    # A sleeping remote retains its verified driver binding.
+                    # ClassicInput waits for the selected live link before
+                    # opening this endpoint, so do not pick ETW just for sleep.
+                    if binding and binding.enhanced:
+                        options["bound_keyboard"] = binding.instance
+                    if not options and start["mode"] == "run" and recovery["attempt"] == 0:
+                        # Restore the capture prerequisite for the verified classic route.
+                        # Passive detection and reconnect do not change Windows settings.
+                        try:
+                            enable_sensitive_logging()
+                        except OSError:
+                            raise PipeError("sensitive_logging_enable_failed") from None
+                    rearming = rearming and recovery.get("require_neutral", True)
+                    from .chromecast_classic_input import ChromecastClassicInput
+                    tap = ChromecastClassicInput(device, identity, observation=observation, **options)
+                    if voice_enabled and start["mode"] == "run":
+                        from .chromecast_voice_trace import WindowsVoiceSummary
+                        windows_voice_summary = tap.voice_summary = WindowsVoiceSummary(observation)
+                    tap_start = asyncio.create_task(tap.start())
+                    if voice_enabled and start["mode"] == "run":
+                        settings = config.load_config(config.config_path())
+                        prepare_doubao_keyboard = (
+                            settings.get("voice_program", {}).get("provider") == "doubao_ime"
+                            and doubao_voice_keyboard.installed_service() is not None)
+                        if prepare_doubao_keyboard:
+                            prepare_keyboard()
+                else:
+                    if getattr(device, "google_tv_input", False) is True:
+                        tap = GoogleTvInput(identity.entity, collect_key_samples=start["mode"] == "run")
+                    elif not getattr(sys, "frozen", False):
+                        tap = HidTap(identity.entity)
+                    else:
+                        raise PipeError("unsupported_layout")
+                    tap_start = asyncio.create_task(asyncio.to_thread(tap.start))
                 tap_started = time.monotonic()
                 deadline = tap_started + 25
                 observation.stage("hid_primary_start")
-                if voice_enabled and start["mode"] == "run" and not getattr(device, "google_tv_input", False):
+                if voice_enabled and not classic_input and start["mode"] == "run" and not getattr(device, "google_tv_input", False):
                     # Start the Windows connection for the paired device while the
                     # input source starts. Device discovery still waits for ready.
                     start_voice(prepare_early=True)
             if tap_start is not None:
                 startup_evidence()
                 if not tap_start.done():
+                    if classic_input and start["mode"] == "run":
+                        notice = ("waiting_classic_wake" if tap.waiting_for_link else
+                                  "checking_classic_link" if getattr(tap, "preparing_link", False) is True else None)
+                        if notice is not None and (notice != link_notice or now >= next_wait_notice):
+                            # Preserve the heartbeat for sleep and bounded link checks.
+                            observation.stage(notice)
+                            deadline = now + 25
+                            next_wait_notice = now + 5
+                        link_notice = notice
                     if now > deadline:
                         observation.hid_startup(startup_record("wait_start", "failed",
                                                               started=tap_started,
@@ -233,8 +353,15 @@ async def _receive_once(identity, parent, pipe, recovery):
                 completed_start, tap_start = tap_start, None
                 try:
                     await completed_start
+                except PendingCleanup as error:
+                    retain_native(error)
+                    if str(error) == "classic_link_query_timeout":
+                        diagnostic("failed", "cleanup_unconfirmed", step="tap_start_wait")
+                    raise
                 except Exception as error:
                     code = str(error)
+                    if classic_input and code in DIAGNOSTIC_REASONS:
+                        raise PipeError(code) from None
                     raise PipeError(code if code in {"hid_source_unconfirmed", "hid_symbol_unavailable",
                                                      WORK_DIRECTORY_FAILED}
                                     else "hid_capture_failed") from None
@@ -255,11 +382,22 @@ async def _receive_once(identity, parent, pipe, recovery):
                         if not tap.source_alive():
                             raise PipeError("hid_source_unconfirmed")
                         receiver.confirm_source()
+                        if prepare_doubao_keyboard:
+                            prepare_keyboard()
                         pipe.write(events.encode("ready"))
                         announced = True
                         source_ready.set()
                         observation.stage("hid_primary_ready")
                         observation.stage("source_ready")
+                    continue
+                if classic_input and receiver.ready and kind == "input_payload_unavailable":
+                    ordinary_input_blocked = True
+                    edges = receiver.cancel_held(stamp)
+                    if not rearming:
+                        for edge in edges:
+                            pipe.write(events.encode_edge(edge))
+                            observation.count("hid_edges")
+                    diagnostic("failed", kind, payload, step="ordinary_input")
                     continue
                 if kind != "report" or not receiver.ready:
                     continue
@@ -269,6 +407,11 @@ async def _receive_once(identity, parent, pipe, recovery):
                     raise PipeError("hid_capture_failed") from None
                 if not 0 <= time.monotonic() - stamp <= 1:
                     raise PipeError("capture_lost")
+                if ordinary_input_blocked:
+                    if value != bytes(8):
+                        continue
+                    ordinary_input_blocked = False
+                    diagnostic("done", "input_payload_unavailable", step="ordinary_input")
                 observation.count("ordinary")
                 edges = receiver.feed(value, stamp)
                 if receiver.stopped:
@@ -300,19 +443,42 @@ async def _receive_once(identity, parent, pipe, recovery):
                         voice_open = asyncio.create_task(voice.open())
                     else:
                         await voice.tick()
+            # Audio, host stop, actual state and key edges take precedence.
+            flush_voice_diagnostics()
             observation.flush()
             await asyncio.sleep(.05)
         cleanup_ok = True
     except Exception as error:
+        if classic_input and announced and str(error) == "capture_lost":
+            recovery["confirmed_classic_disconnect"] = (
+                device._connection_status() == 0 or getattr(tap.source, "reason", None) == "connection_changed")
+            # Never replay a held control. An idle, proven previous connection
+            # has no release to wait for on the newly verified handle.
+            recovery["require_neutral"] = receiver.button is not None or rearming
         observation.hid_startup(startup_record("worker_failure", "failed", error=error,
                                               details={"worker_stage": stage}))
         reason = str(error) if str(error) in DIAGNOSTIC_REASONS else "capture_failed"
-        if receiver is None or not receiver.stopped:
+        if classic_input and reason in ("invalid_acl_length", "stale_source_packet"):
+            source = tap.source if tap is not None else None
+            diagnostic("failed", reason, source.stop_details if source is not None else None)
+        elif receiver is None or not receiver.stopped:
             diagnostic("failed", reason)
+        if classic_input and reason == "stale_source_packet" and announced:
+            # A gap in this generation invalidates held input. The ordinary
+            # recovery path releases host keys and requires fresh source proof.
+            reason = "capture_lost"
     finally:
         observation.stage("stop")
-        native_pending = False
-        unsettled_tasks = []
+        if voice is not None and (getattr(voice, "_stop_repair", None) is not None
+                                  or getattr(voice, "_restore_stop", None) is not None):
+            voice.stop()  # Prevent reopening while asynchronous teardown is in progress.
+        if windows_voice_summary is not None:
+            windows_voice_summary.finish("service_stopped" if reason == "stopped" else "capture_lost")
+        voice_summary = getattr(voice, "voice_summary", None)
+        if voice_summary is not None:
+            voice_summary.finish("service_stopped" if reason == "stopped" else "receiver_failed",
+                                 time.monotonic(), reason="receiver_stop")
+        voice_idle_confirmed = False
         capture_released = tap is None
         if tap is not None:
             tap.abort_start()
@@ -326,23 +492,34 @@ async def _receive_once(identity, parent, pipe, recovery):
                 await finish_cleanup(initialize, cancel=True)
                 diagnostic("done", reason)
             except PendingCleanup as error:
-                native_pending = True
-                unsettled_tasks.append(error.task)
-                cleanup_ok = False
+                retain_native(error)
                 diagnostic("failed", "cleanup_unconfirmed")
+        link_start_pending = False
         if tap_start is not None:
             stage = "tap_start_wait"
             diagnostic("begin", reason)
             try:
-                await tap_start
-            except Exception:
+                if classic_input and getattr(tap, "preparing_link", False) is True:
+                    # No driver or capture has been installed in this phase.
+                    await finish_cleanup(tap_start, cancel=True)
+                    start_error = None if tap_start.cancelled() else tap_start.exception()
+                    if isinstance(start_error, PendingCleanup):
+                        raise start_error
+                else:
+                    await tap_start
+            except PendingCleanup as error:
+                link_start_pending = True
+                capture_released = True
+                retain_native(error)
+                diagnostic("failed", "cleanup_unconfirmed")
+            except (Exception, asyncio.CancelledError):
                 # Awaiting a failed startup is not a second cleanup failure.
                 diagnostic("done", reason)
             else:
                 diagnostic("done", reason)
             finally:
                 startup_evidence()
-        if tap is not None:
+        if tap is not None and not link_start_pending:
             stage = "capture_stop"
             diagnostic("begin", reason)
             loop = asyncio.get_running_loop()
@@ -363,6 +540,11 @@ async def _receive_once(identity, parent, pipe, recovery):
                            reason if tap_clean is not False else "cleanup_failed")
             finally:
                 startup_evidence()
+                if classic_input:
+                    try:
+                        tap.report_capture_flow()
+                    except Exception:
+                        pass  # Capture counts never affect cleanup.
         if voice is not None:
             stage = "voice_stop"
             diagnostic("begin", reason)
@@ -378,6 +560,8 @@ async def _receive_once(identity, parent, pipe, recovery):
                     await voice.tick()
                     await asyncio.sleep(.02)
                 cleanup_ok = cleanup_ok and voice.hardware_stopped
+                voice_idle_confirmed = (getattr(voice, "available", False) is True
+                    and getattr(voice, "detect_only", True) is False and voice.hardware_stopped)
                 diagnostic("done" if voice.hardware_stopped else "failed",
                            reason if voice.hardware_stopped else "cleanup_unconfirmed")
             except PendingCleanup as error:
@@ -402,6 +586,11 @@ async def _receive_once(identity, parent, pipe, recovery):
                 except Exception:
                     cleanup_ok = False
                     diagnostic("failed", "cleanup_failed")
+        try:
+            await asyncio.to_thread(keyboard_host.close)
+        except (OSError, RuntimeError, TimeoutError):
+            cleanup_ok = False
+            diagnostic("failed", "cleanup_failed", step="input_release")
         if receiver is not None:
             stage = "input_release"
             diagnostic("begin", reason)
@@ -416,7 +605,10 @@ async def _receive_once(identity, parent, pipe, recovery):
             stage = "device_voice_close"
             diagnostic("begin", reason)
             try:
-                await device.close_voice()
+                if voice_idle_confirmed and (classic_input or getattr(device, "google_tv_input", False) is True):
+                    await device.close_voice(disconnected_idle=True)
+                else:
+                    await device.close_voice()
             except Exception:
                 cleanup_ok = False
                 diagnostic("failed", "cleanup_failed")
@@ -435,6 +627,7 @@ async def _receive_once(identity, parent, pipe, recovery):
                 diagnostic("done", reason)
         stage = "observation_flush"
         diagnostic("begin", reason)
+        flush_voice_diagnostics()
         observation.flush(final=True)
         diagnostic("done", reason)
         if native_pending:
@@ -454,7 +647,7 @@ async def _receive_once(identity, parent, pipe, recovery):
         if cleanup_ok and not events.closed:
             try:
                 retry = (commands.recovery_enabled and (announced or recovery["attempt"] > 0)
-                         and recovery["attempt"] < len(RECOVERY_DELAYS)
+                         and (recovery.get("confirmed_classic_disconnect") or recovery["attempt"] < len(RECOVERY_DELAYS))
                          and reason in RECOVERABLE_RECEIVE_REASONS and not commands.closed)
                 pipe.write(events.encode("retry" if retry else
                     "stopped" if reason in ("stopped", "configured") else "error", reason=reason))

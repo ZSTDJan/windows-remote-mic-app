@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Optional
 
+from . import hid_elevation_windows
+
 # Real, Microsoft-documented ms-settings: deep links (Windows 10/11) - never
 # invented. "ms-settings:bluetooth" opens Settings > Bluetooth & other
 # devices; "ms-settings:privacy-microphone" opens Settings > Privacy &
@@ -52,6 +54,27 @@ class ExternalTargetResult:
     error: Optional[str] = None
 
 
+def open_through_desktop_shell(target: str, *, arguments: str = "", directory: str = "") -> bool:
+    """Have Explorer open an ordinary target when Remote Mic is elevated."""
+    if os.name != "nt" or not hid_elevation_windows.query_process_elevated():
+        return False
+
+    import comtypes
+    import comtypes.client
+
+    comtypes.CoInitialize()
+    try:
+        shell = comtypes.client.CreateObject("Shell.Application", dynamic=True)
+        # SWC_DESKTOP and SWFO_NEEDDISPATCH select the live desktop Explorer.
+        desktop = shell.Windows().FindWindowSW(0, None, 8, 0, 1)
+        if not desktop:
+            raise OSError("Windows desktop shell is unavailable")
+        desktop.Document.Application.ShellExecute(target, arguments, directory, "open", 1)
+    finally:
+        comtypes.CoUninitialize()
+    return True
+
+
 def _default_opener(target: str) -> None:
     # os.startfile only exists on Windows (CPython does not define it on
     # other platforms at all) - checked explicitly rather than caught as an
@@ -59,7 +82,8 @@ def _default_opener(target: str) -> None:
     startfile = getattr(os, "startfile", None)
     if startfile is None:
         raise OSError("os.startfile is only available on Windows")
-    startfile(target)
+    if not open_through_desktop_shell(target):
+        startfile(target)
 
 
 def open_external_target(

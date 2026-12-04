@@ -304,7 +304,12 @@ def _build_app_with_owned_loop(tmp_root: Path):
 
 class _AppWiringTestCase(unittest.TestCase):
     def setUp(self):
+        # Most cases exercise legacy dispatch. The native cases opt in explicitly.
+        native_service = mock.patch.object(app_module.doubao_voice_keyboard, "installed_service", return_value=None)
+        native_service.start()
+        self.addCleanup(native_service.stop)
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         # XRBM-026 red evidence (real Windows run 29644660267): 425 tests
         # passed, then the process printed an ignored "unclosed event loop"
         # ResourceWarning for a ProactorEventLoop plus two unclosed self-pipe
@@ -318,6 +323,7 @@ class _AppWiringTestCase(unittest.TestCase):
         # into ConnectionSupervisor instead - never the ambient, never-closed
         # default the old bare _build_app() call left behind.
         self.app, self._loop = _build_app_with_owned_loop(Path(self._tmp.name))
+        self.addCleanup(self.app._diagnostic_trace.close)
         # Voice wiring tests need an explicitly configured provider, not the
         # retired none mode. This empty fixture is never launched.
         voice_exe = Path(self._tmp.name) / "test-voice.exe"
@@ -433,7 +439,6 @@ class _AppWiringTestCase(unittest.TestCase):
             handler.close()
             logger.removeHandler(handler)
         logging_setup._configured = False
-        self._tmp.cleanup()
         # XRBM-026: close the loop this test owns (see setUp()) and detach
         # it as the thread's current loop, so its own eventual __del__ finds
         # is_closed() already True and stays silent - and so the NEXT test's
@@ -502,7 +507,8 @@ class StartupIdentityLoggingTests(unittest.TestCase):
                 ), mock.patch.object(
                     app_module.sys, "executable", str(executable)
                 ):
-                    _build_app(Path(tmp))
+                    bridge = _build_app(Path(tmp))
+                    bridge._diagnostic_trace.close()
         finally:
             asyncio.set_event_loop(None)
             loop.close()
@@ -516,6 +522,16 @@ class StartupIdentityLoggingTests(unittest.TestCase):
 
 
 class LiveSettingsReloadTests(_AppWiringTestCase):
+    def test_fresh_bridge_starts_tracing_and_honors_saved_switch_changes(self):
+        trace = self.app._diagnostic_trace
+        self.assertTrue(trace.enabled)
+        for enabled in (False, True):
+            settings = config.load_config(self.app._config_path)
+            settings["diagnostic_trace_enabled"] = enabled
+            config.save_config(self.app._config_path, settings)
+            self.app._reload_settings_if_changed()
+            self.assertIs(trace.enabled, enabled)
+
     def test_chromecast_attempt_claim_defers_provider_and_hotkey_reload(self):
         host = mock.Mock(_settings_claimed=True)
         self.app._chromecast_runtime.voice_host = host
@@ -595,6 +611,7 @@ class LiveSettingsReloadTests(_AppWiringTestCase):
         config.save_key_bindings(self.app._bindings_path, stored_bindings)
 
         reconstructed = _build_app(self.app._config_root)
+        self.addCleanup(reconstructed._diagnostic_trace.close)
 
         self.assertEqual(reconstructed._config["voice_hotkey"], "ralt")
         self.assertEqual(reconstructed._configured_voice_buttons(), [])
@@ -1656,6 +1673,73 @@ class DoubaoAsyncStartupTests(_AppWiringTestCase):
         self.assertEqual(attempt.outcome, "active")
         return attempt, control
 
+    def test_native_doubao_keyboard_starts_and_releases_without_legacy_dispatch(self):
+        self._configure_doubao()
+        target = object()
+        press_keys, release_keys = mock.Mock(), mock.Mock()
+        control = app_module.wetype_control_windows.DoubaoVoiceControl(
+            press_keys=press_keys, release_keys=release_keys,
+        )
+
+        def prepare_profile(_activate, *, cancel_event):
+            operation = app_module.wetype_control_windows._StaOperation(cancel_event)
+            operation.input_target = target
+            operation.set_result(True, False)
+            operation.mark_settled()
+            return operation
+
+        self.app._voice_shortcut.doubao_control = control
+        keyboard = mock.Mock(
+            sent=True, identity=("endpoint", "capture", 1), start_deadline=time.monotonic() + 8,
+        )
+        keyboard.confirm.return_value = True
+        keyboard.healthy.return_value = True
+        finishing, allow_finish = threading.Event(), threading.Event()
+        def finish():
+            finishing.set()
+            return allow_finish.wait(2)
+        keyboard.finish.side_effect = finish
+        keyboard.keys_released.return_value = True
+        native = app_module.doubao_voice_keyboard
+        with mock.patch.object(native, "installed_service", return_value="ImeService.exe"), \
+             mock.patch.object(native.focus, "current_target", return_value=target), \
+             mock.patch.object(control, "_doubao_start_sta", side_effect=prepare_profile), \
+             mock.patch.object(native, "Session", return_value=keyboard) as start:
+            for audio_stop_first in (False, True):
+                allow_finish.clear()
+                finishing.clear()
+                self._begin_gesture()
+                attempt = self._wait_for_doubao_attempt()
+                self.assertEqual(attempt.outcome, "active")
+                self.assertFalse(attempt.cancelled())
+                self.assertFalse(control.cleanup_pending)
+                self.assertTrue(self.app._voice_pcm_forwarding_enabled)
+                self.app._voice_audio_stream_active = True
+                try:
+                    if audio_stop_first:
+                        self.app._on_control_event(AudioStopped())
+                    else:
+                        with self.app._voice_shortcut.lock:
+                            self.assertTrue(self.app._release_hold_voice_on_physical_release_locked("test"))
+                    self.assertTrue(finishing.wait(1))
+                    self.assertEqual(self.app._current_voice_runtime_state(), "finishing")
+                finally:
+                    allow_finish.set()
+                self.assertTrue(attempt.settled.wait(2))
+                self.assertIsNone(attempt.resource("keyboard"))
+                self.assertEqual(self.app._current_voice_runtime_state(), "audio_empty")
+                if not audio_stop_first:
+                    self.app._on_control_event(AudioStopped())
+                self.app._finish_voice_mic_gesture()
+        self.assertEqual(
+            start.call_args_list,
+            [mock.call(target, "hold", host=self.app._doubao_keyboard_host)] * 2,
+        )
+        self.assertEqual(keyboard.finish.call_count, 2)
+        press_keys.assert_not_called()
+        release_keys.assert_not_called()
+        self.app._voice_shortcut.doubao_physicalizer.start.assert_not_called()
+
     def test_release_during_prepare_cancels_without_dispatch_or_mic_open(self):
         self._configure_doubao()
         prepare_started = threading.Event()
@@ -1986,21 +2070,8 @@ class DoubaoAsyncStartupTests(_AppWiringTestCase):
         self.assertTrue(attempt.settled.is_set())
 
     def test_failed_key_up_retries_without_a_second_key_down(self):
-        first_stop = threading.Event()
-        second_stop = threading.Event()
-        stop_count = 0
         control = mock.Mock(current_generation=1, cleanup_pending=False)
-
-        def stop():
-            nonlocal stop_count
-            stop_count += 1
-            if stop_count == 1:
-                first_stop.set()
-                return False
-            second_stop.set()
-            return True
-
-        control.stop.side_effect = stop
+        control.stop.side_effect = [False, True]
         attempt, control = self._start_ready_attempt(control)
         with self.app._voice_shortcut.lock:
             self.app._voice_mic_gesture_hid_released = True
@@ -2010,25 +2081,19 @@ class DoubaoAsyncStartupTests(_AppWiringTestCase):
                 )
             )
 
-        self.assertTrue(first_stop.wait(1.0))
+        # The worker publishes the failure and timer before releasing cleanup ownership.
         deadline = time.monotonic() + 1.0
-        while not self._voice_hotkey_release_timers:
+        while attempt.cleanup_worker_running:
             if time.monotonic() >= deadline:
-                self.fail("key-up retry was not scheduled")
+                self.fail("first Doubao cleanup worker did not finish")
             time.sleep(0.01)
         self.assertFalse(attempt.settled.is_set())
-        deadline = time.monotonic() + 1.0
-        while True:
-            with self.app._runtime_status_lock:
-                state = self.app._runtime_voice_state
-            if state == bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED:
-                break
-            if time.monotonic() >= deadline:
-                self.fail(f"cleanup failure state was not published: {state}")
-            time.sleep(0.01)
-        self._voice_hotkey_release_timers[-1].fire()
+        control.stop.assert_called_once_with()
+        with self.app._runtime_status_lock:
+            self.assertEqual(self.app._runtime_voice_state, bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED)
+        self.assertEqual(len(self._voice_hotkey_release_timers), 1)
+        self._voice_hotkey_release_timers[0].fire()
 
-        self.assertTrue(second_stop.wait(1.0))
         self.assertTrue(attempt.settled.wait(1.0))
         with self.app._runtime_status_lock:
             state = self.app._runtime_voice_state
@@ -2192,6 +2257,17 @@ class DoubaoAsyncStartupTests(_AppWiringTestCase):
         self.assertTrue(attempt.cleanup_complete)
         control.dispatch_prepared.assert_called_once()
 class HostHotkeyFailureSuppressesMicOpenTests(_AppWiringTestCase):
+    def test_empty_managed_xiaomi_shortcut_does_not_open_audio_or_invent_a_key(self):
+        for provider in ("wetype", "sogou"):
+            with self.subTest(provider=provider), mock.patch.object(self.app._voice_audio, "open") as output:
+                self.app._config["voice_program"] = {"provider": provider}
+                config.set_voice_hotkey_for_provider(self.app._config, provider, "")
+                self.assertFalse(self.app._handle_mic_button_pressed())
+                output.assert_not_called()
+                self.assertFalse(self.app._voice_shortcut.controller.active)
+                self.assertEqual(self.app._runtime_voice_state, "shortcut_missing")
+                self.assertEqual(self.app._ble_session.mic_open_calls, 0)
+
     def test_failed_voice_start_has_one_complete_diagnostic_attempt(self):
         trace = mock.Mock()
         trace.current_gesture.return_value = "gesture-1"
@@ -2670,7 +2746,7 @@ class HostHotkeyFailureSuppressesMicOpenTests(_AppWiringTestCase):
         trace = self.app._diagnostic_trace
         from contextlib import closing
         with closing(trace):
-            self.assertTrue(trace.set_enabled(True))
+            self.assertTrue(trace.enabled)
             control = self.app._voice_shortcut.wetype_control
             workers = []
             polled = threading.Event()
@@ -3763,7 +3839,7 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
             ))
             for option in settings_ui._PRESET_KEY_COMBOS:
                 with self.subTest(option=option):
-                    content = "预设文字" if option == "输入文字" else None
+                    content = "预设文字" if option == "预设文字" else None
                     program_path = r"C:\Programs\Example.exe" if option == "打开程序" else None
                     self.assertEqual(settings_ui.button_action_validation_message(
                         "up", "single_click", option, text_content=content, program_path=program_path
@@ -6036,24 +6112,45 @@ class InputLifecycleTests(_AppWiringTestCase):
         self.assertEqual(calls, ["input_start", "supervisor", "input_stop"])
         self.assertIsNone(app_module.element_navigation_runtime._diagnostic_trace)
 
-    def test_input_channels_are_started_once_as_one_owned_group(self):
-        calls = []
-        with mock.patch.object(
-            self.app,
-            "_start_voice_key_physicalizer",
-            side_effect=lambda: calls.append("physicalizer"),
-        ), mock.patch.object(
-            self.app,
-            "_start_hid_listener",
-            side_effect=lambda: calls.append("raw_input"),
-        ), mock.patch.object(
-            self.app,
-            "_start_hid_report_tap",
-            side_effect=lambda: calls.append("hid_tap"),
-        ):
+    def test_stock_xiaomi_only_observes_windows_keys(self):
+        with mock.patch.object(app_module.xiaomi_input_recovery_windows, "enhanced_keys_bound",
+                               return_value=False), \
+             mock.patch.object(self.app, "_start_hid_listener") as raw, \
+             mock.patch.object(self.app, "_start_hid_report_tap") as legacy, \
+             mock.patch.object(self.app, "_start_voice_key_physicalizer") as hook, \
+             mock.patch.object(self.app, "_arm_raw_fallback_hold_guard_locked") as arm:
             self.app._start_input_channels()
+            self.app._on_raw_physical_event(raw_input_windows.RawInputEvent(
+                source="keyboard", is_pressed=True, button_id="up", windows_button_id="up",
+            ))
+            self.app._on_raw_button_event("up", True, "keyboard", "up")
+            self.app._on_raw_button_event("up", False, "keyboard", "up")
+        raw.assert_called_once_with()
+        legacy.assert_not_called()
+        hook.assert_not_called()
+        arm.assert_not_called()
+        self.assertFalse(self.app._raw_fallback_physical_buttons_down)
+        self.assertEqual(self.app._runtime_hid_tap_state, "system_keys")
 
-        self.assertEqual(calls, ["physicalizer", "raw_input", "hid_tap"])
+    def test_enhanced_xiaomi_uses_only_the_selected_driver(self):
+        with mock.patch.object(app_module.xiaomi_input_recovery_windows, "enhanced_keys_bound",
+                               return_value=True) as binding, \
+             mock.patch.object(app_module.quarbor_input_windows, "QuarborReceiver") as receiver, \
+             mock.patch.object(raw_input_windows, "RawInputButtonListener") as raw, \
+             mock.patch.object(raw_input_windows, "enumerate_matching_device_paths") as enumerate_paths, \
+             mock.patch.object(self.app, "_start_hid_report_tap") as legacy:
+            self.app._start_input_channels()
+        binding.assert_called_once_with(self.app._selected_remote_key)
+        receiver.assert_called_once_with(self.app._selected_remote_key,
+                                        self.app._on_direct_hid_report, self.app._on_hid_tap_status)
+        receiver.return_value.start.assert_called_once_with()
+        raw.return_value.start.assert_called_once_with(None)
+        raw.return_value.set_raw_event_callback.assert_not_called()
+        enumerate_paths.assert_not_called()
+        legacy.assert_not_called()
+        self.assertEqual(self.app._runtime_raw_input_state, "quarbor")
+        self.app._hid_report_tap = None
+        self.app._hid_listener = None
 
     def test_unavailable_voice_physicalizer_degrades_without_losing_owner_state(self):
         timers = []
@@ -7652,12 +7749,18 @@ class VoiceCleanupFailurePreservesPendingStateTests(_AppWiringTestCase):
 
     def test_cleanup_finishes_an_active_wetype_shortcut_session(self):
         control = self._configure_active_wetype_session(stop_result=True)
+        control.current_generation = 7
+        self.app._voice_shortcut.track_generation(7)
+        self.app._set_runtime_voice_result(bridge_runtime_status.VOICE_RUNTIME_RECEIVING_AUDIO)
+        self.app._set_runtime_voice_active(True)
 
         _run(self.app._cleanup_once())
 
         control.stop.assert_called_once_with()
         self.assertFalse(self.app._voice_shortcut.controller.active)
         self.assertIsNone(self.app._voice_shortcut.active_backend)
+        self.assertFalse(self.app._runtime_voice_active)
+        self.assertEqual(self.app._current_voice_runtime_state(), "not_tested")
 
     def test_cleanup_retains_failed_wetype_shortcut_release_for_retry(self):
         control = self._configure_active_wetype_session(stop_result=False)
@@ -7908,7 +8011,8 @@ class LoggingHandlerCleanupRegressionTests(unittest.TestCase):
             # _AppWiringTestCase.setUp() - see XRBM-026's
             # EventLoopOwnershipRegressionTests for why a bare
             # asyncio.get_event_loop() call here would leak too.
-            _, loop1 = _build_app_with_owned_loop(Path(tmp1.name))
+            bridge, loop1 = _build_app_with_owned_loop(Path(tmp1.name))
+            bridge._diagnostic_trace.close()
             logger = logging.getLogger(logging_setup.LOGGER_NAME)
             self.assertEqual(len(logger.handlers), 1)
             handler1 = logger.handlers[0]
@@ -7942,7 +8046,8 @@ class LoggingHandlerCleanupRegressionTests(unittest.TestCase):
         tmp2 = tempfile.TemporaryDirectory()
         loop2 = None
         try:
-            _, loop2 = _build_app_with_owned_loop(Path(tmp2.name))
+            bridge, loop2 = _build_app_with_owned_loop(Path(tmp2.name))
+            bridge._diagnostic_trace.close()
             logger = logging.getLogger(logging_setup.LOGGER_NAME)
             self.assertEqual(len(logger.handlers), 1)
             handler2 = logger.handlers[0]
@@ -7996,6 +8101,7 @@ class EventLoopOwnershipRegressionTests(unittest.TestCase):
         asyncio.set_event_loop(loop)
         try:
             app = _build_app(Path(tmp.name))
+            app._diagnostic_trace.close()
             self.assertIs(app._supervisor._loop, loop)
         finally:
             logger = logging.getLogger(logging_setup.LOGGER_NAME)

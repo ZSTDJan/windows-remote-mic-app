@@ -26,6 +26,7 @@ class DoubaoAttemptSnapshot:
     endpoint_host_api: str
     send_device_open: bool
     arrival_watermark: int
+    keyboard_target: object | None = None
 
 
 @dataclass

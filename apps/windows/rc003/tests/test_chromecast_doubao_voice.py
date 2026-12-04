@@ -49,6 +49,148 @@ class DoubaoHostTests(unittest.TestCase):
         self.owner._voice_shortcut.doubao_physicalizer.generation = 7
         self.owner._voice_shortcut.doubao_physicalizer.is_active_generation.return_value = True
 
+    def _virtual_keyboard_start(self, service_pids):
+        keyboard = host_module.doubao_voice_keyboard
+        self.enterContext(mock.patch.object(keyboard, "installed_service", return_value=True))
+        self.service_pid = self.enterContext(mock.patch.object(keyboard, "service_pid", side_effect=service_pids))
+        self.target = object()
+        self.enterContext(mock.patch.object(keyboard.focus, "current_target", return_value=self.target))
+        self.target_current = self.enterContext(mock.patch.object(keyboard.focus, "target_is_current", return_value=True))
+        self.activation = wetype_control_windows._StaOperation()
+        self.activation.input_target = self.target
+        self.activate = self.enterContext(mock.patch.object(wetype_control_windows,
+            "begin_doubao_voice_activation", return_value=self.activation))
+        self.virtual_capture = self.enterContext(mock.patch.object(keyboard.activity,
+            "read_doubao_capture_for_pid", return_value=()))
+
+    def test_cold_doubao_recovers_first_hold_without_sending_keys_early(self):
+        self._virtual_keyboard_start([None, None, 41, 41])
+        self.host._start_host(1, 0)
+        self.host._poll_host()
+        self.activate.assert_called_once_with(self.target)
+        self.host.client.voice_host.assert_not_called()
+        self.owner._voice_audio.open.assert_not_called()
+
+        self.activation.set_result(True, True)
+        self.activation.mark_settled()
+        self.host._poll_host()
+        self.host.client.voice_host.assert_not_called()
+        self.assertEqual(self.service_pid.call_count, 2)
+        later = self.host._doubao_startup.next_service_check + .01
+        with mock.patch.object(host_module.time, "monotonic", return_value=later):
+            self.host._poll_host()
+        self.host.client.voice_host.assert_called_once_with(1, "voice_keyboard_start")
+        self.virtual_capture.assert_called_with(41)
+        self.assertFalse(self.host.confirmed)
+        self.virtual_capture.return_value = (session("doubao", pid=41),)
+        with mock.patch.object(host_module.time, "monotonic", return_value=self.host.capture_watch.next_poll):
+            self.host._poll_host()
+        self.host.client.voice_host.assert_called_with(1, "ready")
+        self.assertTrue(self.host.confirmed)
+
+        self.host._handle({"event": "host_stop", "attempt": 1, "data": "released"})
+        self.host._handle({"event": "state", "attempt": 1, "data": "idle"})
+        self.assertTrue(self.host.closed)
+        self.host.client.reset_mock()
+        self.virtual_capture.return_value = ()
+        self.owner._config["remote_recording_mode"] = "toggle"
+        self.host._start_host(2, 0)
+        self.host.client.voice_host.assert_called_once_with(2, "voice_keyboard_start")
+        self.activate.assert_called_once_with(self.target)
+
+    def test_unconfirmed_profile_waits_for_the_service_on_the_same_gesture(self):
+        self._virtual_keyboard_start([None, None, 41])
+        self.host._start_host(1, 0)
+        self.activation.set_result(False, host_module.doubao_voice_keyboard.focus.ProfileConfirmationTimeout())
+        self.activation.mark_settled()
+        self.host._poll_host()
+        self.host.client.voice_host.assert_not_called()
+        later = self.host._doubao_startup.next_service_check + .01
+        with mock.patch.object(host_module.time, "monotonic", return_value=later):
+            self.host._poll_host()
+        self.host.client.voice_host.assert_called_once_with(1, "voice_keyboard_start")
+        self.assertFalse(self.host.confirmed)
+
+    def test_release_while_activating_cancels_preparation_without_late_key(self):
+        self._virtual_keyboard_start([None])
+        self.host._start_host(1, 0)
+        self.host.enqueue({"event": "host_stop", "attempt": 1, "data": "released"})
+        self.activation.set_result(True, True)
+        self.activation.mark_settled()
+        self.host._poll_host()
+        self.host.client.voice_host.assert_not_called()
+        self.host._handle(self.host.events.get_nowait())
+        self.assertTrue(self.activation.cancel_event.is_set())
+        self.host._poll_host()
+        self.host.client.voice_host.assert_called_once_with(1, "released")
+        self.service_pid.assert_called_once()
+        self.owner._voice_audio.open.assert_not_called()
+
+    def test_cold_start_stops_on_focus_change_timeout_or_activation_failure(self):
+        for outcome in ("focus_changed", "timeout", "activation_failed", "wrong_target"):
+            with self.subTest(outcome=outcome):
+                self._virtual_keyboard_start([None])
+                self.host.client.reset_mock()
+                self.host._start_host(self.host.attempt + 1, 0)
+                now = self.host.start_at
+                if outcome == "focus_changed":
+                    self.target_current.return_value = False
+                elif outcome == "timeout":
+                    now = self.host._doubao_startup.deadline
+                elif outcome == "activation_failed":
+                    self.activation.set_result(False, OSError("test"))
+                    self.activation.mark_settled()
+                else:
+                    self.activation.input_target = object()
+                    self.activation.set_result(True, True)
+                    self.activation.mark_settled()
+                with mock.patch.object(host_module.time, "monotonic", return_value=now):
+                    self.host._poll_host()
+                self.host.client.voice_host.assert_called_once_with(self.host.attempt, "failed")
+                self.assertTrue(self.activation.cancel_event.is_set())
+                self.assertIsNone(self.host._doubao_startup)
+                self.owner._voice_audio.open.assert_not_called()
+                self.host._handle({"event": "host_stop", "attempt": self.host.attempt, "data": "host_start_failed"})
+                self.host._handle({"event": "state", "attempt": self.host.attempt, "data": "idle"})
+
+    def test_receiver_keyboard_waits_for_audio_but_not_ui_status_to_finish(self):
+        host = self.host
+        host.provider, host._doubao_keyboard = "doubao_ime", True
+        host.closed, host.engaged, host.confirmed, host.attempt = False, True, True, 1
+        host._settings_claimed = True
+        order = []
+        self.owner._voice_audio.flush.side_effect = lambda _: (
+            order.append("drained") or SimpleNamespace(completed=True, error=None))
+        host.client.voice_host.side_effect = lambda _, result: order.append(result)
+        self.owner._set_runtime_voice_active.side_effect = lambda _: order.append("status")
+        self.assertTrue(host._stop_host("second_press"))
+        self.assertEqual(order, ["drained", "released", "status"])
+        result = self.owner._set_runtime_voice_result
+        result.assert_called_once_with("finishing", provider="doubao_ime")
+        self.owner._voice_shortcut.record_audio_result.assert_not_called()
+        self.assertTrue(host._settings_claimed)
+        host._handle({"event": "state", "attempt": 2, "data": "idle"})
+        result.assert_called_once()
+        host._handle({"event": "state", "attempt": 1, "data": "idle"})
+        result.assert_called_with("success", provider="doubao_ime")
+        self.assertFalse(host._settings_claimed)
+
+        order.clear()
+        host.closed, host.attempt = False, 2
+        self.owner._voice_audio.flush.side_effect = lambda _: SimpleNamespace(completed=False, error=None)
+        self.assertFalse(host._stop_host("second_press"))
+        self.assertEqual(order, ["status", "release_failed"])
+
+    def test_keyboard_disconnection_settles_a_missing_receiver_confirmation(self):
+        host = self.host
+        host.provider, host._doubao_keyboard = "doubao_ime", True
+        host.closed, host.engaged, host.attempt = False, True, 1
+        self.assertTrue(host._stop_host("time_limit"))
+        self.owner._set_runtime_voice_result.assert_called_with("finishing", provider="doubao_ime")
+        host._close_resources()
+        self.owner._set_runtime_voice_result.assert_called_with("host_stop_failed", provider="doubao_ime")
+        self.assertFalse(host._settings_claimed)
+
     def test_hold_and_handsfree_confirm_promptly_but_never_before_capture(self):
         for mode in ("hold", "toggle"):
             with self.subTest(mode=mode):

@@ -5,11 +5,12 @@ configuration and the existing recovery policy; this owner retains one set of
 keys, release timers and host generations under the original locks.
 """
 from __future__ import annotations
+import sys
 import threading
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 from . import (hotkey, voice_controller, voice_program_manager, wetype_control_windows,
-               win32_input, win32_keys, bridge_runtime_status, doubao_rpc,
+               win32_input, win32_keys, bridge_runtime_status,
                chatterfly_control_windows)
 
 _VOICE_HOTKEY_RELEASE_RETRY_INITIAL_SECONDS = 0.1
@@ -75,7 +76,10 @@ class VoiceShortcutSession:
         self.doubao_control = wetype_control_windows.DoubaoVoiceControl(
             logger=self.logger,
         )
-        self.doubao_physicalizer = doubao_rpc.DoubaoPhysicalizer()
+        self.doubao_physicalizer = None
+        if not getattr(sys, "frozen", False):
+            from . import doubao_rpc
+            self.doubao_physicalizer = doubao_rpc.DoubaoPhysicalizer()
         self.chatterfly_control = chatterfly_control_windows.ChatterflyVoiceControl(
             logger=logger, on_state=self._chatterfly_state,
         )
@@ -310,6 +314,8 @@ class VoiceShortcutSession:
                             generation=self.chatterfly_control.current_generation)
             return delivered
         if backend in _INPUT_PROFILE_VOICE_HOTKEY_BACKENDS:
+            if backend == _VOICE_HOTKEY_BACKEND_DOUBAO and self.doubao_physicalizer is None:
+                return False  # Frozen Doubao uses the virtual keyboard session.
             control = self.control_for_backend(backend)
             provider = self.provider_for_backend(backend)
             if action == voice_controller.VoiceHostAction.KEY_DOWN:
@@ -532,6 +538,12 @@ class VoiceShortcutSession:
             or self.active_backend
             or self.services.configured_backend()
         )
+        attempt = self.services.doubao_session().current
+        if (backend == _VOICE_HOTKEY_BACKEND_DOUBAO and attempt is not None
+                and attempt.snapshot.keyboard_target is not None and attempt.has_cleanup_debt("hotkey")):
+            self.services.doubao_session().request_cleanup(
+                attempt, lambda owned: self.services.cleanup_doubao(owned, reason="safety release"))
+            return False
         try:
             if backend == _VOICE_HOTKEY_BACKEND_CHATTERFLY:
                 if not self.chatterfly_control.stop():
@@ -572,7 +584,6 @@ class VoiceShortcutSession:
         self.pending_backend = None
         self.active_backend = None
         self.cancel_release_retry()
-        attempt = self.services.doubao_session().current
         if (
             backend == _VOICE_HOTKEY_BACKEND_DOUBAO
             and attempt is not None

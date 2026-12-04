@@ -20,7 +20,6 @@ import logging
 import os
 import re
 from dataclasses import dataclass
-from enum import Enum
 from pathlib import Path
 import socket
 import subprocess
@@ -34,7 +33,6 @@ from typing import Callable, Iterable
 from . import frida_hid_tap_runtime
 from . import __version__
 from . import hid_injection_diagnostics as injection_diagnostics
-from .device_profile import BUTTON_USAGE_IDS
 from .diagnostic_trace import DiagnosticTrace
 
 
@@ -60,33 +58,10 @@ FRIDA_GADGET = ThirdPartyAsset(
     license_url="https://raw.githubusercontent.com/frida/frida-core/main/COPYING",
 )
 
-BACK_USAGE = 0x00F1
-VOLUME_UP_USAGE = 0x0080
-VOLUME_DOWN_USAGE = 0x0081
-MISSING_USAGE_TO_BUTTON = {
-    BACK_USAGE: "back",
-    VOLUME_UP_USAGE: "volume_up",
-    VOLUME_DOWN_USAGE: "volume_down",
-}
-
-# The tap observes the full 6-byte keyboard report (three little-endian 16-bit
-# usages), not just the three usages Windows' keyboard class drops. Reporting
-# every known RC003 keyboard usage gives one authoritative mapping source after
-# the Gadget has copied and cleared that report before Windows translates it.
-TAP_USAGE_TO_BUTTON = dict(MISSING_USAGE_TO_BUTTON)
-for _usage, _button in BUTTON_USAGE_IDS.items():
-    TAP_USAGE_TO_BUTTON.setdefault(_usage, _button)
-
-# Direction usages translated by Windows, expressed as
-# (virtual-key, scan code, extended). The embedded navigator uses this exact
-# identity to suppress only the leaked RC003 legacy edge while keeping the
-# replacement SendInput edge and ordinary keyboards independent.
-TAP_DIRECTION_USAGE_TO_KEY = {
-    0x004F: (0x27, 0x4D, True),  # right
-    0x0050: (0x25, 0x4B, True),  # left
-    0x0051: (0x28, 0x50, True),  # down
-    0x0052: (0x26, 0x48, True),  # up
-}
+from .xiaomi_input_reports import (
+    BACK_USAGE, VOLUME_UP_USAGE, VOLUME_DOWN_USAGE, MISSING_USAGE_TO_BUTTON,
+    TAP_USAGE_TO_BUTTON, TAP_DIRECTION_USAGE_TO_KEY, HidTapState,
+)
 
 HID_TAP_INJECTOR_FLAG = "--rc003-hid-injector"
 HID_TAP_INJECTOR_TIMEOUT_SECONDS = 30.0
@@ -190,26 +165,6 @@ class HidTapInjectionError(RuntimeError):
     def __init__(self, detail, *, diagnostic=None):
         super().__init__(detail)
         self.injection_diagnostic = diagnostic or {}
-
-
-class HidTapState(str, Enum):
-    DISABLED = "disabled_non_windows"
-    UNAVAILABLE = "unavailable_gadget_not_verified"
-    VERIFIED_NOT_STARTED = "verified_not_started"
-    STARTING = "starting"
-    WAITING_HOST = "waiting_for_rc003_host"
-    INJECTING = "injecting"
-    RECOVERING = "recovering"
-    WAITING_CONNECTION = "waiting_for_gadget_connection"
-    ATTACHED_WAITING_IO = "attached_waiting_for_hid_io"
-    READY = "ready"
-    UNHEALTHY = "unhealthy"
-    RESTART_REQUIRED = "restart_required"
-    SHARED_HOST = "selected_device_shared_host"
-    AUTHORIZATION_CANCELLED = "authorization_cancelled"
-    AUTHORIZATION_FAILED = "authorization_failed"
-    FAILED = "failed"
-    STOPPED = "stopped"
 
 
 @dataclass(frozen=True)

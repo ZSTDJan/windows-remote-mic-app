@@ -20,7 +20,8 @@ class ElementNavigationExportTests(unittest.TestCase):
                    "-File", str(script), "-Destination", str(destination)]
         if force:
             command.append("-Force")
-        return subprocess.run(command, capture_output=True, text=True, timeout=30)
+        # Pass empty environment values through to the Git command on Windows.
+        return subprocess.run(command, env=dict(os.environ), capture_output=True, text=True, timeout=30)
 
     def isolated_repository(self, root):
         repository = root / "Source repository"
@@ -170,6 +171,7 @@ class ElementNavigationExportTests(unittest.TestCase):
                 ],
                 check=True,
                 cwd=TEMPLATE_ROOT,
+                env=dict(os.environ),
                 capture_output=True,
                 text=True,
             )

@@ -260,18 +260,18 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(row["protocol_error"], 5 if status == 2 else -1)
                 self.assertEqual(row["outcome"], "success" if status == 0 else "status_failed")
 
-    async def test_all_five_connection_attempts_preserve_query_and_cleanup_evidence(self):
+    async def test_connection_attempts_past_the_initial_budget_preserve_query_and_cleanup_evidence(self):
         target = self.target(lambda _: SimpleNamespace(status=1, services=[], protocol_error=None))
         rows = []
         target.cleanup_observer = Observation(rows.append).voice_cleanup
-        for attempt in range(1, 6):
+        for attempt in range(1, 8):
             with self.assertRaises(PipeError):
                 await target.open_voice(direct=True)
-            self.check_rows(target, attempt=attempt)
+            self.assertTrue(self.check_rows(target, attempt=attempt))
             self.assertEqual(target._cleanup_attempt, attempt)
             self.assertIsNone(target.voice_session)
             self.assertFalse(target._voice_services)
-        self.assertEqual({r["attempt"] for r in rows}, {1, 2, 3, 4, 5})
+        self.assertEqual({r["attempt"] for r in rows}, set(range(1, 8)))
         sender = Channel(SessionIdentity.create(ENTITY), commands=False)
         for row in rows:
             self.assertTrue(valid_record(row))
@@ -552,7 +552,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         for svc in services:
             svc.close.assert_called_once()
         for changes in ({"items": rows[0]["items"] * 2}, {"hresult": "PRIVATE"},
-                        {"attempt": 6}, {"cache": "guess"}, {"error": "PRIVATE"},
+                        {"attempt": 2**31}, {"cache": "guess"}, {"error": "PRIVATE"},
                         {"connected_before": True}, {"item_offset": 7}):
             bad = dict(rows[0], **changes)
             self.assertFalse(valid_record(bad))
@@ -568,6 +568,108 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
         observation = Observation(rows.append)
         target.cleanup_observer = observation.voice_cleanup
         return rows
+
+    async def test_disconnected_idle_new_model_retires_local_subscription_without_remote_ack(self):
+        voice = service()
+        target = self.target(lambda _: SimpleNamespace(status=0, services=[voice]))
+        target.google_tv_input, target.voice_codec = True, 1
+        await target.open_voice(direct=True)
+        held = self.sessions[-1]
+        target.device.connection_status = held.session_status = 0
+        rows = self.cleanup_rows(target)
+        for char in voice.chars[1:]:
+            char.write_client_characteristic_configuration_descriptor_async.side_effect = TimeoutError()
+        await target.close_voice(disconnected_idle=True)
+        self.assertFalse(target._voice_cleanup_failed)
+        self.assertIsNone(target.voice_session)
+        self.assertEqual(target._voice_services, [])
+        self.assertFalse(held.maintain_connection)
+        held.close.assert_called_once()
+        for char in voice.chars[1:]:
+            char.write_client_characteristic_configuration_descriptor_async.assert_awaited_once()
+            char.remove_value_changed.assert_called_once()
+            char.add_value_changed.call_args.args[0](None, SimpleNamespace(characteristic_value=b'late'))
+        self.assertEqual(target.poll_voice(), [])
+        self.assertEqual(sum(r['step'] == 'subscription_retire' for r in rows), 2)
+        self.assertFalse(any(r['step'] == 'subscription_disable' for r in rows))
+        identity = SessionIdentity.create(ENTITY)
+        sender, reader = Channel(identity, commands=False), Channel(identity, commands=False)
+        for row in rows:
+            self.assertTrue(valid_record(row), row)
+            self.assertEqual(reader.decode(sender.encode('evidence', record=row))['record'], row)
+        # Exercise the actual parent log formatter and final ZIP, keeping local
+        # retirement distinguishable from a remote CCCD acknowledgement.
+        import logging
+        from pathlib import Path
+        import tempfile
+        import zipfile
+        from ovb_rc003 import chromecast_client, logging_setup, log_export
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            path = logging_setup.log_file_path(root)
+            path.parent.mkdir()
+            handler = logging_setup.EvidenceFileHandler(path, encoding='utf-8')
+            handler.addFilter(logging_setup.PrivacySafeExceptionFilter())
+            logger = logging.Logger('disconnected_retirement_test')
+            logger.addHandler(handler)
+            try:
+                with mock.patch.object(chromecast_client.logging, 'getLogger', return_value=logger):
+                    for seq, row in enumerate(rows, 1):
+                        chromecast_client.Client._observe_evidence(SimpleNamespace(identity=identity),
+                            dict(seq=seq, record=row))
+                result = log_export.export_logs(root / 'retirement.zip', root=root)
+                self.assertEqual(result.outcome, 'exported')
+                self.assertFalse(result.incomplete)
+                with zipfile.ZipFile(result.path) as archive:
+                    text = archive.read('app.log').decode('utf-8')
+                self.assertEqual(text.count('"step":"subscription_retire"'), 2)
+                self.assertNotIn('"step":"subscription_disable"', text)
+            finally:
+                logger.removeHandler(handler)
+                handler.close()
+        target.close()
+
+    async def test_retirement_requires_explicit_idle_new_model_and_both_native_closed_states(self):
+        for idle, new_model, connected, session_state in (
+                (False, True, 0, 0), (True, False, 0, 0),
+                (True, True, 1, 0), (True, True, 0, 1),
+                (True, True, -1, 0), (True, True, 0, -1)):
+            with self.subTest(idle=idle, new_model=new_model, connected=connected, session_state=session_state):
+                voice = service()
+                target = self.target(lambda _: SimpleNamespace(status=0, services=[voice]))
+                target.google_tv_input = new_model
+                target.voice_codec = 1 if new_model else 2
+                await target.open_voice(direct=True)
+                target.device.connection_status = connected
+                self.sessions[-1].session_status = session_state
+                rows = self.cleanup_rows(target)
+                for char in voice.chars[1:]:
+                    char.write_client_characteristic_configuration_descriptor_async.return_value = 1
+                with self.assertRaisesRegex(PipeError, 'cleanup_failed'):
+                    await target.close_voice(disconnected_idle=idle)
+                self.assertTrue(target._voice_cleanup_failed)
+                self.assertFalse(any(r['step'] == 'subscription_retire' for r in rows))
+                with self.assertRaisesRegex(PipeError, 'cleanup_failed'):
+                    target.close()
+
+    async def test_disconnected_retirement_never_erases_local_release_failure(self):
+        for owner in ('callback', 'service', 'session'):
+            with self.subTest(owner=owner):
+                voice = service()
+                target = self.target(lambda _: SimpleNamespace(status=0, services=[voice]))
+                target.google_tv_input, target.voice_codec = True, 1
+                await target.open_voice(direct=True)
+                held = self.sessions[-1]
+                target.device.connection_status = held.session_status = 0
+                failing = (voice.chars[1].remove_value_changed if owner == 'callback' else
+                           voice.close if owner == 'service' else held.close)
+                failing.side_effect = OSError('PRIVATE')
+                with self.assertRaisesRegex(PipeError, 'cleanup_failed'):
+                    await target.close_voice(disconnected_idle=True)
+                self.assertTrue(target._voice_cleanup_failed)
+                failing.side_effect = None
+                with self.assertRaisesRegex(PipeError, 'cleanup_failed'):
+                    target.close()
 
     async def test_failed_unsubscribe_and_later_empty_cleanup_preserve_first_native_failure(self):
         voice = service()
@@ -695,7 +797,7 @@ class DiscoveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(valid_record(row))
             Channel(identity, commands=False).encode('evidence', record=row)
         for changed in ({'omitted': True}, {'handle': 'PRIVATE'}, {'step': ['PRIVATE']},
-                {'first_error_type': 'PRIVATE'}, {'attempt': 6}, {'error_text': 'PRIVATE'}):
+                {'first_error_type': 'PRIVATE'}, {'attempt': 2**31}, {'error_text': 'PRIVATE'}):
             bad = dict(rows[-1], **changed)
             self.assertFalse(valid_record(bad))
             with self.assertRaises(ChannelError):

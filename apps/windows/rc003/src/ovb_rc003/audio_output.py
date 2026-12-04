@@ -12,6 +12,8 @@ picked in the settings UI, by name, each time a voice session starts.
 
 from __future__ import annotations
 
+import asyncio
+from contextlib import closing
 from dataclasses import dataclass
 from typing import List, Optional, Sequence
 
@@ -249,6 +251,52 @@ def is_cable_output_endpoint(name: str) -> bool:
     """True if ``name`` names VB-CABLE's recording ("CABLE Output") endpoint."""
 
     return _matches_cable_endpoint(name, CABLE_OUTPUT_NAME)
+
+
+# DEVINTERFACE_AUDIO_RENDER and DEVINTERFACE_AUDIO_CAPTURE from mmdeviceapi.h.
+# Query the interface classes without the enabled-only filter of DeviceClass.
+_AUDIO_RENDER_INTERFACE = "e6327cad-dcec-4949-ae8a-991e976a79d2"
+_AUDIO_CAPTURE_INTERFACE = "2eef81be-33fa-4800-9670-1cd474972c3f"
+_VB_CABLE_ENUMERATION_TIMEOUT = 2.0
+
+
+async def _query_vb_cable_endpoints() -> dict[str, str]:
+    from winrt.windows.devices.enumeration import DeviceInformation
+
+    async def check(interface, matches):
+        try:
+            devices = await asyncio.wait_for(
+                DeviceInformation.find_all_async_aqs_filter(
+                    f'System.Devices.InterfaceClassGuid:="{{{interface}}}"'
+                ),
+                timeout=_VB_CABLE_ENUMERATION_TIMEOUT,
+            )
+            disabled = False
+            for device in devices:
+                if matches(device.name):
+                    if device.is_enabled:
+                        return "detected"
+                    disabled = True
+            return "disabled" if disabled else "missing"
+        except Exception:
+            # Keep the other direction and redact device names from any error.
+            return "check_failed"
+
+    playback, recording = await asyncio.gather(
+        check(_AUDIO_RENDER_INTERFACE, is_cable_input_endpoint),
+        check(_AUDIO_CAPTURE_INTERFACE, is_cable_output_endpoint),
+    )
+    return {CABLE_INPUT_NAME: playback, CABLE_OUTPUT_NAME: recording}
+
+
+def vb_cable_endpoint_presence() -> dict[str, str]:
+    """Take a fresh Windows device snapshot without opening an audio stream."""
+    with closing(_query_vb_cable_endpoints()) as query:
+        try:
+            return asyncio.run(query)
+        except Exception:
+            # Export can still succeed if the Windows projection fails to load.
+            return {CABLE_INPUT_NAME: "check_failed", CABLE_OUTPUT_NAME: "check_failed"}
 
 
 def is_dji_mic_2_input_endpoint(name: str) -> bool:

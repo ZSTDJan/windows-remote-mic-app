@@ -4,8 +4,6 @@ Only the source observer runs: native report interception is replaced with test
 callbacks. No driver handle, physical input, real host or registry is accessed.
 """
 
-import importlib.util
-import os
 import subprocess
 import sys
 import unittest
@@ -13,6 +11,7 @@ import uuid
 
 from ovb_rc003.frida_hid_tap_runtime import GADGET_SCRIPT
 from ovb_rc003.remote_selection import container_key
+from tests.fakes.legacy_attach import requires_legacy_attach
 from tests.test_hid_copy_interception import HARNESS
 from tests.test_hid_device_source import SOURCE_HARNESS
 
@@ -162,7 +161,7 @@ rpc.exports.nativeentry = function (entryName, selected) {
 """
 
 
-@unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("frida"), "requires Windows Frida runtime")
+@requires_legacy_attach
 class NativeSourceEntryTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

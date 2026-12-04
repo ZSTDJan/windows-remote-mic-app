@@ -4,6 +4,7 @@ import ctypes as C
 import json
 from pathlib import Path
 import tempfile
+import struct
 import threading
 import time
 import unittest
@@ -141,8 +142,8 @@ class ProbeEvidenceTests(unittest.IsolatedAsyncioTestCase):
 
 
 class CaptureFlowTests(unittest.TestCase):
-    def make(self):
-        capture = etw.Capture(GENERATION)
+    def make(self, *, acl_write_probe=None):
+        capture = etw.Capture(GENERATION, acl_write_probe=acl_write_probe)
         record = etw.Record()
         record.header.provider[:] = etw.PROVIDER
         record.header.id = 402
@@ -197,9 +198,67 @@ class CaptureFlowTests(unittest.TestCase):
         self.assertEqual(rows[0]['schema_code'], 1168)
         self.assertTrue(valid_record(rows[0]))
 
+    def test_acl_write_probe_reuses_the_original_device_proof(self):
+        for original_copy in (None, "first", "last"):
+            with self.subTest(original_copy=original_copy):
+                receiver = ButtonReceiver(ENTITY, GENERATION, RADIO, 10)
+                capture = etw.Capture(GENERATION, acl_write_probe=receiver.probe_request)
+                capture._acl_write_enabled = True
+                capture.offset = 0
+                record = etw.Record()
+                record.header.provider[:] = etw.PROVIDER
+                packet = acl(receiver.probe_request)
+
+                def deliver(event, data, *, status=b"\x00", link=b"\x31\x00", now=10.01):
+                    record.header.id = event
+                    record.header.stamp = 116444736000000000 + round(now * 10_000_000)
+                    if event == 263:
+                        record.data_size = len(data) + 17
+                        values = {"SentStatus": status, "Channel_ID": b"\x04\x00",
+                                  "Data_Length": struct.pack("<H", len(data)), "Data": data,
+                                  "Connection_Handle": link}
+                    else:
+                        values = {"BIP_Type": b"\x04", "BIP_Data": data,
+                                  "BIP_DataLen": struct.pack("<I", len(data))}
+                    capture._property = lambda _, name, _limit, **kw: values[name]
+                    capture._record(C.byref(record))
+
+                deliver(263, packet, status=b"\x01")
+                deliver(263, packet[:-1])
+                deliver(263, packet, link=b"\x32\x00")
+                deliver(263, acl(bytes(len(receiver.probe_request))))
+                self.assertEqual(capture.poll(), [])
+                if original_copy == "first":
+                    deliver(402, packet)
+                deliver(263, packet)
+                if original_copy == "last":
+                    deliver(402, packet)
+                writes = capture.poll()
+                self.assertEqual(len(writes), 1)
+                kind, data, stamp, details = writes[0]
+                receiver.feed(RADIO, GENERATION, kind, data, stamp, capture_details=details)
+                receiver.api_result(ENTITY, GENERATION, success=True, services=0,
+                                    input_attribute=0x29, now=10.02)
+                response = b"\x01\x06\x01\x00\x0a"
+                receiver.feed(RADIO, GENERATION, 3, acl(response, 0x32), 10.03)
+                self.assertFalse(receiver.ready)
+                receiver.feed(RADIO, GENERATION, 3, acl(response), 10.04)
+                self.assertTrue(receiver.ready)
+                rows = []
+                capture.report_flow(emit=rows.append)
+                self.assertEqual(rows[0]["acl_write_probe"], {"events": 5, "matched": 1, "invalid": 1})
+                self.assertTrue(valid_record(rows[0]))
+                self.assertFalse(valid_record(dict(rows[0], acl_write_probe={"payload": "PRIVATE"})))
+
+                # Another copy from the same trace is a second send.
+                deliver(263, packet, now=10.05)
+                kind, data, stamp, details = capture.poll()[0]
+                receiver.feed(RADIO, GENERATION, kind, data, stamp, capture_details=details)
+                self.assertEqual(receiver.reason, "ambiguous_probe")
+
     def test_new_evidence_survives_existing_zip_export_without_detailed_trace(self):
         from ovb_rc003 import log_export
-        capture, record, _ = self.make()
+        capture, record, _ = self.make(acl_write_probe=b"probe")
         rows = []
         obs = Observation(rows.append)
         obs.source_probe('begin', time.monotonic())
@@ -227,6 +286,7 @@ class CaptureFlowTests(unittest.TestCase):
             self.assertFalse(result.incomplete)
             with zipfile.ZipFile(destination) as archive:
                 self.assertEqual(archive.read('app.log'), content)
+                self.assertIn(b'"acl_write_probe":{"events":0,"matched":0,"invalid":0}', content)
                 self.assertNotIn('diagnostic-trace.jsonl', archive.namelist())
 
     def test_high_volume_has_fixed_memory_and_one_summary_not_per_packet_logs(self):

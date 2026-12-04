@@ -14,7 +14,7 @@
     without constructing a window or touching BLE/HID/audio, so a package
     that cannot open settings is caught here rather than on a real machine.
 
-    Fetches and hash-verifies the pinned Frida Gadget and VB-CABLE helper
+    Fetches and hash-verifies the pinned VB-CABLE helper
     before freezing so a complete RC003 build cannot silently lose the HID
     path required for Back and volume buttons. It does NOT request elevation
     and does NOT sign the resulting binary.
@@ -44,6 +44,7 @@ $ErrorActionPreference = "Stop"
 $RC003Root = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $RepoRoot = (Resolve-Path (Join-Path $RC003Root "..\..\..")).Path
 . (Join-Path $PSScriptRoot "build-provenance.ps1")
+. (Join-Path $PSScriptRoot "portable-layout.ps1")
 $BuildRoot = Join-Path $RC003Root "dist\RemoteMicRC003"
 $BuildProvenancePath = $null
 
@@ -66,6 +67,7 @@ function Invoke-FrozenExecutableCheck {
 
     $process = Start-Process `
         -FilePath $FilePath `
+        -WorkingDirectory (Split-Path -Parent $FilePath) `
         -ArgumentList $ArgumentList `
         -Wait `
         -PassThru `
@@ -205,9 +207,6 @@ try {
     & powershell -ExecutionPolicy Bypass -File (Join-Path "build" "fetch-vb-cable.ps1")
     Assert-LastExitCode "fetch-vb-cable.ps1"
 
-    Write-Host "-- fetch + verify Frida Gadget --"
-    & powershell -ExecutionPolicy Bypass -File (Join-Path "build" "fetch-frida-gadget.ps1")
-    Assert-LastExitCode "fetch-frida-gadget.ps1"
 
     $inputStateBeforeBuild = Get-RC003BuildInputState `
         -RC003Root $RC003Root `
@@ -281,6 +280,7 @@ try {
         -RC003Root $RC003Root `
         -BuildRoot $BuildRoot `
         -PythonExecutable $venvPython
+    Copy-RC003PortableKeyboardRuntime -RC003Root $RC003Root -RuntimeDirectory $builtPaths.RuntimeRoot
     $builtExe = $builtPaths.MainExecutable
     if (-not (Test-Path $builtExe)) {
         throw "expected built executable not found: $builtExe"

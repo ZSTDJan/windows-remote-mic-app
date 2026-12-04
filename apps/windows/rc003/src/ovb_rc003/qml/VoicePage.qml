@@ -77,19 +77,12 @@ Item {
         && !root.wetypeSelected && !root.sogouSelected && !root.doubaoSelected
         && !root.chatterflySelected
     readonly property bool voiceHotkeyBusy: SettingsController.voiceHotkeyBusy
-    readonly property bool voiceHoldHotkeyNeedsSetup:
-        SettingsController.activeRemoteKey.length > 0
-        && !SettingsController.isRc003Device
-        && SettingsController.remoteRecordingModeIndex === 0
-        && (root.wetypeSelected || root.doubaoSelected)
+    readonly property bool voiceHotkeyNeedsSetup:
+        (root.wetypeSelected || root.sogouSelected || root.doubaoSelected || root.chatterflySelected)
         && SettingsController.holdVoiceHotkeyText.length === 0
     readonly property bool voiceHotkeyRefreshVisible:
         root.sogouSelected || root.wetypeSelected || root.doubaoSelected || root.chatterflySelected
-    readonly property bool voiceHotkeyRuntimeBusy:
-        String(SettingsController.voiceRuntimeState) === "active"
-        || String(SettingsController.voiceRuntimeState) === "mic_confirmed"
-        || String(SettingsController.voiceRuntimeState) === "receiving_audio"
-        || String(SettingsController.voiceRuntimeState) === "finishing"
+    readonly property bool voiceHotkeyRuntimeBusy: SettingsController.voiceRuntimeBusy
     readonly property bool voiceHotkeyRefreshEnabled:
         root.voiceHotkeyRefreshVisible
         && !root.voiceProgramUnsupported
@@ -481,10 +474,32 @@ Item {
                 verticalPadding: 4
                 contentSpacing: 0
 
-                SettingsSectionTitle {
-                    objectName: "voiceProgramSectionTitle"
-                    tokens: root.tokens
-                    text: qsTr("语音程序")
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: root.tokens.spacingMedium
+
+                    SettingsSectionTitle {
+                        objectName: "voiceProgramSectionTitle"
+                        tokens: root.tokens
+                        Layout.fillWidth: false
+                        Layout.alignment: Qt.AlignBaseline
+                        text: qsTr("语音程序")
+                    }
+
+                    UiLabel {
+                        objectName: "voiceProgramUpdateNotice"
+                        tokens: root.tokens
+                        kind: noteKind
+                        color: root.tokens.textSecondary
+                        Layout.fillWidth: true
+                        Layout.alignment: Qt.AlignBaseline
+                        Layout.rightMargin: root.tokens.spacingLarge
+                        Layout.topMargin: root.tokens.spacingSmall
+                        Layout.bottomMargin: root.tokens.spacingSmall
+                        wrapMode: Text.Wrap
+                        font.underline: true
+                        text: qsTr("建议关闭输入法自动更新，以免更新后，确认兼容后再手动更新。")
+                    }
                 }
 
                 UiLabel {
@@ -584,20 +599,6 @@ Item {
                     }
                 }
 
-                UiLabel {
-                    objectName: "doubaoUpdateNotice"
-                    visible: root.doubaoSelected
-                    tokens: root.tokens
-                    kind: noteKind
-                    Layout.fillWidth: true
-                    Layout.leftMargin: root.tokens.spacingLarge
-                    Layout.rightMargin: root.tokens.spacingLarge
-                    Layout.topMargin: root.tokens.spacingSmall
-                    Layout.bottomMargin: root.tokens.spacingSmall
-                    wrapMode: Text.WordWrap
-                    text: qsTr("豆包更新可能导致遥控语音暂时不可用。建议关闭豆包自动更新，确认兼容后再手动更新。")
-                }
-
                 InlineSettingsRow {
                     objectName: "rc003RemoteRecordingModeRow"
                     visible: SettingsController.isRc003Device
@@ -617,7 +618,7 @@ Item {
                         ? qsTr("按住说话，松开结束")
                         : root.doubaoSelected
                             ? qsTr("按一下开始，再按结束；到时或操作键盘也会结束")
-                        : root.wetypeSelected || root.sogouSelected
+                        : root.wetypeSelected || root.sogouSelected || root.chatterflySelected
                             ? qsTr("按一下开始，再按结束；到时停止遥控音频")
                             : qsTr("按下开始，再按结束。注意期间按键处于按下状态")
                     editorColumnWidth: root.remoteRecordingModeComboWidth
@@ -716,7 +717,7 @@ Item {
                     titleText: qsTr("语音按键")
                     descriptionText: root.voiceHotkeyCaptureError.length > 0
                         ? root.voiceHotkeyCaptureError
-                        : root.voiceHoldHotkeyNeedsSetup
+                        : root.voiceHotkeyNeedsSetup
                         ? qsTr("请刷新或手动录入")
                         : root.wetypeSelected
                         ? qsTr("刷新时会打开微信设置")
@@ -733,13 +734,10 @@ Item {
                         ? SettingsController.hotkeyCaptureReady
                             ? qsTr("录入中") : qsTr("准备中")
                         : root.voiceHotkeyBusy ? qsTr("正在处理")
-                            : root.chatterflySelected
-                                && SettingsController.holdVoiceHotkeyText.length === 0
-                                ? qsTr("待录入")
                             : root.voiceHotkeyCaptureError.length > 0
                                 || SettingsController.voiceHotkeySaveState === "retry"
                                 ? qsTr("点击手动录入")
-                                : root.voiceHoldHotkeyNeedsSetup
+                                : root.voiceHotkeyNeedsSetup
                                     ? qsTr("待录入")
                                 : SettingsController.voiceHotkeySource === "manual"
                                     ? qsTr("手动录入")
@@ -749,7 +747,7 @@ Item {
                         ? tokens.voiceAccent
                         : root.voiceHotkeyCaptureError.length > 0
                             || SettingsController.voiceHotkeySaveState === "retry"
-                            || root.voiceHoldHotkeyNeedsSetup
+                            || root.voiceHotkeyNeedsSetup
                             ? tokens.errorColor : tokens.successColor
 
                     editorData: [
@@ -837,6 +835,7 @@ Item {
                         enabled: !root.voiceHotkeyBusy
                             && !root.configurationWriteBusy
                             && !root.voiceProgramUnsupported
+                            && (root.voiceHotkeyRecording || !root.voiceHotkeyRuntimeBusy)
                         onClicked: root.startVoiceHotkeyCapture()
                     }
                 }

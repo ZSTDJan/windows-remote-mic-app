@@ -191,7 +191,7 @@ def default_config() -> Dict[str, Any]:
         # Desktop-shell behavior. Windows login startup itself is owned by
         # the user's HKCU Run value and is deliberately not mirrored here.
         "launch_bridge_on_app_start": False,
-        "diagnostic_trace_enabled": False,
+        "diagnostic_trace_enabled": True,
         "close_behavior": CLOSE_BEHAVIOR_HIDE_TO_TRAY,
         # A portable build offers each exact helper binary once. The explicit
         # device-page action remains available after the automatic prompt.
@@ -232,7 +232,7 @@ def load_config(path: Path) -> Dict[str, Any]:
     return _normalize_loaded_config(_read_settings_document(path))
 
 
-def _normalize_loaded_config(stored: dict) -> Dict[str, Any]:
+def _normalize_loaded_config(stored: dict | None) -> Dict[str, Any]:
     from . import remote_selection, remote_settings
     config = default_config()
     if stored:
@@ -244,6 +244,8 @@ def _normalize_loaded_config(stored: dict) -> Dict[str, Any]:
         # the old value that is actually present in the file.
         _normalize_voice_program(stored)
         _normalize_voice_hotkey(stored)
+    if stored is not None:
+        # Even an empty saved document predates the new-install trace default.
         _normalize_desktop_behavior(stored)
         config.update(stored)
     _normalize_voice_program(config)
@@ -263,7 +265,7 @@ def _preview_config(path: Path) -> Dict[str, Any]:
     from . import remote_selection, remote_settings
 
     try:
-        stored = _read_settings_document(path)
+        stored = _read_settings_document(path) or {}
         try:
             active = remote_selection.active_key(stored)
         except remote_selection.SelectionError:
@@ -304,7 +306,7 @@ def _preview_config(path: Path) -> Dict[str, Any]:
             stored["remote_recording_limit_seconds"] = DEFAULT_LIMIT
         return _normalize_loaded_config(stored)
     except _SETTINGS_READ_ERRORS:
-        return default_config()
+        return _normalize_loaded_config({})
 
 
 def load_window_settings(root: Path) -> tuple[dict, dict, tuple[SettingsLoadIssue, ...]]:
@@ -346,7 +348,7 @@ def save_config(path: Path, config: Dict[str, Any]) -> None:
     profile = remote_selection.active_profile(persisted)
     _normalize_remote_recording_mode(persisted, profile)
     persisted = _without_runtime_only_keys(persisted)
-    latest = _read_settings_document(path)
+    latest = _read_settings_document(path) or {}
     if remote_settings.STORE in latest and remote_selection.active_key(latest) != persisted.get(remote_settings.OWNER):
         raise remote_settings.RemoteSettingsError("当前设备已切换，请重新载入设置。")
     persisted = remote_settings.pack(persisted, remote_settings.CONFIG_FIELDS,
@@ -369,10 +371,12 @@ def _normalize_remote_recording_mode(document, profile):
     document["remote_recording_limit_seconds"] = limit
 
 
-def _read_settings_document(path):
-    if not Path(path).is_file():
-        return {}
-    value = json.loads(Path(path).read_text(encoding="utf-8-sig"))
+def _read_settings_document(path: Path) -> dict | None:
+    try:
+        content = Path(path).read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return None
+    value = json.loads(content)
     if not isinstance(value, dict):
         raise ConfigFormatError("设置文件不是对象。")
     _assert_no_forbidden_keys(value)
@@ -693,7 +697,7 @@ def default_key_bindings(profile: str = "xiaomi-rc003") -> Dict[str, Any]:
 
 
 def load_key_bindings(path: Path) -> Dict[str, Any]:
-    selected = _read_settings_document(Path(path).with_name(CONFIG_FILENAME))
+    selected = _read_settings_document(Path(path).with_name(CONFIG_FILENAME)) or {}
     return _load_key_bindings_for_selection(path, selected)
 
 
@@ -989,14 +993,43 @@ def save_key_bindings(path: Path, bindings: Dict[str, Any]) -> None:
     persisted["schema_version"] = SCHEMA_VERSION
     _assert_no_forbidden_keys(persisted)
     latest = _read_settings_document(path)
-    selected = _read_settings_document(Path(path).with_name(CONFIG_FILENAME))
+    selected = _read_settings_document(Path(path).with_name(CONFIG_FILENAME)) or {}
     persisted = remote_settings.pack(persisted, remote_settings.BINDING_FIELDS,
                                     remote_selection.active_key(selected), latest)
     _save_json_atomic(path, persisted)
 
 
+def _saved_unassigned_remote_settings(stored, stored_bindings):
+    from . import remote_settings, remote_selection
+    previous = remote_selection.active_key(stored)
+    result = []
+    for document, fields, defaults in (
+        (stored, remote_settings.CONFIG_FIELDS, default_config()),
+        (stored_bindings, remote_settings.BINDING_FIELDS, default_key_bindings()),
+    ):
+        if remote_settings.STORE in document:
+            values = remote_settings.validate(document[remote_settings.STORE], fields)["unassigned"]
+            if fields == remote_settings.CONFIG_FIELDS and set(values) == fields:
+                # Loading a saved document with only desktop fields used the
+                # legacy voice normalizer before it filled the device defaults.
+                desktop_only_defaults = _normalize_loaded_config({"schema_version": SCHEMA_VERSION})
+                if values == remote_settings.capture(desktop_only_defaults, fields):
+                    values = {}
+        else:
+            values = {} if previous else remote_settings.capture(document, fields)
+        # Earlier builds could create an unassigned row from in-memory
+        # defaults on the first selection, even with no saved settings.
+        result.append(values if any(value != defaults[key] for key, value in values.items()) else {})
+    return tuple(result)
+
+
+def has_unassigned_remote_settings(config_file: Path, bindings_file: Path) -> bool:
+    return any(_saved_unassigned_remote_settings(
+        _read_settings_document(config_file) or {}, _read_settings_document(bindings_file) or {}))
+
+
 def switch_remote_settings(config_file: Path, bindings_file: Path, selection: dict,
-                           *, allow_legacy_binding: bool = True):
+                           *, allow_legacy_binding: bool = True, restore_unassigned: bool = False):
     """Switch canonical records only after the caller has stopped old execution.
 
     Migration is explicit and reversible, not a side effect of load. Unbound
@@ -1006,10 +1039,23 @@ def switch_remote_settings(config_file: Path, bindings_file: Path, selection: di
     if (Path(bindings_file).with_name(CONFIG_FILENAME).absolute() != Path(config_file).absolute()
             or Path(config_file).absolute() == Path(bindings_file).absolute()):
         raise ValueError("remote settings must use the same configuration directory")
-    old_config = load_config(config_file)
-    old_bindings = load_key_bindings(bindings_file)
+    stored = _read_settings_document(config_file) or {}
+    stored_bindings = _read_settings_document(bindings_file) or {}
+    legacy_config, legacy_bindings = _saved_unassigned_remote_settings(stored, stored_bindings)
+    if restore_unassigned and not (legacy_config or legacy_bindings):
+        raise remote_settings.RemoteSettingsError("没有待恢复的旧设置。")
+    # Normalize a saved voice configuration as a group, so a legacy shortcut
+    # also replaces its per-provider mirror. Leave other absent fields alone.
+    voice_fields = {"voice_program", "voice_hotkey", "voice_trigger_mode",
+                    "voice_hotkeys", "voice_hotkeys_by_provider"}
+    if voice_fields.intersection(legacy_config):
+        legacy_config.update(remote_settings.capture(_normalize_loaded_config(legacy_config), voice_fields))
+    old_config = _normalize_loaded_config(stored)
+    old_bindings = _load_key_bindings_for_selection(bindings_file, stored)
     settings, bindings = remote_settings.switch_views(
-        old_config, old_bindings, selection, allow_legacy_binding=allow_legacy_binding)
+        old_config, old_bindings, selection, legacy=(legacy_config, legacy_bindings),
+        allow_legacy_binding=allow_legacy_binding,
+        restore_unassigned=restore_unassigned)
     # Supply fresh defaults for a genuinely new entity, never the old view.
     merged = default_config()
     merged.update(settings)
@@ -1085,6 +1131,31 @@ def save_settings_pair(
                 raise ConfigTransactionError(
                     "paired settings save failed and config rollback was incomplete"
                 ) from save_exc
+        raise
+
+
+def save_settings_pair_and_load(
+    config_file: Path,
+    config_data: Dict[str, Any],
+    bindings_file: Path,
+    bindings_data: Dict[str, Any],
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """Verify both saved settings views before reporting a successful change."""
+
+    snapshots = [(path, _read_file_snapshot(path)) for path in (config_file, bindings_file)]
+    save_settings_pair(config_file, config_data, bindings_file, bindings_data)
+    try:
+        return load_config(config_file), load_key_bindings(bindings_file)
+    except Exception as read_error:
+        failures = []
+        for path, snapshot in snapshots:
+            try:
+                _restore_file_snapshot(path, snapshot)
+                _verify_file_snapshot(path, snapshot)
+            except Exception as restore_error:
+                failures.append(restore_error)
+        if failures:
+            raise ConfigTransactionError("保存后无法确认设置，原设置未能完全恢复。") from read_error
         raise
 
 

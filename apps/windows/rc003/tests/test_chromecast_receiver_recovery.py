@@ -21,6 +21,69 @@ from ovb_rc003.chromecast_pipe_windows import PipeError
 
 
 class RecoveryContractTests(unittest.TestCase):
+    def test_classic_wake_progress_is_published_once_until_connection_resumes(self):
+        key = "a" * 64
+        services = mock.Mock()
+        services.selected_key.return_value = key
+        owner = runtime.ChromecastRuntime(services)
+        receiver = owner.client = client.Client(key, mode="run", on_edge=mock.Mock())
+        receiver.on_wake_wait_changed = owner.receiver_wake_wait_changed
+        events = Channel(receiver.identity, commands=False)
+        incoming = Channel(receiver.identity, commands=False)
+
+        def stage(name):
+            event = events.encode("evidence", record={"kind": "stage", "stage": name, "elapsed_ms": 0})
+            receiver._observe_evidence(incoming.decode(event))
+
+        stage("waiting_classic_wake")
+        stage("waiting_classic_wake")
+        stage("classic_link_ready")
+        receiver.ready.set()
+        owner.receiver_ready()
+        stage("waiting_classic_wake")
+        self.assertEqual([call.args[0].value for call in services.publish_status.call_args_list],
+                         ["waiting_for_device", "connecting", "connected"])
+        self.assertEqual([call.kwargs["raw_input_state"] for call in services.set_input_state.call_args_list],
+                         ["chromecast_waiting_wake", "starting", "chromecast_ready"])
+
+    def test_only_late_operative_voice_requests_recovery(self):
+        for kind, data, must_recover in (
+                ("lifecycle", "stopping/hold/120/1000/released", False),
+                ("probe", "notify/003f/2", False),
+                ("state", "idle", True)):
+            with self.subTest(kind=kind):
+                lost, live_voice = mock.Mock(), mock.Mock()
+                receiver = client.Client("a" * 64, mode="run", on_edge=mock.Mock(),
+                                         on_lost=lost, on_voice=live_voice)
+                events = Channel(receiver.identity, commands=False)
+                old = time.monotonic() - 1.2
+                frames = deque([
+                    events.encode("ready"),
+                    events.encode("voice", event=kind, attempt=0 if kind == "probe" else 1, data=data, time=old),
+                    events.encode("voice", event="state", attempt=1, data="idle", time=time.monotonic()),
+                    events.encode("stopped", reason="stopped"),
+                ])
+                sent = []
+                pipe = NS(connect=mock.Mock(), close=mock.Mock(),
+                          read=lambda: frames.popleft(),
+                          write=lambda raw: sent.append(json.loads(raw)["type"]))
+                peer = NS(pid=123, born=1, sid="fixture", session=1, image="fixture")
+                kernel = NS(GetProcessId=lambda *_: 123, WaitForSingleObject=mock.Mock(return_value=0))
+                with mock.patch.multiple(client, Pipe=mock.Mock(return_value=pipe),
+                                         inspect_peer=mock.Mock(return_value=peer), verify_peer=mock.Mock(),
+                                         bind_worker_peer=mock.Mock(return_value=(peer, None)),
+                                         launch_worker=mock.Mock(return_value=42),
+                                         api=mock.Mock(return_value=(kernel, None))), \
+                     mock.patch.object(client.diagnostics, "request"), \
+                     mock.patch.object(receiver, "_confirm_exit"):
+                    receiver._run()
+                self.assertEqual("recover" in sent, must_recover)
+                if must_recover:
+                    live_voice.assert_not_called()
+                else:
+                    live_voice.assert_called_once()
+                    self.assertEqual(live_voice.call_args.args[0]["data"], "idle")
+
     def test_start_returns_for_a_ready_that_failed_before_owner_observed_it(self):
         receiver = client.Client("a" * 64, mode="run", on_edge=mock.Mock())
         def run():
@@ -72,6 +135,7 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.done = threading.Event()
         self.worker_errors, self.threads = [], []
         self.taps, self.devices, self.hosts, self.states, self.edges, self.frames = [], [], [], [], [], []
+        self.voices = []
         self.clock_offset = 0
         self.host_release_ok = True
         self.input_release_ok = True
@@ -121,9 +185,11 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
             return device
 
         def voice_factory(*args, **kwargs):
-            return NS(open=mock.AsyncMock(), retry_ready=lambda: False, tick=mock.AsyncMock(),
+            voice = NS(open=mock.AsyncMock(), retry_ready=lambda: False, tick=mock.AsyncMock(),
                       stop=mock.Mock(), hardware_stopped=True, close=mock.AsyncMock(),
                       note_activity=mock.Mock(), cancel_input=mock.Mock(), host=mock.Mock())
+            self.voices.append(voice)
+            return voice
 
         def host_factory():
             def stop():
@@ -255,6 +321,37 @@ class ReceiverRecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.hosts[0].stop.called)
         self.assertEqual(self.devices[0].close.call_count, 1)
         self.assertEqual(self.launch.call_count, 1)
+
+    async def test_new_model_confirmed_idle_allows_disconnected_retirement_before_recovery(self):
+        await self.until(lambda: bool(self.voices))
+        self.devices[0].google_tv_input = True
+        self.voices[0].available, self.voices[0].detect_only = True, False
+        await self.lose_and_recover()
+        self.devices[0].close_voice.assert_awaited_once_with(disconnected_idle=True)
+        self.devices[0].close.assert_called_once()
+        self.assertTrue(self.owner.client.ready.is_set())
+        self.assertEqual(self.launch.call_count, 1)
+
+    async def test_unknown_voice_state_never_allows_disconnected_retirement(self):
+        await self.until(lambda: bool(self.voices))
+        self.devices[0].google_tv_input = True
+        self.voices[0].available, self.voices[0].detect_only = False, False
+        await self.lose_and_recover()
+        self.devices[0].close_voice.assert_awaited_once_with()
+
+    async def test_unconfirmed_microphone_stop_blocks_new_model_recovery(self):
+        await self.until(lambda: bool(self.voices))
+        self.devices[0].google_tv_input = True
+        voice = self.voices[0]
+        voice.available, voice.detect_only, voice.hardware_stopped = True, False, False
+        def tick():
+            self.clock_offset += 6
+        voice.tick.side_effect = tick
+        self.report('0300000000000000', stale=True)
+        await self.until(lambda: self.owner.client.finished.is_set())
+        self.devices[0].close_voice.assert_awaited_once_with()
+        self.assertFalse(any(f['type'] == 'retry' for f in self.frames))
+        self.assertEqual(len(self.taps), 1)
 
     async def test_host_release_failure_does_not_create_second_session(self):
         self.host_release_ok = False

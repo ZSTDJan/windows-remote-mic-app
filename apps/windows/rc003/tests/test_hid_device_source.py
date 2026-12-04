@@ -5,7 +5,6 @@ is attached, no registry values changed, and no keyboard events are generated.
 """
 
 import hashlib
-import importlib.util
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +13,7 @@ import unittest
 import uuid
 
 from ovb_rc003.frida_hid_tap_runtime import GADGET_SCRIPT
+from tests.fakes.legacy_attach import requires_legacy_attach
 from tests.test_hid_copy_interception import HARNESS
 
 
@@ -328,7 +328,7 @@ rpc.exports.systemimage = function (path) {
 """
 
 
-@unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("frida"), "requires Windows Frida runtime")
+@requires_legacy_attach
 class DeviceSourceRuntimeTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

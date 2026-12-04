@@ -46,7 +46,8 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from enum import Enum
 from typing import Callable, List, Optional, Sequence, Tuple
 
@@ -1401,6 +1402,37 @@ def check_ble_candidate(
 # -- VB-CABLE endpoints (optional driver) -----------------------------------
 
 
+def check_vb_cable_driver() -> CheckResult:
+    """Read the hardware ID of the bundled Windows driver, independent of audio endpoints."""
+    def result(status, code):
+        return CheckResult("vb_cable_driver", "VB-CABLE 驱动", CheckGroup.OPTIONAL_DRIVER,
+                           status, "", result_code=code)
+
+    if sys.platform != "win32":
+        return result(CheckStatus.UNSUPPORTED, "unknown")
+    powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    command = (
+        "$ErrorActionPreference='Stop'; "
+        "$nodes=@(Get-CimInstance -ClassName Win32_PnPEntity -Filter \"PNPClass='MEDIA'\"); "
+        "if($nodes.HardwareID -contains 'VBAudioVACWDM') { Write-Output 'installed'; exit }; "
+        "$driver=Get-CimInstance -ClassName Win32_SystemDriver -Filter \"Name='VBAudioVACMME'\"; "
+        "if($driver) { Write-Output 'installed' } "
+        "elseif($nodes.Count -gt 0) { Write-Output 'not_installed' }"
+    )
+    try:
+        process = subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
+                                 capture_output=True, timeout=6, check=True,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return result(CheckStatus.UNSUPPORTED, "unknown")
+    answer = process.stdout.strip()
+    if answer == b"installed":
+        return result(CheckStatus.PASS, "installed")
+    if answer == b"not_installed":
+        return result(CheckStatus.FAIL, "not_installed")
+    return result(CheckStatus.UNSUPPORTED, "unknown")
+
+
 def check_vb_cable_endpoints(
     *,
     list_playback: Callable[
@@ -1448,7 +1480,20 @@ def check_vb_cable_endpoints(
         CheckGroup.OPTIONAL_DRIVER,
         CheckStatus.FAIL,
         "缺少：" + "、".join(missing) + "；只影响系统麦克风语音，不影响按键",
+        result_code="missing_endpoints",
     )
+
+
+def _check_virtual_cable_for_device_page() -> CheckResult:
+    endpoints = check_vb_cable_endpoints()
+    if endpoints.result_code != "missing_endpoints":
+        return endpoints
+    driver = check_vb_cable_driver()
+    if driver.result_code == "not_installed":
+        return replace(endpoints, result_code="not_installed")
+    if driver.result_code == "installed":
+        return replace(endpoints, result_code="installed_endpoints_missing")
+    return endpoints
 
 
 def check_vb_cable_loopback(
@@ -1837,6 +1882,7 @@ def check_output_endpoint_resolution(
             CheckGroup.VOICE_BRIDGE,
             CheckStatus.FAIL,
             str(exc),
+            result_code="known_endpoint_error",
         )
 
     try:
@@ -1848,6 +1894,7 @@ def check_output_endpoint_resolution(
             CheckGroup.VOICE_BRIDGE,
             CheckStatus.FAIL,
             "端点存在但无法播放；请选择 Windows WASAPI 或 DirectSound",
+            result_code="known_endpoint_error",
         )
 
     if audio_output.is_cable_input_endpoint(endpoint.name):
@@ -1871,6 +1918,7 @@ def check_output_endpoint_resolution(
         CheckGroup.VOICE_BRIDGE,
         CheckStatus.FAIL,
         "所选端点不是 CABLE Input；请在“输出端点”中重新选择并应用",
+        result_code="known_endpoint_error",
     )
 
 
@@ -1974,7 +2022,7 @@ def run_diagnostics(
             "vb_cable_endpoints",
             "VB-CABLE 虚拟音频端点（可选）",
             CheckGroup.OPTIONAL_DRIVER,
-            check_vb_cable_endpoints,
+            _check_virtual_cable_for_device_page,
         ),
         (
             "output_endpoint",

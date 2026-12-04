@@ -21,6 +21,7 @@ from ovb_rc003 import chromecast_diagnostics_windows as environment
 from ovb_rc003.chromecast_observation import Observation, valid_record
 from ovb_rc003.chromecast_channel import Channel, SessionIdentity
 from ovb_rc003 import log_export
+from tests.fakes.legacy_attach import requires_legacy_attach
 
 
 class AttachEvidenceTests(unittest.TestCase):
@@ -472,19 +473,23 @@ class AttachEvidenceTests(unittest.TestCase):
         def collect(query, **kwargs):
             if 'Get-PnpDevice)' in query:
                 raise subprocess.TimeoutExpired('PRIVATE', kwargs['timeout'])
+            if 'RadioSnapshot' in query:
+                return {'stage': 'complete', 'radios': []}
             return {'query_stage': 'complete'}
         with mock.patch.object(environment, '_raw_snapshot', return_value={}), \
              mock.patch.object(environment, '_hid_driver_snapshot', return_value={}), \
+             mock.patch.object(environment, '_bthport_driver_snapshot', return_value={}), \
              mock.patch('ovb_rc003.chromecast_etw_windows.capture_settings_snapshot', return_value={}), \
              mock.patch.object(environment, '_environment', side_effect=collect) as query, \
              self.assertLogs('ovb_rc003', level='INFO') as logs:
             environment._collect('a'*64, 'hid_capture_failed', 123)
         rows = [json.loads(line.split('Chromecast system evidence: ')[1]) for line in logs.output
                 if 'Chromecast system evidence: ' in line]
-        self.assertEqual([r['part'] for r in rows], ['registry', 'events', 'drivers', 'pnp'])
-        self.assertEqual(rows[-1]['environment']['error'], 'query_timeout')
-        self.assertTrue(all('error' not in r['environment'] for r in rows[:-1]))
-        self.assertEqual([c.kwargs['timeout'] for c in query.call_args_list], [3,5,5,8])
+        self.assertEqual([r['part'] for r in rows], ['registry', 'events', 'drivers', 'pnp', 'radio'])
+        self.assertEqual(rows[3]['environment']['error'], 'query_timeout')
+        self.assertTrue(all('error' not in r['environment'] for r in rows if r['part'] != 'pnp'))
+        self.assertEqual(rows[4]['environment']['state'], 'read')
+        self.assertEqual([c.kwargs['timeout'] for c in query.call_args_list], [3,5,5,8,8])
 
     @unittest.skipUnless(sys.platform == 'win32', 'Windows child deadline')
     def test_real_slow_query_is_reaped_and_next_source_still_reaches_export(self):
@@ -503,6 +508,7 @@ class AttachEvidenceTests(unittest.TestCase):
                     ('independent', "Snapshot 'complete'", 5))), \
                      mock.patch.object(environment, '_raw_snapshot', return_value={}), \
                      mock.patch.object(environment, '_hid_driver_snapshot', return_value={}), \
+                     mock.patch.object(environment, '_bthport_driver_snapshot', return_value={}), \
                      mock.patch('ovb_rc003.chromecast_etw_windows.capture_settings_snapshot', return_value={}), \
                      mock.patch.object(environment.subprocess, 'Popen', side_effect=launch):
                     environment._collect('a'*64, 'hid_capture_failed', 123)
@@ -552,7 +558,7 @@ class AttachEvidenceTests(unittest.TestCase):
         self.assertEqual(saved[-1]['counts']['metadata_rejected'], 1)
         self.assertNotIn('PRIVATE_AUDIO', content)
 
-    @unittest.skipUnless(sys.platform == 'win32', 'Windows native permission regression')
+    @requires_legacy_attach
     def test_restricted_child_denial_recovery_and_exit_survive_export(self):
         with tempfile.TemporaryDirectory(prefix='remote-mic-attach-test-') as root:
             env = dict(os.environ, TEMP=root, TMP=root, TMPDIR=root, PYTHONUTF8='1')

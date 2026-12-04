@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import struct
 import sys
 import threading
 import time
@@ -53,7 +54,11 @@ _VOICE_EVENT_CONFIRM_TIMEOUT_SECONDS = 1.0
 _VOICE_RELEASE_SETTLE_TIMEOUT_SECONDS = 0.08
 _VOICE_RELEASE_SETTLE_POLL_SECONDS = 0.005
 _WETYPE_VOICE_EDGE_GAP_SECONDS = 0.08
-_STALE_LWIN_RECHECK_SECONDS = 0.05
+_STALE_KEY_RECHECK_SECONDS = 0.05
+_MAPPED_MODIFIER_VKS = tuple(win32_keys.VK_CODES[token] for token in (
+    "shift", "ctrl", "alt", "lshift", "rshift", "lctrl", "rctrl", "lalt", "ralt",
+    "lwin", "rwin",
+))
 # Per-process provenance, not an authorization/security boundary. Keep outside
 # the legacy voice-physicalizer marker namespace and within ULONG_PTR on x86.
 _INPUT_EVENT_EXTRA_INFO = 0xA7000000 | int.from_bytes(os.urandom(3), "little")
@@ -73,7 +78,7 @@ def set_diagnostic_trace(trace: Optional[diagnostic_trace.DiagnosticTrace]) -> N
 
 _INPUT_KEYBOARD = 1
 _INPUT_MOUSE = 0
-_text_paste_lock = threading.Lock()
+_preset_text_lock = threading.Lock()
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
 _KEYEVENTF_EXTENDEDKEY = 0x0001
@@ -376,6 +381,15 @@ def _build_virtual_key_input_array(events: Sequence[Tuple[int, bool]]):
     return array, INPUT
 
 
+def _build_unicode_input_array(events: Sequence[Tuple[int, bool]]):
+    array = (INPUT * len(events))()
+    for index, (unit, key_up) in enumerate(events):
+        flags = _KEYEVENTF_UNICODE | (_KEYEVENTF_KEYUP if key_up else 0)
+        array[index].type = _INPUT_KEYBOARD
+        array[index].union.ki = KEYBDINPUT(wScan=unit, dwFlags=flags)
+    return array, INPUT
+
+
 def _build_mouse_input_array(events: Sequence[MouseEvent]):
     array = (INPUT * len(events))()
     for index, (flags, mouse_data) in enumerate(events):
@@ -405,6 +419,9 @@ def _real_send_input_batch_with_builder(events, builder) -> int:
         if int(item.type) == _INPUT_KEYBOARD:
             keyboard = item.union.ki
             keyboard.dwExtraInfo = _INPUT_EVENT_EXTRA_INFO
+            # For Unicode events wScan contains the literal preset text.
+            if int(keyboard.dwFlags) & _KEYEVENTF_UNICODE:
+                continue
             trace_events.append(
                 {
                     "type": "keyboard",
@@ -415,7 +432,7 @@ def _real_send_input_batch_with_builder(events, builder) -> int:
                     "extended": bool(
                         int(keyboard.dwFlags) & _KEYEVENTF_EXTENDEDKEY
                     ),
-                    "unicode": bool(int(keyboard.dwFlags) & _KEYEVENTF_UNICODE),
+                    "unicode": False,
                     "extra_info": int(keyboard.dwExtraInfo),
                 }
             )
@@ -1043,9 +1060,19 @@ def _delivery_error_type(cleanup_complete: bool):
 def _ensure_keys_not_physically_down(
     vk_codes: Sequence[int],
     query: PhysicalKeyDownQuery,
-) -> None:
+    *,
+    recover_stale_modifiers: bool = False,
+) -> bool:
+    recovered = False
     try:
-        held = [vk for vk in dict.fromkeys(vk_codes) if query(vk)]
+        keys = tuple(dict.fromkeys(vk_codes))
+        held = [vk for vk in keys if query(vk)]
+        if recover_stale_modifiers and any(vk in _MAPPED_MODIFIER_VKS for vk in held):
+            recovered = _reconcile_stale_raw_key_owners(
+                _MAPPED_MODIFIER_VKS, reason="stale_raw_mapped_modifier"
+            )
+            if recovered:
+                held = [vk for vk in keys if query(vk)]
     except Exception as exc:
         raise Win32InputUnavailableError(
             "physical keyboard state is unavailable"
@@ -1074,6 +1101,7 @@ def _ensure_keys_not_physically_down(
         raise PhysicalKeyInUseError(
             f"physical keyboard input already holds requested key(s): {formatted}"
         )
+    return recovered
 
 
 def _physical_query_for_sender(
@@ -1132,27 +1160,26 @@ def _ensure_tracked_hold_available(vk_codes: Sequence[int]) -> None:
         )
 
 
-def _verified_lwin_is_up(*, settle_seconds: float = 0.0) -> bool:
-    """Observe LWin twice on the Raw-only Chromecast input path."""
+def _verified_released_raw_keys(
+    vk_codes: Sequence[int], *, settle_seconds: float = 0.0,
+) -> tuple[int, ...]:
+    """Observe releases while the input desktop and Raw-only path stay stable."""
 
-    lwin = win32_keys.VK_CODES["lwin"]
     before = voice_key_physicalizer_windows.snapshot_health()
     if before.active or before.draining:
-        return False
+        return ()
     try:
         desktop_before = _real_key_state_query_context()
         if desktop_before is None:
-            return False
-        if _real_async_key_state_observation(lwin) is not False:
-            return False
-        if settle_seconds:
+            return ()
+        released = tuple(vk for vk in vk_codes if _real_async_key_state_observation(vk) is False)
+        if released and settle_seconds:
             time.sleep(settle_seconds)
-            if _real_async_key_state_observation(lwin) is not False:
-                return False
-        if _real_key_state_query_context() != desktop_before:
-            return False
+            released = tuple(vk for vk in released if _real_async_key_state_observation(vk) is False)
+        if not released or _real_key_state_query_context() != desktop_before:
+            return ()
     except Exception:
-        return False
+        return ()
     after = voice_key_physicalizer_windows.snapshot_health()
     if (
         after.active
@@ -1161,35 +1188,39 @@ def _verified_lwin_is_up(*, settle_seconds: float = 0.0) -> bool:
         or after.installation_epoch != before.installation_epoch
         or after.callback_entries != before.callback_entries
     ):
-        return False
-    return True
+        return ()
+    return released
 
 
-def _reconcile_stale_wetype_lwin_owner() -> bool:
-    """Clear a missed Raw LWin UP only after independent Windows checks."""
-
-    raw_snapshot = raw_input_windows.snapshot_stale_lwin_owner()
-    if raw_snapshot is None:
+def _reconcile_stale_raw_key_owners(vk_codes: Sequence[int], *, reason: str) -> bool:
+    snapshots = raw_input_windows.snapshot_stale_key_owners(vk_codes)
+    if not snapshots:
         return False
-    lwin = win32_keys.VK_CODES["lwin"]
-    if not _verified_lwin_is_up(settle_seconds=_STALE_LWIN_RECHECK_SECONDS):
-        return False
-    if not raw_input_windows.clear_stale_lwin_owner_if_unchanged(raw_snapshot):
-        return False
-    trace = _diagnostic_trace
-    if trace is not None and trace.enabled:
-        try:
-            trace.emit(
-                "input_physical_state_reconciled",
-                vk=lwin,
-                owner_count=1,
-                age_ms=raw_snapshot.age_ms,
-                windows_down=False,
-                reason="stale_raw_lwin_owner",
-            )
-        except Exception:
-            pass
-    return True
+    released = _verified_released_raw_keys(
+        tuple(snapshot.vk_code for snapshot in snapshots),
+        settle_seconds=_STALE_KEY_RECHECK_SECONDS,
+    )
+    recovered = False
+    for snapshot in snapshots:
+        if snapshot.vk_code not in released:
+            continue
+        if not raw_input_windows.clear_stale_key_owner_if_unchanged(snapshot):
+            continue
+        recovered = True
+        trace = _diagnostic_trace
+        if trace is not None and trace.enabled:
+            try:
+                trace.emit(
+                    "input_physical_state_reconciled",
+                    vk=snapshot.vk_code,
+                    owner_count=1,
+                    age_ms=snapshot.age_ms,
+                    windows_down=False,
+                    reason=reason,
+                )
+            except Exception:
+                pass
+    return recovered
 
 
 def send_key_combo_down(
@@ -1383,7 +1414,10 @@ def send_key_combo_tap(
         _key_down_query,
     )
     if preflight_query is not None:
-        _ensure_keys_not_physically_down(vk_codes, preflight_query)
+        _ensure_keys_not_physically_down(
+            vk_codes, preflight_query,
+            recover_stale_modifiers=_sender is None and _key_down_query is None,
+        )
     sender = _sender or _real_send_input_batch
     down_events: List[Tuple[int, bool]] = [(vk, False) for vk in vk_codes]
     up_events: List[Tuple[int, bool]] = [(vk, True) for vk in reversed(vk_codes)]
@@ -1433,9 +1467,9 @@ def _foreground_text_target() -> tuple[int, int]:
     window = user.GetForegroundWindow()
     info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
     if not window or not user.GetGUIThreadInfo(0, ctypes.byref(info)) or not info.hwndFocus:
-        raise OSError("text paste target is unavailable")
+        raise OSError("text input target is unavailable")
     if user.GetForegroundWindow() != window:
-        raise OSError("text paste target changed")
+        raise OSError("text input target changed")
     return int(window), int(info.hwndFocus)
 
 
@@ -1540,17 +1574,62 @@ def paste_text(
     target_query = _target_query or _foreground_text_target
     sequence_query = _sequence_query or _clipboard_sequence
     key_query = _key_down_query or _physical_key_is_down_before_injection
-    with _text_paste_lock:
+    with _preset_text_lock:
         target = target_query()
         # A held Shift/Alt/Win would change Ctrl+V into a different command.
-        _ensure_keys_not_physically_down((0x10, 0x11, 0x12, 0x5B, 0x5C, 0x56), key_query)
+        protected_keys = (0x10, 0x11, 0x12, 0x5B, 0x5C, 0x56)
+        recovered = _ensure_keys_not_physically_down(
+            protected_keys, key_query, recover_stale_modifiers=_key_down_query is None,
+        )
+        if recovered and target_query() != target:
+            raise OSError("text paste target changed before clipboard write")
         sequence = (_writer or _write_clipboard_text)(text)
         if target_query() != target:
             raise OSError("text paste target changed before submission")
         if sequence_query() != sequence:
             raise OSError("clipboard changed before text paste submission")
-        _ensure_keys_not_physically_down((0x10, 0x11, 0x12, 0x5B, 0x5C, 0x56), key_query)
+        _ensure_keys_not_physically_down(protected_keys, key_query)
         send_key_combo_tap(("ctrl", "v"), _sender=_sender, _key_down_query=key_query)
+
+
+def _send_unicode_input(events: Sequence[Tuple[int, bool]]) -> int:
+    return _real_send_input_batch_with_builder(events, _build_unicode_input_array)
+
+
+def type_text(text: str, *, _target_query=None, _key_down_query=None, _sender=None) -> None:
+    """Type one literal line through Windows Unicode input."""
+    from .key_mapping import validate_preset_text
+
+    validate_preset_text(text, typing=True)
+    if _sender is None:
+        _require_live_input_allowed()
+        _require_windows()
+    target_query = _target_query or _foreground_text_target
+    key_query = _key_down_query or _physical_key_is_down_before_injection
+    sender = _sender or _send_unicode_input
+    events = [
+        (unit, key_up)
+        for (unit,) in struct.iter_unpack("<H", text.encode("utf-16-le"))
+        for key_up in (False, True)
+    ]
+    with _preset_text_lock:
+        target = target_query()
+        _ensure_keys_not_physically_down(
+            (0x10, 0x11, 0x12, 0x5B, 0x5C), key_query,
+            recover_stale_modifiers=_key_down_query is None,
+        )
+        if target_query() != target:
+            raise OSError("text input target changed before submission")
+        sent = sender(events)
+        if sent == len(events):
+            return
+        if 0 < sent < len(events) and sent % 2:
+            # Release the last packet without resending any characters.
+            try:
+                sender(events[sent:sent + 1])
+            except OSError:
+                pass
+        raise OSError(f"Unicode SendInput submitted {sent} of {len(events)} events")
 
 
 def _real_keybd_event(
@@ -1801,8 +1880,11 @@ def send_wetype_voice_key_combo_down(
     reconciled_lwin = False
     if _sender is None and _key_down_query is None:
         _ensure_tracked_hold_available(vk_codes)
-        if win32_keys.VK_CODES["lwin"] in vk_codes:
-            reconciled_lwin = _reconcile_stale_wetype_lwin_owner()
+        lwin = win32_keys.VK_CODES["lwin"]
+        if lwin in vk_codes:
+            reconciled_lwin = _reconcile_stale_raw_key_owners(
+                (lwin,), reason="stale_raw_lwin_owner",
+            )
     preflight_query = _physical_query_for_sender(
         _sender is not None,
         _key_down_query,
@@ -1834,7 +1916,7 @@ def send_wetype_voice_key_combo_down(
                 if (
                     reconciled_lwin
                     and vk == win32_keys.VK_CODES["lwin"]
-                    and not _verified_lwin_is_up()
+                    and not _verified_released_raw_keys((vk,))
                 ):
                     raise Win32InputUnavailableError(
                         "left Win release could not be safely confirmed"

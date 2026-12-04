@@ -270,18 +270,13 @@ class PyInstallerSpecTests(unittest.TestCase):
         self.assertIn("bridges.t1", text)
         self.assertIn("bridges.hanvon", text)
 
-    def test_spec_requires_and_reverifies_the_pinned_frida_archive(self):
-        # The archive is never stored in source control, but every frozen
-        # build must fail closed unless the explicit fetch step supplied the
-        # runtime module's exact pinned filename and hash.
-        text = _strip_hash_comments(_SPEC_PATH.read_text(encoding="utf-8")).lower()
-        self.assertIn("frida_assets", text)
-        self.assertIn("gadget_archive_name", text)
-        self.assertIn("gadget_archive_sha256", text)
-        self.assertIn("sha256_file", text)
-        self.assertIn("raise systemexit", text)
-        self.assertNotIn('glob("*.xz")', text)
-        self.assertNotIn("frida-gadget-17.15.3-windows-x86_64.dll.xz", text)
+    def test_spec_excludes_retired_input_from_both_executables(self):
+        text = _strip_hash_comments(_SPEC_PATH.read_text(encoding="utf-8"))
+        self.assertIn("excludes=[\n        *RETIRED_INPUT_MODULES,", text)
+        self.assertIn("HELPER_EXCLUDES = (\n    *RETIRED_INPUT_MODULES,", text)
+        self.assertIn("excludes=list(HELPER_EXCLUDES)", text)
+        self.assertNotIn("frida_assets", text)
+        self.assertNotIn("gadget_archive_name", text.lower())
 
     def test_spec_builds_a_self_contained_narrow_hid_helper(self):
         text = _strip_hash_comments(_SPEC_PATH.read_text(encoding="utf-8"))
@@ -299,11 +294,10 @@ class PyInstallerSpecTests(unittest.TestCase):
         self.assertIn("helper_a.binaries", text)
         self.assertIn("helper_a.datas", text)
         self.assertIn('(str(VERSION_FILE), "ovb_rc003")', helper_analysis)
-        self.assertIn('"ovb_rc003/frida_assets"', helper_analysis)
         self.assertIn('"ovb_rc003.hid_elevation_windows"', helper_analysis)
         self.assertIn('"html"', helper_analysis)
         self.assertIn('"xml.etree.ElementTree"', helper_analysis)
-        self.assertIn('"ovb_rc003.frida_hid_tap_injector"', helper_analysis)
+        self.assertNotIn('"ovb_rc003.frida_hid_tap_injector"', helper_analysis)
         self.assertIn('"comtypes"', helper_analysis)
         self.assertIn('"comtypes.client"', helper_analysis)
         self.assertIn("excludes=list(HELPER_EXCLUDES)", helper_analysis)
@@ -492,7 +486,11 @@ class ChromecastFrozenClosureContractTests(unittest.TestCase):
         self.spec_text = _SPEC_PATH.read_text(encoding="utf-8")
         self.package_main_text = _PACKAGE_MAIN_PATH.read_text(encoding="utf-8")
 
-    def test_every_chromecast_source_module_is_an_explicit_hidden_import(self):
+    def test_only_active_chromecast_modules_are_explicit_hidden_imports(self):
+        inventory_path = _RC003_ROOT / "build" / "native_inventory.py"
+        inventory_spec = importlib.util.spec_from_file_location("native_inventory", inventory_path)
+        inventory = importlib.util.module_from_spec(inventory_spec)
+        inventory_spec.loader.exec_module(inventory)
         source_modules = {
             f"ovb_rc003.{path.stem}"
             for path in (_RC003_ROOT / "src" / "ovb_rc003").glob("chromecast_*.py")
@@ -503,7 +501,12 @@ class ChromecastFrozenClosureContractTests(unittest.TestCase):
             if module.startswith("ovb_rc003.chromecast_")
         }
         self.assertTrue(source_modules, "no Chromecast runtime modules found")
-        self.assertEqual(hidden_modules, source_modules)
+        self.assertEqual(hidden_modules, source_modules - set(inventory.RETIRED_INPUT_MODULES))
+        for entry in ("_frida.pyd", "ovb_rc003.frida_compat",
+                      r"ovb_rc003\frida_assets\asset.xz",
+                      "ovb_rc003/chromecast_gadget_windows.cp312-win_amd64.pyd"):
+            self.assertTrue(inventory.is_retired_runtime_entry(entry), entry)
+        self.assertFalse(inventory.is_retired_runtime_entry("keyboard-runtime/VoiceKeyboard.dll"))
 
     def test_internal_chromecast_process_entries_remain_discoverable(self):
         for flag, module in (
@@ -598,13 +601,15 @@ class InnoSetupScriptTests(unittest.TestCase):
             code_section,
         )
 
-    def test_installer_delegates_hid_maintenance_to_the_normal_application(self):
+    def test_installer_only_delegates_legacy_hid_removal(self):
         code_section = _iss_section(self.text, "Code")
         self.assertIn("ShellExec(", code_section)
         self.assertIn("'runas'", code_section)
         self.assertIn("RunApplicationMaintenance", code_section)
-        self.assertIn("'--install-hid-helper'", code_section)
+        self.assertNotIn("'--install-hid-helper'", code_section)
         self.assertIn("'--uninstall-hid-helper'", code_section)
+        self.assertIn(r"keyboard-runtime\VoiceKeyboard.dll", code_section)
+        self.assertIn(r"keyboard-runtime\dotnet\dotnet.exe", code_section)
         self.assertNotIn("RunHidHelper", code_section)
         self.assertNotIn("'--install-task'", code_section)
         self.assertNotIn("'--uninstall-task'", code_section)
@@ -627,21 +632,21 @@ class InnoSetupScriptTests(unittest.TestCase):
         self.assertIn("UpgradeHeldLegacyHelperPath", code_section)
         self.assertNotIn("[InstallDelete]", self.text)
 
-    def test_install_failure_keeps_a_concise_in_app_retry_path(self):
+    def test_install_failure_reports_missing_voice_keyboard(self):
         code_section = _iss_section(self.text, "Code")
         self.assertIn("CurStepChanged", code_section)
         self.assertIn("ssPostInstall", code_section)
-        self.assertIn("管理员按键组件未启用", code_section)
-        self.assertIn("修复权限", code_section)
+        self.assertIn("豆包语音所需的虚拟键盘未能完整写入", code_section)
+        self.assertIn("RecordInstallValidationFailure(ValidationError)", code_section)
         self.assertIn("WizardForm.FinishedLabel.Caption", code_section)
 
-    def test_standard_account_gets_one_direct_message_without_a_useless_uac_prompt(self):
+    def test_legacy_removal_explains_the_administrator_account_requirement(self):
         code_section = _iss_section(self.text, "Code")
         self.assertIn("HidHelperAccountUnsupportedExitCode = 25", code_section)
         branch = code_section.split(
             "if ResultCode = HidHelperAccountUnsupportedExitCode then", 1
         )[1].split("else", 1)[0]
-        self.assertIn("当前 Windows 账号不是管理员", branch)
+        self.assertIn("当前 Windows 账号不能移除管理员按键组件", branch)
         self.assertIn("临时输入另一个管理员账号无效", branch)
         self.assertNotIn("ShellExec", branch)
 
@@ -1822,6 +1827,8 @@ class WindowsCiWorkflowTests(unittest.TestCase):
     def test_portable_zip_contract_is_read_back_before_release_staging(self):
         step = self._package_step_text()
         archive_index = step.index("Assert-RC003PortableZip")
+        self.assertNotIn("Copy-RC003PortableKeyboardRuntime", step)
+        self.assertLess(step.index('Copy-Item -Path "dist/RemoteMicRC003/*"'), archive_index)
         installer_index = step.index(
             '$releaseDir = "$env:GITHUB_WORKSPACE/apps/windows/rc003/dist/release"'
         )
@@ -2040,11 +2047,13 @@ class WindowsCiWorkflowTests(unittest.TestCase):
         pyinstaller_index = self.text.index("PyInstaller build (unsigned candidate)")
         self.assertLess(fetch_index, pyinstaller_index)
 
-    def test_fetches_and_verifies_frida_before_pyinstaller_build(self):
-        self.assertIn("fetch-frida-gadget.ps1", self.text)
-        fetch_index = self.text.index("fetch-frida-gadget.ps1")
-        pyinstaller_index = self.text.index("PyInstaller build (unsigned candidate)")
-        self.assertLess(fetch_index, pyinstaller_index)
+    def test_stages_keyboard_in_the_checked_build_instead_of_fetching_frida(self):
+        self.assertNotIn("fetch-frida-gadget.ps1", self.text)
+        build = self.text.index("python -m PyInstaller")
+        keyboard = self.text.index("Copy-RC003PortableKeyboardRuntime")
+        check = self.text.index("--artifact dist/RemoteMicRC003")
+        self.assertLess(build, keyboard)
+        self.assertLess(keyboard, check)
 
     def test_compiles_then_tests_business_modules_once_before_pyinstaller(self):
         source_test_index = self.text.index("- name: Run test suite")
@@ -2073,13 +2082,6 @@ class WindowsCiWorkflowTests(unittest.TestCase):
         self.assertIn("expected narrow HID helper not found", self.text)
         self.assertIn("build root must expose only $($productPresentation.main_executable_name)", self.text)
 
-    def test_frida_fetch_step_is_a_required_gate_not_best_effort(self):
-        step_start = self.text.index("- name: Fetch and verify Frida Gadget")
-        next_step_start = self.text.index("- name:", step_start + 1)
-        step_text = self.text[step_start:next_step_start]
-        self.assertNotIn("continue-on-error", step_text)
-        self.assertIn("$LASTEXITCODE", step_text)
-
     def test_vb_cable_fetch_step_is_a_required_gate_not_best_effort(self):
         step_start = self.text.index("- name: Fetch and verify VB-CABLE driver pack")
         next_step_start = self.text.index("- name:", step_start + 1)
@@ -2104,7 +2106,6 @@ class BuildProvenanceScriptTests(unittest.TestCase):
             r"build\check-release-readiness.py",
             r"build\check-third-party-notices.py",
             r"build\prepare-cython-core.py",
-            r"build\fetch-frida-gadget.ps1",
             r"build\fetch-vb-cable.ps1",
             r"build\stop-dev.ps1",
             r"build\RemoteMicRC003.spec",
@@ -2185,7 +2186,6 @@ class BuildProvenanceScriptTests(unittest.TestCase):
                 rc003_root / "build" / "prepare-cython-core.py": "fixture\n",
                 rc003_root / "build" / "native_inventory.py": "fixture\n",
                 rc003_root / "build" / "check_native.py": "fixture\n",
-                rc003_root / "build" / "fetch-frida-gadget.ps1": "fixture\n",
                 rc003_root / "build" / "fetch-vb-cable.ps1": "fixture\n",
                 rc003_root / "build" / "stop-dev.ps1": "fixture\n",
                 rc003_root / "build" / "RemoteMicRC003.spec": "fixture\n",
@@ -2201,6 +2201,8 @@ class BuildProvenanceScriptTests(unittest.TestCase):
                 rc003_root / "installer" / "readme-rc003.txt": "fixture\n",
                 rc003_root / "installer" / "RemoteMicRC003Setup.iss": "fixture\n",
                 rc003_root / "installer" / "stop-app.ps1": "fixture\n",
+                rc003_root / "build" / "keyboard" / "VoiceKeyboard.cs": "fixture\n",
+                rc003_root / "build" / "fetch-quarbor-driver.py": "fixture\n",
                 repo_root / ".github" / "workflows" / "windows-rc003-ci.yml": "fixture\n",
                 repo_root / "README.md": "fixture\n",
                 repo_root / "Resources" / "RC003-remote-photo.png": b"png",
@@ -2707,15 +2709,13 @@ class BuildCandidateScriptTests(unittest.TestCase):
         assert_index = self.text.index('Assert-LastExitCode "fetch-vb-cable.ps1"')
         self.assertGreater(assert_index, fetch_index)
 
-    def test_fetches_and_verifies_frida_before_pyinstaller_build(self):
-        self.assertIn("fetch-frida-gadget.ps1", self.text)
-        fetch_index = self.text.index("fetch-frida-gadget.ps1")
-        pyinstaller_index = self.text.index("PyInstaller build (unsigned candidate)")
-        self.assertLess(fetch_index, pyinstaller_index)
-        assert_index = self.text.index(
-            'Assert-LastExitCode "fetch-frida-gadget.ps1"'
-        )
-        self.assertGreater(assert_index, fetch_index)
+    def test_stages_keyboard_in_the_checked_build_instead_of_fetching_frida(self):
+        self.assertNotIn("fetch-frida-gadget.ps1", self.text)
+        build = self.text.index('Assert-LastExitCode "PyInstaller"')
+        keyboard = self.text.index("Copy-RC003PortableKeyboardRuntime")
+        check = self.text.index('Assert-LastExitCode "full native artifact verification"')
+        self.assertLess(build, keyboard)
+        self.assertLess(keyboard, check)
 
     def test_compiles_and_tests_native_modules_once_before_pyinstaller(self):
         compile_index = self.text.index("prepare-cython-core.py")
@@ -2844,6 +2844,8 @@ class LocalTestPackageScriptTests(unittest.TestCase):
 
     def test_zip_has_one_user_entry_and_the_runtime_helper_version(self):
         self.assertIn('portable-layout.ps1")', self.text)
+        self.assertNotIn("Copy-RC003PortableKeyboardRuntime", self.text)
+        self.assertLess(self.text.index('Copy-Item -Path (Join-Path $BuildRoot'), self.text.index("Compress-Archive"))
         self.assertIn("Assert-RC003PortableStagingRoot", self.text)
         self.assertIn("Assert-RC003PortableZip", self.text)
 
@@ -3035,7 +3037,7 @@ class UserFacingDocumentationContractTests(unittest.TestCase):
             self.assertIn("完全退出", text)
         for text in (self.guide, self.portable):
             self.assertIn("UAC", text)
-        self.assertIn("取消后自定义映射不会生效", self.guide)
+        self.assertIn("取消授权会结束这次启动", self.guide)
         self.assertIn("关闭设置窗口默认只是隐藏到通知区域", self.guide)
 
     def test_landing_page_identifies_the_formal_version(self):
@@ -3061,11 +3063,11 @@ class RootDocumentConsistencyTests(unittest.TestCase):
         self.assertIn("谷歌 Chromecast 遥控器", self.root_readme_text)
         self.assertIn("[开发者文档](apps/windows/rc003/README.md)", self.root_readme_text)
 
-    def test_root_readme_places_the_admin_workaround_in_usage_limits(self):
+    def test_root_readme_links_to_the_windows_startup_permissions(self):
         self.assertIn("未就绪提示，按页面说明处理", self.root_readme_text)
         self.assertIn("[使用说明](apps/windows/rc003/README.md)", self.root_readme_text)
         windows_readme = _README_PATH.read_text(encoding="utf-8")
-        self.assertIn("管理员按键组件", windows_readme)
+        self.assertIn("Windows 管理员授权", windows_readme)
         self.assertIn("UAC", windows_readme)
 
     def test_root_readme_documents_required_configuration(self):

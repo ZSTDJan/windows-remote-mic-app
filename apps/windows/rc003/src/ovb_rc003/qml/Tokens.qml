@@ -64,6 +64,7 @@ QtObject {
 
     property int navigationWidth: 48
     property int navigationItemHeight: 46
+    property int iconSize: 16
     property int controlHeight: 28
     property int buttonHeight: controlHeight
     property int buttonWidth2Chars: 48

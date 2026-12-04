@@ -2281,6 +2281,8 @@ def run_registered_injector(
     _host_pid: Optional[Callable[[], Optional[int]]] = None,
     _run_registered_task: Callable[[str], None] = _run_task,
 ) -> None:
+    if getattr(sys, "frozen", False):
+        raise HidElevationError("retired_hid_helper")
     if not isinstance(expected_pid, int) or isinstance(expected_pid, bool) or expected_pid <= 0:
         raise ValueError("expected PID must be a positive integer")
     if not _is_windows():
@@ -3135,6 +3137,8 @@ def _inject_once() -> None:
 
 
 def _inject_once_impl() -> int:
+    if getattr(sys, "frozen", False):
+        raise HidElevationError("retired_hid_helper")
     from . import remote_selection
     from .frida_hid_tap_injector import (
         HidInjectionStageError,
@@ -3177,17 +3181,7 @@ def _inject_once_impl() -> int:
 def _self_check() -> None:
     import comtypes.client  # noqa: F401
 
-    from . import frida_hid_tap_injector, single_instance  # noqa: F401
-    from . import frida_hid_tap_runtime
-
-    archive = frida_hid_tap_runtime.gadget_archive_path()
-    if not archive.is_file():
-        raise HidElevationError("frida_gadget_archive_missing")
-    if (
-        frida_hid_tap_runtime.sha256_file(archive)
-        != frida_hid_tap_runtime.GADGET_ARCHIVE_SHA256
-    ):
-        raise HidElevationError("frida_gadget_archive_hash_mismatch")
+    from . import single_instance  # noqa: F401
 
 
 def _run_serialized_helper_operation(
@@ -3224,6 +3218,11 @@ def _run_serialized_helper_operation(
 
 
 def helper_main(argv: Optional[Sequence[str]] = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if getattr(sys, "frozen", False) and any(
+        flag in arguments for flag in (INSTALL_FLAG, INJECT_FLAG)
+    ):
+        return HELPER_EXIT_VALIDATION_FAILED
     parser = argparse.ArgumentParser(add_help=False)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument(INSTALL_FLAG, action="store_true")
@@ -3233,7 +3232,7 @@ def helper_main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument(REQUEST_SID_FLAG)
     operation_failure_exit = HELPER_EXIT_VALIDATION_FAILED
     try:
-        args = parser.parse_args(list(argv) if argv is not None else None)
+        args = parser.parse_args(arguments)
         if getattr(args, INSTALL_FLAG[2:].replace("-", "_")):
             operation_failure_exit = HELPER_EXIT_INSTALL_FAILED
             _run_serialized_helper_operation(

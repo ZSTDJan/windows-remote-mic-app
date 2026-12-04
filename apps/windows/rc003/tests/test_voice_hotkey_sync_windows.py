@@ -358,8 +358,8 @@ class SogouVoiceHotkeyTests(unittest.TestCase):
                 appdata=self.appdata,
             )
 
-        self.assertFalse(result.ok)
-        self.assertEqual(result.code, "restart_required")
+        self.assertTrue(result.ok)
+        self.assertEqual((result.code, result.hotkey), ("local_only", "rctrl"))
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_refuses_to_write_when_sogou_process_state_cannot_be_checked(self):
@@ -376,8 +376,8 @@ class SogouVoiceHotkeyTests(unittest.TestCase):
                 appdata=self.appdata,
             )
 
-        self.assertFalse(result.ok)
-        self.assertEqual(result.code, "process_check_failed")
+        self.assertTrue(result.ok)
+        self.assertEqual((result.code, result.hotkey), ("local_only", "rctrl"))
         self.assertEqual(self.path.read_bytes(), before)
 
     def test_cancelled_sogou_sync_does_not_replace_the_provider_file(self):
@@ -469,7 +469,8 @@ class SogouVoiceHotkeyTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), before)
         replace.assert_not_called()
 
-    def test_reports_sogou_config_read_permission_error_without_raising(self):
+    def test_read_permission_error_leaves_sogou_untouched_and_allows_local_save(self):
+        before = self.path.read_bytes()
         with mock.patch.object(
             Path,
             "read_bytes",
@@ -486,9 +487,9 @@ class SogouVoiceHotkeyTests(unittest.TestCase):
                 appdata=self.appdata,
             )
 
-        self.assertFalse(result.ok)
-        self.assertEqual(result.code, "read_failed")
-        self.assertIn("access denied", result.message)
+        self.assertTrue(result.ok)
+        self.assertEqual((result.code, result.hotkey), ("local_only", "rctrl"))
+        self.assertEqual(self.path.read_bytes(), before)
 
     def test_reports_actual_sogou_hotkey_when_rollback_fails(self):
         real_read = voice_hotkey_sync_windows._read_sogou_hotkey
@@ -791,6 +792,27 @@ class DoubaoVoiceHotkeyTests(unittest.TestCase):
         self.assertEqual(toggle.hotkey, "lshift+f9")
         self.assertIn("免按模式", toggle.message)
 
+    def test_factory_modes_have_shortcuts_with_zero_custom_codes(self):
+        empty = {"keyCode": 0, "modifierFlags": 0}
+        voice = {
+            "enableVoiceShortcut": True,
+            "voiceShortcutMode": "right_alt_space", "voiceShortcut": empty,
+            "voiceLongPressShortcutMode": "right_alt", "voiceLongPressShortcut": empty,
+        }
+        for enabled, mode, hold, toggle in (
+            (True, "right_alt", "ralt", "ralt+space"),
+            (True, "custom", "", "ralt+space"),
+            (False, "right_alt", "", ""),
+        ):
+            with self.subTest(enabled=enabled, mode=mode):
+                voice.update(enableVoiceShortcut=enabled, voiceLongPressShortcutMode=mode)
+                self.path.write_text(json.dumps({"voice": voice}), encoding="utf-8")
+                for trigger, expected in (("hold", hold), ("toggle", toggle)):
+                    result = voice_hotkey_sync_windows.read_provider_hotkey(
+                        "doubao_ime", platform="win32", appdata=self.appdata, trigger=trigger
+                    )
+                    self.assertEqual((result.ok, result.hotkey), (bool(expected), expected))
+
     def test_reads_every_sided_doubao_modifier(self):
         cases = (
             (0x0102, "lctrl"),
@@ -852,6 +874,28 @@ class DoubaoVoiceHotkeyTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.code, "read_failed")
         self.assertIn("修饰键标记不一致", result.message)
+
+    def test_doubao_shortcut_comparison_uses_actual_keys_and_preserves_side(self):
+        match = voice_hotkey_sync_windows.doubao_shortcuts_match
+        self.assertTrue(match("lctrl+vk_a5", "lctrl+ralt"))
+        self.assertTrue(match("ralt+vk_49", "ralt+i"))
+        self.assertTrue(match("lctrl+rctrl+i", "ctrl+lctrl+i"))
+        self.assertTrue(match("lctrl+ralt", "lctrl+vk_12"))
+        self.assertFalse(match("lctrl+vk_a4", "lctrl+ralt"))
+        self.assertFalse(match("ralt+lctrl", "lctrl+ralt"))  # Modifier-only trigger order.
+        self.assertFalse(match("ctrl+vk_a2", "ctrl+lctrl"))  # Duplicate physical key.
+
+    def test_old_shortcut_is_preserved_even_when_the_bundled_keyboard_cannot_send_it(self):
+        from ovb_rc003 import config
+
+        settings = config.default_config()
+        settings["voice_program"] = {"provider": "doubao_ime"}
+        shortcut = "ralt+volume_down"
+        config.set_voice_hotkey_for_provider(settings, "doubao_ime", shortcut)
+        config._normalize_voice_hotkey(settings)
+        self.assertEqual(config.voice_hotkey_for_provider(settings, "doubao_ime"), shortcut)
+        result = voice_hotkey_sync_windows.sync_provider_hotkey("doubao_ime", shortcut, platform="win32")
+        self.assertEqual(result.code, "unsupported_key")
 
     def test_manual_doubao_shortcut_is_saved_only_in_remote_mic(self):
         result = voice_hotkey_sync_windows.sync_provider_hotkey(

@@ -38,7 +38,7 @@ class IsolatedRuntimeTests(unittest.TestCase):
             self.assertEqual(original.read_bytes(), before)
 
     def test_cli_marker_is_inherited_without_repurposing_old_marker(self):
-        with patch.dict(os.environ, {}, clear=True):
+        with patch.object(os, "environ", {}):
             self.assertEqual(dev_session.consume_marker(["--settings", dev_session.ISOLATED_FLAG]), ["--settings"])
             self.assertTrue(dev_session.is_isolated())
             self.assertFalse(dev_session.is_active())

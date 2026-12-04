@@ -324,6 +324,77 @@ class ConfigurationFlowTests(unittest.TestCase):
 
 @unittest.skipUnless(controller_tests._HAS_PYSIDE6, controller_tests._SKIP_REASON)
 class ConfigurationQmlFlowTests(unittest.TestCase):
+    def test_chromecast_waiting_with_bluetooth_connected_can_restart_receiver(self):
+        from tests.test_hid_runtime_upgrade_qml import _SETUP
+
+        script = _SETUP + r'''
+from ovb_rc003 import bridge_control_windows, bridge_runtime_status, remote_selection
+from unittest import mock
+find(window, "bridgeStatusRefreshTimer").setProperty("running", False)
+window.setWidth(window.minimumWidth())
+root_path = m.config.config_root()
+key = "a" * 64
+controller._config["remote_selection"] = {"schema": 1, "active": key,
+    "devices": [{"key": key, "profile": remote_selection.CHROMECAST_PROFILE}]}
+controller.remoteSelectionChanged.emit()
+controller._set_bridge_running(True)
+controller._set_bridge_connection_state("waiting_for_device")
+controller._set_bridge_reconnect_available(True)
+bridge_runtime_status.publish_status(root_path, bridge_runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE,
+    pid=os.getpid(), raw_input_state="chromecast_waiting_wake", hid_tap_state="waiting_for_device")
+controller._set_bridge_input_states(bridge_runtime_status.read_status(root_path))
+button = find(window, "bridgeActionButton")
+for bluetooth_state in ("", "paired_offline"):
+    controller._on_device_bluetooth_ready((key, bluetooth_state))
+    render(window, app)
+    assert not button.property("visible")
+controller._on_device_bluetooth_ready((key, "connected"))
+render(window, app)
+assert find(window, "remoteServiceRow_stateLabel").property("text") == "等待唤醒"
+assert button.property("visible") and button.property("enabled")
+assert button.property("text") == "重新连接"
+assert not find(window, "remoteServiceRow_titleLabel").property("truncated")
+
+stop_tasks = []
+def schedule(work, name):
+    if name == "remote-mic-bridge-restart":
+        stop_tasks.append(work)
+
+with (mock.patch.object(controller, "_start_background_task", side_effect=schedule),
+      mock.patch.object(controller, "reconnectBridgeNow") as wake_retry,
+      mock.patch.object(controller, "_start_bridge_process") as start,
+      mock.patch.object(bridge_control_windows, "request_bridge_exit",
+                        return_value=bridge_control_windows.BridgeExitResult(True, True)) as stop):
+    point = button.mapToScene(QPointF(button.width() / 2, button.height() / 2))
+    QTest.mouseClick(window, Qt.LeftButton, Qt.NoModifier, point.toPoint())
+    wake_retry.assert_not_called()
+    assert controller.bridgeLaunchPhase == "restarting"
+    assert not button.property("enabled")
+    assert len(stop_tasks) == 1
+    start.assert_not_called()
+    stop_tasks.pop()()
+    render(window, app)
+    stop.assert_called_once_with(reason="user_restart")
+    start.assert_called_once_with()
+
+controller._set_bridge_running(True)
+controller._set_bridge_launch_phase("connected")
+controller._set_bridge_connection_state("connected")
+controller._set_bridge_connected(True)
+render(window, app)
+assert not button.property("visible")
+print(json.dumps({"warnings": [str(item) for item in warnings]}))
+window.hide()
+controller.shutdownBackgroundTasks()
+m._shutdown_diagnostics_workers()
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, LOCALAPPDATA=tmp, QT_QPA_PLATFORM="offscreen", RC003_DISABLE_LIVE_INPUT="1")
+            result = subprocess.run([sys.executable, "-B", "-c", script], env=env,
+                                    capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["warnings"], [])
+
     def test_saved_output_exposes_existing_restart_action(self):
         from tests.test_hid_runtime_upgrade_qml import _SETUP
 
@@ -350,7 +421,7 @@ controller._request_endpoint_preflight = lambda name, api, done: (done(True, "")
 controller._request_endpoint_options_refresh = lambda: None
 assert controller.selectAndPersistOutputEndpoint("CABLE Input", "Windows WASAPI")
 assert page.bridgeActionVisible()
-assert page.bridgeActionText() == "重启服务"
+assert page.bridgeActionText() == "重新连接"
 diagnostics._is_refreshing = False
 diagnostics.isRefreshingChanged.emit()
 assert find(window, "testVbCableChannelButton") is not None
@@ -360,6 +431,23 @@ with mock.patch.object(controller, "restartBridge") as restart:
     restart.assert_called_once_with()
 assert '点击“应用”' not in (m._qml_directory() / "VoicePage.qml").read_text(encoding="utf-8")
 assert '点击“选推荐端点”' in (m._qml_directory() / "VoicePage.qml").read_text(encoding="utf-8")
+controller._set_bridge_running(False)
+controller._set_bridge_running(True)
+controller._set_bridge_restart_recommended(False)
+controller._config["remote_selection"] = {"schema": 1, "active": "a" * 64,
+    "devices": [{"key": "a" * 64, "profile": "chromecast-remote"}]}
+controller.remoteSelectionChanged.emit()
+assert not page.bridgeActionVisible()
+bridge_runtime_status.publish_status(m.config.config_root(), bridge_runtime_status.BridgeConnectionState.CONNECTED,
+    pid=os.getpid(), raw_input_state="chromecast_ready", hid_tap_state="ready",
+    voice_runtime_state=bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED)
+controller._set_bridge_input_states(bridge_runtime_status.read_status(m.config.config_root()))
+assert page.bridgeActionVisible()
+assert page.bridgeActionText() == "重新连接"
+with mock.patch.object(controller, "_start_background_task") as schedule:
+    find(window, "bridgeActionButton").clicked.emit()
+    schedule.assert_any_call(mock.ANY, "remote-mic-bridge-restart")
+assert controller.bridgeLaunchPhase == "restarting"
 print(json.dumps({"warnings": [str(item) for item in warnings]}))
 window.hide()
 m._shutdown_diagnostics_workers()
@@ -370,3 +458,49 @@ m._shutdown_diagnostics_workers()
                                     capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])["warnings"], [])
+
+    def test_leaving_or_hiding_device_page_cancels_mic_test(self):
+        from tests.test_hid_runtime_upgrade_qml import _SETUP
+
+        script = _SETUP + r'''
+from ovb_rc003 import bridge_runtime_status, device_mic_test
+from unittest import mock
+find(window, "bridgeStatusRefreshTimer").setProperty("running", False)
+root_path = m.config.config_root()
+key = "a" * 64
+controller._config["remote_selection"] = {"schema": 1, "active": key,
+    "devices": [{"key": key, "profile": "chromecast-remote"}]}
+controller.remoteSelectionChanged.emit()
+controller._set_bridge_running(True)
+controller._set_bridge_connected(True)
+bridge_runtime_status.publish_status(root_path, bridge_runtime_status.BridgeConnectionState.CONNECTED,
+    pid=os.getpid(), raw_input_state="chromecast_ready", hid_tap_state="ready")
+page = find(window, "deviceScroll").parent()
+tab_bar = find(window, "tabBar")
+for leave in (window.hide, window.showMinimized, lambda: tab_bar.setProperty("currentIndex", 3)):
+    window.showNormal()
+    tab_bar.setProperty("currentIndex", 0)
+    app.processEvents()
+    assert page.property("devicePageActive")
+    controller.startDeviceMicTest()
+    assert controller.deviceMicTestRunning
+    assert device_mic_test.pending(root_path, key, 0) is not None
+    leave()
+    app.processEvents()
+    assert not page.property("devicePageActive")
+    assert not controller.deviceMicTestRunning
+    assert device_mic_test.pending(root_path, key, 0) is None
+    with mock.patch.object(controller, "refreshDeviceBluetoothState") as refresh:
+        controller.bridgeConnectedChanged.emit()
+        refresh.assert_not_called()
+window.hide()
+controller.shutdownBackgroundTasks()
+m._shutdown_diagnostics_workers()
+'''
+        for style in ("Basic", "FluentWinUI3"):
+            with self.subTest(style=style), tempfile.TemporaryDirectory() as tmp:
+                env = dict(os.environ, LOCALAPPDATA=tmp, QT_QPA_PLATFORM="offscreen", RC003_DISABLE_LIVE_INPUT="1",
+                           QT_QUICK_CONTROLS_STYLE=style)
+                result = subprocess.run([sys.executable, "-B", "-c", script], env=env,
+                                        capture_output=True, text=True, timeout=60)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -29,9 +29,9 @@ def reply_caps(receiver, command):
 
 
 class RecordingTests(unittest.TestCase):
-    def open_toggle(self, limit=120):
+    def open_toggle(self, limit=120, *, physical=PHYSICAL):
         gate = Recording("toggle", limit)
-        gate.control(PHYSICAL, 1)
+        gate.control(physical, 1)
         gate.control(b"\x08", 1.01)
         gate.control(RELEASE, 1.1)
         command = gate.host_result(1, True, 1.2)[0]
@@ -81,10 +81,10 @@ class RecordingTests(unittest.TestCase):
         self.assertEqual([e.value for e in effects if e.kind == "device"], [b"\x0c\x00"])
 
     def test_second_physical_start_closes_before_its_button_notice(self):
-        gate = self.open_toggle()
-        effects = gate.control(bytes((4, 3, 2, 2)), 2)
+        gate = self.open_toggle(physical=bytes((4, 3, 2, 129)))
+        effects = gate.control(bytes((4, 3, 2, 130)), 2)
         self.assertEqual(gate.state, "stopping")
-        self.assertEqual([e.value for e in effects if e.kind == "device"], [b"\x0d\x02"])
+        self.assertEqual([e.value for e in effects if e.kind == "device"], [bytes((13, 130))])
         self.assertEqual(gate.control(b"\x08", 2.01), [])
         self.assertFalse(any(e.kind == "host_start" for e in effects))
 
@@ -112,13 +112,62 @@ class RecordingTests(unittest.TestCase):
     def test_extend_requires_fresh_audio_and_valid_attempt(self):
         gate = self.open_toggle()
         self.assertEqual(gate.tick(22), [])
-        gate.audio(bytes(20), 22.1)
-        command = gate.tick(22.2)[0]
+        gate.audio(b"", 22)
+        self.assertEqual(gate.tick(22), [])
+        gate.audio(bytes(20), 22.125)
+        self.assertEqual(gate.tick(24.125), [])
+        gate.audio(bytes(20), 24.25)
+        command = gate.tick(24.25)[0]
         self.assertEqual(command.value, b"\x0e\x00")
         self.assertTrue(gate.command_valid(command))
-        gate.finish(23)
+        self.assertEqual(gate.tick(24.25), [])
+        gate.finish(25)
         self.assertFalse(gate.command_valid(command))
         self.assertFalse(gate.command_valid(Effect("device", 0, b"\x0d\x00")))
+
+    def test_continuous_audio_on_same_clock_tick_renews_in_both_modes(self):
+        ticks_per_second = 64  # Windows can report one time for delivery and polling.
+        for codec in (1, 2):
+            for mode in ("hold", "toggle"):
+                with self.subTest(codec=codec, mode=mode):
+                    gate = Recording(mode, 120, codec=codec)
+                    gate.control(bytes((4, 3, codec, 2)), 100)
+                    if mode == "toggle":
+                        gate.control(RELEASE, 100.125)
+                        command = gate.host_result(1, True, 100.25)[0]
+                        self.assertTrue(gate.command_submitted(command))
+                        software_reason = 1 if codec == 1 else 0
+                        gate.control(bytes((4, software_reason, codec, 0)), 100.5)
+                    else:
+                        gate.host_result(1, True, 100.5)
+                    self.assertEqual(gate.state, "recording")
+
+                    renewals = []
+                    stream = 0 if mode == "toggle" else 2
+                    for tick in range(1, 120 * ticks_per_second):
+                        now = gate.started + tick / ticks_per_second
+                        gate.audio(bytes(128), now)
+                        for effect in gate.tick(now):
+                            self.assertEqual((effect.kind, effect.value), ("device", bytes((14, stream))))
+                            self.assertTrue(gate.command_submitted(effect))
+                            renewals.append(now)
+                    self.assertEqual(renewals, [120, 140, 160, 180, 200, 220])
+
+                    deadline = gate.started + 120
+                    gate.audio(bytes(128), deadline)
+                    effects = gate.tick(deadline)
+                    if mode == "toggle":
+                        self.assertEqual([e.value for e in effects if e.kind == "host_stop"], ["time_limit"])
+                        self.assertEqual([e.value for e in effects if e.kind == "device"], [b"\x0d\x00"])
+                        self.assertEqual(gate.tick(deadline), [])
+                        gate.control(STOP, deadline)
+                    else:
+                        self.assertEqual(effects, [])
+                        self.assertEqual(gate.state, "recording")
+                        gate.control(RELEASE, deadline)
+                        self.assertEqual(gate.reason, "released")
+                    gate.host_stopped(1, True, deadline + .5)
+                    self.assertEqual(gate.state, "idle")
 
     def test_hold_release_never_opens_software_stream(self):
         gate = Recording()
@@ -130,6 +179,25 @@ class RecordingTests(unittest.TestCase):
         self.assertFalse(any(e.kind == "device" for e in effects))
         gate.host_stopped(1, True, 2.4)
         self.assertEqual(gate.state, "idle")
+
+    def test_classic_hold_stream_can_cross_the_old_limit_and_reuse_low_numbers(self):
+        gate = Recording()
+        for attempt, stream in enumerate((128, 129, 133, 254, 1), 1):
+            now = attempt * 30
+            with self.subTest(stream=stream):
+                effects = gate.control(bytes((4, 3, 2, stream)), now)
+                self.assertTrue(any(e.kind == "host_start" for e in effects))
+                gate.host_result(attempt, True, now + .1)
+                self.assertEqual(gate.state, "recording")
+                self.assertTrue(gate.audio(bytes(128), now + 21))
+                extend = gate.tick(now + 21.1)[0]
+                self.assertEqual(extend.value, bytes((14, stream)))
+                gate.control(RELEASE, now + 22)
+                gate.host_stopped(attempt, True, now + 22.4)
+                self.assertEqual(gate.state, "idle")
+        for reserved in (0, 255):
+            self.assertEqual(gate.control(bytes((4, 3, 2, reserved)), 180), [])
+            self.assertEqual(gate.control_result, "unsupported_voice_stream")
 
     def test_failure_cannot_restart_before_host_release(self):
         gate = Recording()
@@ -240,6 +308,25 @@ class HostTests(unittest.TestCase):
             self.addCleanup(patcher.stop)
         self.host.client = mock.Mock()
 
+    def test_release_failures_do_not_fill_the_receiver_queue_or_hide_final_release(self):
+        from ovb_rc003.chromecast_client import Client
+
+        client = Client("a" * 64, mode="run", on_edge=mock.Mock())
+        self.host.client = client
+        self.host.attempt = 1
+        for _ in range(40):
+            self.host.reply("release_failed")
+        self.host.reply("released")
+        self.host.attempt = 2
+        self.host.reply("release_failed")
+        self.assertFalse(client.cancel.is_set())
+        self.assertEqual(
+            [client._voice_commands.get_nowait()[1] for _ in range(3)],
+            [{"attempt": 1, "result": "release_failed"}, {"attempt": 1, "result": "released"},
+             {"attempt": 2, "result": "release_failed"}],
+        )
+        self.assertTrue(client._voice_commands.empty())
+
     def test_empty_or_invalid_hold_shortcut_does_not_send_the_legacy_right_alt(self):
         from ovb_rc003 import config, hotkey
         from ovb_rc003.app import RC003App, _runtime_voice_hotkey_text
@@ -296,6 +383,46 @@ class HostTests(unittest.TestCase):
         unblock.set()
         self.assertTrue(self.host._stop_host())
         self.assertEqual(output, expected + [7] * 16000 + [8, 9, 10])
+
+    def test_late_valid_confirmation_keeps_the_full_start_and_normal_release_drains_it(self):
+        from ovb_rc003.voice_audio_session import VoiceAudioSession
+
+        unblock = threading.Event()
+        output = []
+        writer = PlaybackWriteWorker(
+            lambda samples: (unblock.wait(3), output.extend(samples)), lambda error: None)
+        writer.start()
+        self.addCleanup(writer.stop)
+        self.addCleanup(unblock.set)
+        self.host._start_host(1)
+        self.owner._voice_audio.writer = writer
+
+        def flush(reason, *, timeout=5):
+            self.assertEqual(reason, "Chromecast voice end")
+            self.assertGreater(timeout, 8)
+            self.assertLessEqual(timeout, 10)
+            unblock.set()
+            return VoiceAudioSession.flush(self.owner._voice_audio, reason, timeout=timeout)
+
+        self.owner._voice_audio.flush.side_effect = flush
+        expected = [index % 32768 for index in range(140800)]
+        self.host.decoder = mock.Mock()
+        self.host.decoder.handle_audio.side_effect = (expected[i:i + 160] for i in range(0, len(expected), 160))
+        for _ in range(len(expected) // 160):
+            self.host._handle({"event": "audio", "attempt": 1, "data": "00"})
+        self.assertEqual(self.host.pending_samples, len(expected))
+        self.assertEqual(writer.pending_count, 0)
+        self.host.client.voice_host.assert_not_called()
+
+        self.host.start_at -= 8.7
+        self.owner._voice_shortcut.runtime_mic_confirmed = True
+        self.host._poll_host()
+        self.host.client.voice_host.assert_called_once_with(1, "ready")
+        for _ in range(100):
+            self.host._output([7] * 160)
+        self.assertIsNone(writer.failure)
+        self.assertTrue(self.host._stop_host(received_at=time.monotonic()))
+        self.assertEqual(output, expected + [7] * 16000)
 
     def test_failed_writer_is_retired_and_next_attempt_can_open_fresh_output(self):
         failed = threading.Event()
@@ -900,6 +1027,45 @@ class VoiceChannelTests(unittest.TestCase):
 
 
 class WorkerVoiceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_caps_timeout_only_reopens_released_resources_once(self):
+        from ovb_rc003.chromecast_voice_receiver import VoiceReceiver
+
+        for failure, cleared, expected in ((TimeoutError, True, True), (TimeoutError, False, False),
+                                           (ValueError, True, False)):
+            with self.subTest(failure=failure, cleared=cleared), mock.patch(
+                "ovb_rc003.chromecast_voice_receiver.config.load_config", return_value={}
+            ):
+                device = SimpleNamespace(open_voice=mock.AsyncMock(), close_voice=mock.AsyncMock(),
+                                         voice_retryable=False, can_retry_voice_reopen=mock.Mock(return_value=cleared))
+                receiver = VoiceReceiver(device, mock.Mock(), direct_notifications=True)
+                with mock.patch.object(receiver, "_negotiate", side_effect=failure):
+                    await receiver.open()
+                    device.close_voice.assert_awaited_once()
+                    receiver.note_activity(time.monotonic())
+                    self.assertEqual(receiver.retry_ready(), expected)
+                    if expected:
+                        await receiver.open()
+                        receiver.note_activity(time.monotonic())
+                        self.assertFalse(receiver.retry_ready())
+
+    async def test_classic_voice_negotiates_ten_byte_caps_from_9450(self):
+        from ovb_rc003.chromecast_voice import supported_capabilities
+        from ovb_rc003.chromecast_voice_receiver import VoiceReceiver
+
+        caps = bytes.fromhex("0b 01 00 02 03 00 a0 01 00 1a")
+        device = SimpleNamespace(open_voice=mock.AsyncMock(), write_voice=mock.AsyncMock(),
+                                 voice_attributes={0x3f: "control", 0x3c: "audio"})
+        with mock.patch("ovb_rc003.chromecast_voice_receiver.config.load_config", return_value={}):
+            receiver = VoiceReceiver(device, mock.Mock())
+        device.write_voice.side_effect = lambda _: receiver.notification(0x3f, caps, time.monotonic())
+        await receiver.open()
+        self.assertTrue(receiver.available)
+        self.assertEqual(receiver.capabilities, caps)
+        self.assertFalse(supported_capabilities(caps[:-2]))
+        self.assertFalse(supported_capabilities(caps + b"\x00"))
+        self.assertFalse(supported_capabilities(caps[:4] + b"\x01" + caps[5:]))
+        self.assertFalse(supported_capabilities(caps, codec=1))
+
     async def test_short_control_and_audio_are_explained_without_fabricating_a_start(self):
         from ovb_rc003.chromecast_voice_receiver import VoiceReceiver
         from ovb_rc003.chromecast_buttons import AttAssembler
@@ -1022,7 +1188,9 @@ class WorkerVoiceTests(unittest.IsolatedAsyncioTestCase):
         with mock.patch("ovb_rc003.chromecast_voice_receiver.config.load_config", return_value={}):
             receiver = VoiceReceiver(target, lambda *args: sent.append(args), detect_only=True)
         await receiver.open()
-        for value in (PHYSICAL, b"\x08", PHYSICAL, RELEASE, PHYSICAL, b"\x08", RELEASE):
+        extended = bytes((4, 3, 2, 129))
+        reserved = bytes((4, 3, 2, 255))
+        for value in (PHYSICAL, b"\x08", PHYSICAL, RELEASE, extended, RELEASE, reserved):
             receiver.notification(0x3f, value, time.monotonic())
         receiver.notification(0x3c, bytes(160), time.monotonic())
         receiver.host({"attempt": 1, "result": "ready"})
@@ -1181,6 +1349,18 @@ def check(expected_mode, expected_limit=1):
     assert saved['remote_recording_mode'] == ('toggle' if expected_mode else 'hold')
     assert saved['remote_recording_limit_seconds'] == (60, 120, 180, 300, 600)[expected_limit]
 check(1)
+from ovb_rc003 import bridge_runtime_status as runtime
+record = item('recordVoiceHotkeyButton')
+for state in ('receiving_audio', 'finishing', 'success'):
+    controller._set_bridge_input_states(runtime.BridgeRuntimeStatus(
+        schema=runtime.SCHEMA_VERSION, state=runtime.BridgeConnectionState.CONNECTED,
+        pid=os.getpid(), updated_at=time.time(), voice_runtime_state=state,
+        voice_runtime_provider='doubao_ime',
+    ))
+    app.processEvents()
+    assert bool(mode.property('enabled')) == (state == 'success'), state
+    assert bool(limit.property('enabled')) == (state == 'success'), state
+    assert bool(record.property('enabled')) == (state == 'success'), state
 # A shortcut read must disable both selectors, including an already-open popup.
 js('modeProbe.popup.open()')
 controller._set_voice_hotkey_busy(True)

@@ -6,7 +6,7 @@ Label {
 
     property var tokens
     property string glyph: ""
-    property real glyphSize: 16
+    property real glyphSize: tokens.iconSize
     readonly property string iconFontFamily:
         Qt.fontFamilies().indexOf("Segoe Fluent Icons") >= 0
             ? "Segoe Fluent Icons"

@@ -54,9 +54,9 @@ ApplicationWindow {
     property bool pendingExitPrompt: false
     property bool pendingExitAutoSave: false
     property bool applicationExitInProgress: false
-    property bool portableHidSetupPromptAttempted: false
 
     function restoreWindow() {
+        SettingsController.cancelPendingWindowHide()
         window.showNormal()
         window.raise()
         window.requestActivate()
@@ -78,7 +78,9 @@ ApplicationWindow {
             return devicePage
         if (tabBar.currentIndex === 1)
             return buttonsPage()
-        return voicePage()
+        if (tabBar.currentIndex === 2)
+            return voicePage()
+        return supportPageLoader.item
     }
 
     function currentPageFirstFocusItem() {
@@ -113,7 +115,7 @@ ApplicationWindow {
     }
 
     function requestPage(index) {
-        if (index < 0 || index > 2 || index === tabBar.currentIndex
+        if (index < 0 || index >= pageStack.count || index === tabBar.currentIndex
                 || SettingsController.settingsSaveBusy
                 || unsavedExitDialog.exitCommitInProgress
                 || window.applicationExitInProgress)
@@ -757,11 +759,6 @@ ApplicationWindow {
             initialDiagnosticsStarted = true
             DiagnosticsController.startInitialDiagnostics()
         }
-        if (!portableHidSetupPromptAttempted && window.visible) {
-            portableHidSetupPromptAttempted = true
-            if (SettingsController.claimPortableHidSetupPrompt())
-                window.openHidHelperSetupPrompt()
-        }
     }
     color: tokens.windowFrame
     font.family: tokens.fontFamily
@@ -900,8 +897,20 @@ ApplicationWindow {
                     checked: tabBar.currentIndex === 2
                     onPressed: window.requestPage(2)
                     Accessible.name: text
-                    KeyNavigation.tab: window.currentPageFirstFocusItem()
+                    KeyNavigation.tab: supportTabButton
                     KeyNavigation.backtab: mappingTabButton
+                }
+                NavButton {
+                    id: supportTabButton
+                    objectName: "supportTabButton"
+                    tokens: window.tokens
+                    text: qsTr("支持")
+                    glyph: "\uE8BD"
+                    checked: tabBar.currentIndex === 3
+                    onPressed: window.requestPage(3)
+                    Accessible.name: text
+                    KeyNavigation.tab: window.currentPageFirstFocusItem()
+                    KeyNavigation.backtab: voiceTabButton
                 }
             }
 
@@ -947,9 +956,11 @@ ApplicationWindow {
                 DevicePage {
                     id: devicePage
                     tokens: window.tokens
-                    backTabTarget: voiceTabButton
+                    settingsWindowVisible: window.visible && window.visibility !== Window.Minimized
+                    backTabTarget: supportTabButton
                     tabTarget: deviceTabButton
                     onOpenButtonsRequested: window.requestPage(1)
+                    onOpenVoiceRequested: window.requestPage(2)
                     onEnableHidHelperRequested: window.openHidHelperSetupPrompt()
                     onRemoveHidHelperRequested: window.openHidHelperRemovalPrompt()
                 }
@@ -959,9 +970,8 @@ ApplicationWindow {
                     active: tabBar.currentIndex === 1 || status === Loader.Ready
                     sourceComponent: Component {
                         ButtonsPage {
-                            enabled: !SettingsController.configurationReadOnly
                             tokens: window.tokens
-                            backTabTarget: voiceTabButton
+                            backTabTarget: supportTabButton
                             tabTarget: deviceTabButton
                         }
                     }
@@ -974,10 +984,21 @@ ApplicationWindow {
                         VoicePage {
                             enabled: !SettingsController.configurationReadOnly
                             tokens: window.tokens
-                            backTabTarget: voiceTabButton
+                            backTabTarget: supportTabButton
                             tabTarget: deviceTabButton
                             onOpenDeviceRequested: window.requestPage(0)
                             onOpenButtonsRequested: window.requestPage(1)
+                        }
+                    }
+                }
+                Loader {
+                    id: supportPageLoader
+                    active: tabBar.currentIndex === 3 || status === Loader.Ready
+                    sourceComponent: Component {
+                        SupportPage {
+                            tokens: window.tokens
+                            backTabTarget: supportTabButton
+                            tabTarget: deviceTabButton
                         }
                     }
                 }
@@ -986,18 +1007,14 @@ ApplicationWindow {
             Rectangle {
                 id: globalStatusBar
                 objectName: "globalStatusBar"
-                readonly property bool feedbackBelongsToCurrentPage:
-                    SettingsController.feedbackPageIndex === tabBar.currentIndex
-                readonly property bool hasError:
-                    feedbackBelongsToCurrentPage
-                    && SettingsController.errorMessage.length > 0
+                readonly property bool hasError: SettingsController.currentPageErrorMessage.length > 0
                 readonly property bool hasDirtySettings:
                     tabBar.currentIndex === 1 && SettingsController.mappingDirty
-                readonly property bool hasMessage:
-                    feedbackBelongsToCurrentPage
-                    && SettingsController.statusMessage.length > 0
+                readonly property bool hasMessage: SettingsController.currentPageStatusMessage.length > 0
+                readonly property bool hasKeyTestMessage:
+                    tabBar.currentIndex === 1 && SettingsController.keyDetectionText.length > 0
                 readonly property bool hasStatus:
-                    hasError || hasDirtySettings || hasMessage
+                    hasError || hasDirtySettings || hasMessage || hasKeyTestMessage
                 Layout.fillWidth: true
                 Layout.minimumHeight: tokens.statusBarMinHeight
                 Layout.preferredHeight: tokens.statusBarMinHeight
@@ -1018,20 +1035,22 @@ ApplicationWindow {
                         kind: noteKind
                         Layout.fillWidth: true
                         Layout.fillHeight: true
-                        text: globalStatusBar.hasError
-                            ? SettingsController.errorMessage
-                            : globalStatusBar.hasDirtySettings
-                                ? (globalStatusBar.hasMessage
-                                    ? SettingsController.statusMessage
-                                    : qsTr("按键映射正在等待自动保存。"))
-                                : globalStatusBar.hasMessage
-                                    ? SettingsController.statusMessage
-                                    : qsTr("请按页面提示处理黄色或红色状态。")
+                        text: {
+                            if (globalStatusBar.hasError)
+                                return SettingsController.currentPageErrorMessage
+                            if (globalStatusBar.hasMessage)
+                                return SettingsController.currentPageStatusMessage
+                            if (globalStatusBar.hasDirtySettings)
+                                return qsTr("按键映射正在等待自动保存。")
+                            if (tabBar.currentIndex === 1)
+                                return SettingsController.keyDetectionText
+                            return tabBar.currentIndex === 3 ? "" : qsTr("请按页面提示处理黄色或红色状态。")
+                        }
                         color: globalStatusBar.hasError
                             ? tokens.errorColor
                             : globalStatusBar.hasDirtySettings
                                 ? tokens.voiceAccent
-                                : globalStatusBar.hasMessage
+                                : globalStatusBar.hasMessage || globalStatusBar.hasKeyTestMessage
                                     ? tokens.textSecondary : tokens.disabledText
                         verticalAlignment: Text.AlignVCenter
                         elide: Text.ElideRight

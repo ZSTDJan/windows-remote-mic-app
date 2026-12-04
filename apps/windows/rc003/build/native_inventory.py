@@ -15,6 +15,34 @@ NAVIGATION_MODULES = (
 LEGACY_MODULES = (
     "ovb_rc003.hid_elevation_windows", "ovb_rc003.hid_helper_consumers",
 )
+# These sources are retained for historical fixtures. They are outside both
+# shipped executable dependency graphs, even if installed in the build venv.
+RETIRED_INPUT_MODULES = (
+    "frida", "_frida",
+    "ovb_rc003.chromecast_attach_diagnostics_windows",
+    "ovb_rc003.chromecast_doubao_handsfree",
+    "ovb_rc003.chromecast_gadget_windows",
+    "ovb_rc003.chromecast_hid_tap_windows",
+    "ovb_rc003.doubao_rpc",
+    "ovb_rc003.frida_compat",
+    "ovb_rc003.frida_hid_tap_injector",
+    "ovb_rc003.frida_hid_tap_runtime",
+    "ovb_rc003.hid_host_reload_windows",
+    "ovb_rc003.hid_source_injector",
+)
+
+
+def is_retired_runtime_entry(entry: str) -> bool:
+    parts = entry.replace("\\", "/").lower().split("/")
+    if any(part in ("frida", "frida_assets") or part.startswith(("_frida.", "frida-"))
+           for part in parts):
+        return True
+    dotted = ".".join(parts)
+    return any(dotted == module or dotted.startswith(module + ".")
+               or ("." + module + ".") in dotted or dotted.endswith("." + module)
+               for module in RETIRED_INPUT_MODULES)
+
+
 # CPython's -m loader needs a Python code object. Keep only this generated
 # bootstrap as Python; the complete original entrypoint is compiled.
 MAIN_BOOTSTRAP = """import sys

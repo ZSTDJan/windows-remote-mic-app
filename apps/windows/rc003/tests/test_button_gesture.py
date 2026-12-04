@@ -324,6 +324,23 @@ class ButtonGestureDispatcherTests(unittest.TestCase):
         self.dispatcher.release("ok")
         self.assertEqual(self.triggers, [("ok", ButtonTrigger.LONG_PRESS)])
 
+    def test_late_sustained_timer_does_not_turn_a_long_press_into_a_click(self):
+        dispatcher = ButtonGestureDispatcher(
+            is_action_configured=lambda button, trigger: trigger != ButtonTrigger.DOUBLE_CLICK,
+            is_repeatable=lambda button: False,
+            is_sustained=lambda button: True,
+            on_trigger=lambda button, trigger: self.triggers.append((button, trigger)),
+            timer_factory=lambda delay, callback: self._new_timer(callback),
+        )
+        dispatcher.press("ok")
+        timed_out = self.timers[0].callback
+        dispatcher.release("ok", physical_hold_seconds=dispatcher.LONG_PRESS_SECONDS + 0.1)
+        timed_out()
+        self.assertEqual(self.triggers, [])
+        dispatcher.press("ok")
+        dispatcher.release("ok", physical_hold_seconds=0.1)
+        self.assertEqual(self.triggers, [("ok", ButtonTrigger.SINGLE_CLICK)])
+
     def test_cancelled_double_click_timer_cannot_fire_after_reset(self):
         self.dispatcher.press("ok")
         self.dispatcher.release("ok")

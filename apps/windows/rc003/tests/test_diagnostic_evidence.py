@@ -1,7 +1,5 @@
 """Diagnostic failures and isolated host evidence; no real device/input changes."""
-import importlib.util
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -12,6 +10,7 @@ from unittest import mock
 from ovb_rc003 import diagnostic_trace as diagnostics, win32_input
 from ovb_rc003.frida_compat import RC003HidReportTap
 from ovb_rc003.frida_hid_tap_runtime import GADGET_SCRIPT, GADGET_SCRIPT_BUILD_ID
+from tests.fakes.legacy_attach import requires_legacy_attach
 
 
 class IncidentTests(unittest.TestCase):
@@ -220,7 +219,7 @@ rpc.exports.nativeregistry = function () {
 """
 
 
-@unittest.skipUnless(os.name == "nt" and importlib.util.find_spec("frida"), "Windows Frida required")
+@requires_legacy_attach
 class NativeEvidenceTests(unittest.TestCase):
     def test_opt_in_scope_privacy_and_native_query(self):
         import frida

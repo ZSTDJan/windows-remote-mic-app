@@ -25,11 +25,7 @@ class SemanticApplicationActionTests(unittest.TestCase):
             )
             start_menu.mkdir(parents=True)
             (start_menu / "企业微信.lnk").write_bytes(b"shortcut")
-            with mock.patch.dict(
-                os.environ,
-                {"APPDATA": tmp, "PROGRAMDATA": tmp2},
-                clear=False,
-            ):
+            with mock.patch.object(os, "environ", {"APPDATA": tmp, "PROGRAMDATA": tmp2}):
                 shortcuts = list(
                     action_executor._start_menu_shortcuts(
                         ("微信", "WeChat")
@@ -44,7 +40,7 @@ class SemanticApplicationActionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "Microsoft" / "Windows" / "Start Menu" / "Programs"
             root.mkdir(parents=True)
-            with mock.patch.dict(os.environ, {"APPDATA": tmp, "PROGRAMDATA": ""}), \
+            with mock.patch.object(os, "environ", {"APPDATA": tmp, "PROGRAMDATA": ""}), \
                  mock.patch.object(action_executor, "_candidate_paths", return_value=[]), \
                  mock.patch.object(action_executor, "_packaged_desktop_command", return_value=None):
                 for kind, aliases in action_executor._APPLICATION_SHORTCUT_NAMES.items():
@@ -82,7 +78,7 @@ class SemanticApplicationActionTests(unittest.TestCase):
             original_cwd = Path.cwd()
             try:
                 os.chdir(working_directory)
-                with mock.patch.dict(os.environ, {}, clear=True):
+                with mock.patch.object(os, "environ", {}):
                     shortcuts = list(
                         action_executor._start_menu_shortcuts(("Codex",))
                     )
@@ -106,8 +102,8 @@ class SemanticApplicationActionTests(unittest.TestCase):
 
     def test_desktop_agent_actions_do_not_launch_command_line_agents(self):
         for kind, cli_path in (
-            (key_mapping.ActionKind.OPEN_CODEX, Path("C:/Users/Test/AppData/Local/OpenAI/Codex/bin/build/codex.exe")),
-            (key_mapping.ActionKind.OPEN_CLAUDE, Path("C:/Users/Test/.local/bin/claude.exe")),
+            (key_mapping.ActionKind.OPEN_CODEX, Path("X:/profile/AppData/Local/OpenAI/Codex/bin/build/codex.exe")),
+            (key_mapping.ActionKind.OPEN_CLAUDE, Path("X:/profile/.local/bin/claude.exe")),
         ):
             with self.subTest(kind=kind), mock.patch.object(
                 action_executor, "_candidate_paths", return_value=[cli_path]
@@ -131,8 +127,11 @@ class SemanticApplicationActionTests(unittest.TestCase):
         self.assertEqual(command[1], "shell:AppsFolder\\Claude_example!Claude")
 
     def test_cmux_launch_uses_a_visible_console(self):
-        with mock.patch.object(action_executor.subprocess, "Popen") as popen, \
-             mock.patch.object(action_executor.subprocess, "CREATE_NEW_CONSOLE", 0x10, create=True):
+        with (
+            mock.patch.object(action_executor.shell_targets, "open_through_desktop_shell", return_value=False),
+            mock.patch.object(action_executor.subprocess, "Popen") as popen,
+            mock.patch.object(action_executor.subprocess, "CREATE_NEW_CONSOLE", 0x10, create=True),
+        ):
             action_executor._launch_cmux_command(("C:/Apps/cmux.exe",))
         popen.assert_called_once()
         self.assertEqual(popen.call_args.args[0], ["C:/Apps/cmux.exe"])

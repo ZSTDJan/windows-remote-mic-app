@@ -1,5 +1,97 @@
 #requires -Version 5.1
 
+function Get-RC003KeyboardArchive {
+    param(
+        [Parameter(Mandatory = $true)][string]$CacheDirectory,
+        [Parameter(Mandatory = $true)][uri]$Url,
+        [Parameter(Mandatory = $true)][string]$Algorithm,
+        [Parameter(Mandatory = $true)][string]$Digest
+    )
+
+    $null = [IO.Directory]::CreateDirectory($CacheDirectory)
+    $path = Join-Path $CacheDirectory ([IO.Path]::GetFileName($Url.AbsolutePath))
+    if (-not [IO.File]::Exists($path)) {
+        $download = "$path.$([guid]::NewGuid().ToString('N')).download"
+        try {
+            & curl.exe --fail --location --silent --show-error --retry 3 --connect-timeout 20 --max-time 300 --output $download $Url.AbsoluteUri
+            if ($LASTEXITCODE -ne 0) { throw "Could not download $Url" }
+            if ((Get-FileHash -LiteralPath $download -Algorithm $Algorithm).Hash -ne $Digest) {
+                throw "Downloaded archive failed $Algorithm verification: $Url"
+            }
+            try {
+                [IO.File]::Move($download, $path)
+            } catch [IO.IOException] {
+                if (-not [IO.File]::Exists($path)) { throw }
+            }
+        } finally {
+            [IO.File]::Delete($download)
+        }
+    }
+    if ((Get-FileHash -LiteralPath $path -Algorithm $Algorithm).Hash -ne $Digest) {
+        throw "Cached archive failed $Algorithm verification: $path"
+    }
+    return $path
+}
+
+function Copy-RC003PortableKeyboardRuntime {
+    param(
+        [Parameter(Mandatory = $true)][string]$RC003Root,
+        [Parameter(Mandatory = $true)][string]$RuntimeDirectory
+    )
+
+    $cache = Join-Path $RC003Root "build\third_party"
+    $sdk = Get-RC003KeyboardArchive -CacheDirectory $cache -Algorithm SHA256 `
+        -Url "https://github.com/hifihedgehog/HIDMaestro/releases/download/v2.3.0/HIDMaestro-v2.3.0.zip" `
+        -Digest "FDDB61B76D076AA2CF508A46C1E30E23AA75B4AE622D52B15E7259959FD12295"
+    $runtime = Get-RC003KeyboardArchive -CacheDirectory $cache -Algorithm SHA512 `
+        -Url "https://builds.dotnet.microsoft.com/dotnet/Runtime/10.0.14/dotnet-runtime-10.0.14-win-x64.zip" `
+        -Digest "A176095F1DB69B42C81ACC60940744078D6BF2D2AC643E418342AA9C81889F4BD13E42F4621B131F9E77E4BC781AD46E375956219DF9A4F979031D2A5A8D93CD"
+
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # The caller owns this fresh staging tree and discards it on failure.
+    $target = Join-Path $RuntimeDirectory "keyboard-runtime"
+    $null = New-Item -ItemType Directory -Path $target -ErrorAction Stop
+    $archive = [IO.Compression.ZipFile]::OpenRead($sdk)
+    try {
+        foreach ($name in @("HIDMaestro.Core.dll", "LICENSE", "THIRD-PARTY-NOTICES.txt")) {
+            $entry = $archive.GetEntry($name)
+            if ($null -eq $entry) { throw "Keyboard SDK is missing $name" }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $target $name))
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    [IO.Compression.ZipFile]::ExtractToDirectory($runtime, (Join-Path $target "dotnet"))
+    Build-RC003VoiceKeyboard -Target $target
+}
+
+function Build-RC003VoiceKeyboard {
+    param([Parameter(Mandatory = $true)][string]$Target)
+    $hostExe = (Get-Command dotnet.exe -CommandType Application -ErrorAction Stop).Source
+    $compilers = @(Get-ChildItem -Path (Join-Path (Split-Path $hostExe) "sdk\*\Roslyn\bincore\csc.dll") |
+        Sort-Object { [version](($_.Directory.Parent.Parent.Name -split '-')[0]) } -Descending)
+    if (!$compilers.Count) { throw "A .NET SDK is required to build VoiceKeyboard.dll" }
+    $framework = Get-Item -LiteralPath (Join-Path $Target "dotnet\shared\Microsoft.NETCore.App\10.0.14")
+    $response = [IO.Path]::GetTempFileName()
+    try {
+        $references = foreach ($name in @("System.Private.CoreLib", "System.Runtime", "System.Console",
+            "System.Threading", "System.Threading.Tasks", "System.Runtime.InteropServices", "System.Memory",
+            "System.Collections", "System.Linq")) {
+            '/reference:"' + (Join-Path $framework.FullName ($name + ".dll")) + '"'
+        }
+        [IO.File]::WriteAllLines($response, [string[]]$references, [Text.Encoding]::UTF8)
+        $source = Join-Path $PSScriptRoot "keyboard\VoiceKeyboard.cs"
+        & $hostExe $compilers[0].FullName /nologo /noconfig /nostdlib+ /deterministic+ /optimize+ /target:exe `
+            ("@" + $response) ("/reference:" + (Join-Path $Target "HIDMaestro.Core.dll")) `
+            ("/out:" + (Join-Path $Target "VoiceKeyboard.dll")) $source
+        if ($LASTEXITCODE) { throw "VoiceKeyboard.dll compilation failed" }
+        $config = '{"runtimeOptions":{"tfm":"net10.0","framework":{"name":"Microsoft.NETCore.App","version":"10.0.14"}}}'
+        [IO.File]::WriteAllText((Join-Path $Target "VoiceKeyboard.runtimeconfig.json"), $config)
+    } finally {
+        [IO.File]::Delete($response)
+    }
+}
+
 function Copy-RC003PortableReportLauncher {
     param(
         [Parameter(Mandatory = $true)][string]$RC003Root,

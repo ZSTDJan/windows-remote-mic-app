@@ -24,6 +24,22 @@ class PipeError(RuntimeError):
     pass
 
 
+class PipeFull(PipeError):
+    """The nonblocking message pipe accepted none of this write."""
+
+
+def write_optional(pipe, channel, kind, **fields):
+    # Only a successful zero-byte write proves this frame never reached the
+    # peer. This direction has one writer, so that sequence can be reused.
+    previous = channel.sequence
+    payload = channel.encode(kind, **fields)
+    try:
+        pipe.write(payload)
+    except PipeFull:
+        channel.sequence = previous
+        raise
+
+
 class SecurityAttributes(C.Structure):
     _fields_ = [("length", W.DWORD), ("descriptor", C.c_void_p), ("inherit", W.BOOL)]
 
@@ -264,7 +280,11 @@ class Pipe:
         if not isinstance(data, bytes) or not 0 < len(data) <= MAX_MESSAGE_BYTES:
             raise PipeError("pipe_frame_invalid")
         buffer, size = C.create_string_buffer(data), W.DWORD()
-        if not self.k.WriteFile(self.handle, buffer, len(data), C.byref(size), None) or size.value != len(data):
+        if not self.k.WriteFile(self.handle, buffer, len(data), C.byref(size), None):
+            raise PipeError("pipe_write_failed")
+        if size.value == 0:
+            raise PipeFull("pipe_write_failed")
+        if size.value != len(data):
             raise PipeError("pipe_write_failed")
 
     def close(self):

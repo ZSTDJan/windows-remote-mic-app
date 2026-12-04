@@ -1,14 +1,16 @@
+import asyncio
 import json
 from pathlib import Path, PureWindowsPath
 import stat
 import tempfile
 import threading
+from types import SimpleNamespace
 import types
 import unittest
 from unittest import mock
 import zipfile
 
-from ovb_rc003 import __version__, log_export
+from ovb_rc003 import __version__, audio_output, log_export
 
 
 class LogExportTests(unittest.TestCase):
@@ -24,6 +26,70 @@ class LogExportTests(unittest.TestCase):
         path = self.logs / name
         path.write_bytes(content)
         return path
+
+    def test_export_reports_each_vb_cable_endpoint_without_detailed_logs(self):
+        self.write_log()
+        cable_input = SimpleNamespace(name="CABLE Input (VB-Audio Virtual Cable)", is_enabled=True)
+        cable_output = SimpleNamespace(name="CABLE Output (VB-Audio Virtual Cable)", is_enabled=True)
+        disabled_input = SimpleNamespace(name=cable_input.name, is_enabled=False)
+        unrelated = SimpleNamespace(name="CABLE Input Splitter Pro", is_enabled=True)
+        for playback, recording, input_state, output_state in (
+            ([cable_input], [cable_output], "detected", "detected"),
+            ([cable_input], [], "detected", "missing"),
+            ([unrelated], [cable_output], "missing", "detected"),
+            ([unrelated], [], "missing", "missing"),
+            ([disabled_input], [cable_output], "disabled", "detected"),
+            ([disabled_input, cable_input], [cable_output], "detected", "detected"),
+            (OSError("private dependency detail"), [cable_output], "check_failed", "detected"),
+            ([cable_input], RuntimeError("private dependency detail"), "detected", "check_failed"),
+        ):
+            enumerate_endpoints = mock.AsyncMock(side_effect=(playback, recording))
+            winrt = SimpleNamespace(
+                DeviceInformation=SimpleNamespace(find_all_async_aqs_filter=enumerate_endpoints),
+            )
+            with self.subTest(input=input_state, output=output_state), mock.patch.dict(
+                "sys.modules", {"winrt.windows.devices.enumeration": winrt}
+            ):
+                result = log_export.export_logs(self.destination, root=self.root)
+                self.assertEqual(result.outcome, "exported")
+                self.assertFalse(result.incomplete)
+                self.assertEqual(enumerate_endpoints.await_args_list, [
+                    mock.call('System.Devices.InterfaceClassGuid:="{e6327cad-dcec-4949-ae8a-991e976a79d2}"'),
+                    mock.call('System.Devices.InterfaceClassGuid:="{2eef81be-33fa-4800-9670-1cd474972c3f}"'),
+                ])
+                with zipfile.ZipFile(self.destination) as archive:
+                    self.assertIsNone(archive.testzip())
+                    self.assertEqual(set(archive.namelist()), {"app.log", "export-info.json"})
+                    content = archive.read("export-info.json")
+                self.assertEqual(json.loads(content)["vb_cable_endpoints"], {
+                    "CABLE Input": input_state, "CABLE Output": output_state,
+                })
+                self.assertNotIn(b"private dependency detail", content)
+                self.assertNotIn(b"Splitter Pro", content)
+
+    def test_vb_cable_timeout_keeps_the_other_endpoint_in_the_receiver_zip(self):
+        async def enumerate_endpoints(selector):
+            if audio_output._AUDIO_CAPTURE_INTERFACE in selector:
+                await asyncio.sleep(10)
+            return [SimpleNamespace(name="CABLE Input", is_enabled=True)]
+
+        winrt = SimpleNamespace(
+            DeviceInformation=SimpleNamespace(find_all_async_aqs_filter=enumerate_endpoints),
+        )
+        with mock.patch.dict("sys.modules", {"winrt.windows.devices.enumeration": winrt}), mock.patch.object(
+            audio_output, "_VB_CABLE_ENUMERATION_TIMEOUT", 0.05
+        ):
+            result = log_export.export_logs(
+                self.destination, root=self.root, receiver_report={"outcome": "complete"},
+            )
+
+        self.assertEqual(result.outcome, "exported")
+        self.assertFalse(result.incomplete)
+        with zipfile.ZipFile(self.destination) as archive:
+            self.assertEqual(set(archive.namelist()), {"export-info.json", "receiver-startup-report.json"})
+            self.assertEqual(json.loads(archive.read("export-info.json"))["vb_cable_endpoints"], {
+                "CABLE Input": "detected", "CABLE Output": "check_failed",
+            })
 
     def test_actual_zip_includes_known_logs_and_backups_without_private_extras(self):
         names = ('app.log', 'app.log.1', 'app.log.2', 'app.log.3',
@@ -61,7 +127,7 @@ class LogExportTests(unittest.TestCase):
     def test_export_redacts_retained_logs_without_changing_the_originals(self):
         account = 'private_profile'
         address = ':'.join(['AB'] * 6)
-        path = rf"{PureWindowsPath("C:/Users")}\Someone Else's profile\capture.txt"
+        path = str(PureWindowsPath('C:/', 'Users', "Someone Else's profile", 'capture.txt'))
         original = f'{account} {address} secret@example.invalid {path}: Access denied\n'.encode()
         legacy = self.write_log('app.log.2', original)
         trace = json.dumps(dict(error=f'File "{path}": Access denied', code=5,

@@ -217,13 +217,17 @@ class HidButtonReceiver:
     def stop(self, now: float, reason="stopped"):
         if self.stopped:
             return []
+        edges = self.cancel_held(now)
+        self.ready = False
+        self.stopped = True
+        self.reason = reason
+        return edges
+
+    def cancel_held(self, now: float):
         now = max(self.last_time, _time(now))
         edges = ([ButtonEdge(self.entity, self.generation, now, self.button, "cancel")]
                  if self.button else [])
         self.button = None
-        self.ready = False
-        self.stopped = True
-        self.reason = reason
         return edges
 
 
@@ -292,7 +296,8 @@ class ButtonReceiver:
     Source time must be normalized to the same monotonic clock used at creation.
     """
     def __init__(self, entity: str, generation: str, radio: str, started: float, *,
-                 on_notification=None, on_diagnostic=None, observation=None):
+                 on_notification=None, on_diagnostic=None, observation=None, on_input_report=None,
+                 normalize_input_report=None, recover_in_place_report_sizes=()):
         if not all(remote_selection.valid_key(item) for item in (entity, generation, radio)):
             raise ReceiveError("invalid_identity")
         self.entity, self.generation, self.radio = entity, generation, radio
@@ -310,6 +315,9 @@ class ButtonReceiver:
         self.button = None
         self.reason = "awaiting_source"
         self.on_notification = on_notification
+        self.on_input_report = on_input_report
+        self.normalize_input_report = normalize_input_report
+        self._recover_in_place_report_sizes = recover_in_place_report_sizes
         self.on_diagnostic = on_diagnostic
         self.observation = observation
         self._input_loss_diagnostic_sent = False
@@ -320,6 +328,10 @@ class ButtonReceiver:
         self.using_hid = False
         self.stop_details = empty_stop_details()
         self._event_details = empty_stop_details()
+
+    @property
+    def probe_request(self):
+        return self._request
 
     @property
     def ready(self):
@@ -429,35 +441,64 @@ class ButtonReceiver:
                 for key in _CAPTURE_DETAIL_KEYS
                 if key in capture_details
             )
+        if kind == 2:
+            try:
+                event_handle = self._connection_event_handle(data)
+            except ReceiveError as error:
+                return edges + self.stop(received_at, str(error))
+            if event_handle is None or event_handle != self.handle:
+                # Controller housekeeping is independent of the selected input stream.
+                return edges
+        had_fragment = False
+        if kind in (3, 4) and isinstance(data, bytes) and len(data) >= 4:
+            handle = int.from_bytes(data[:2], "little") & 0xfff
+            had_fragment = (kind, handle) in self.assembler.fragments
+        header_only = False
+        if kind == 3 and isinstance(data, bytes) and len(data) == 11 and capture_details:
+            self._event_details.update(_acl_header_details(data))
+            self._event_details.update(_available_payload_details(data))
+            header_only = self._header_only_notification(had_fragment)
+            if header_only and self._recover_in_place_report_sizes:
+                if not self.ready:
+                    # This notification cannot participate in proof or adjust the input clock.
+                    if self.observation:
+                        self.observation.count("preproof_notify")
+                    return edges
+                if self._event_details["att_attribute"] != self.attribute:
+                    # Classic A/B voice uses an independent WinRT subscription.
+                    return edges
         if now < self.last_source_time or not 0 <= received_at - now <= _MAX_DELIVERY_SECONDS:
             return edges + self.stop(received_at, "stale_source_packet")
         self.last_source_time = now
         if kind == 2:
-            return edges + self._event(data, now)
+            return edges + self.stop(now, "connection_changed")
         if kind not in (3, 4):
             return edges
-        had_fragment = False
-        if isinstance(data, bytes) and len(data) >= 4:
-            flags = int.from_bytes(data[:2], "little")
-            had_fragment = (kind, flags & 0xFFF) in self.assembler.fragments
         try:
             packet = self.assembler.feed(kind, data, received_at)
         except ReceiveError as error:
             self._event_details.update(error.details)
             self._event_details.update(_available_payload_details(data))
-            if self._recoverable_input_loss(kind, data, capture_details, had_fragment):
-                self.assembler.clear()
+            if (header_only and self.ready and self._event_details["acl_handle"] == self.handle
+                    and self._event_details["att_attribute"] == self.attribute
+                    and self._event_details["att_missing_length"] in (self._recover_in_place_report_sizes or (8,))):
+                recover_in_place = bool(self._recover_in_place_report_sizes)
+                if not recover_in_place:
+                    self.assembler.clear()
                 if self.using_hid:
                     return edges
                 if self.button:
                     edges.append(self._edge("cancel", now))
                     self.button = None
+                notify = (not self._input_uncertain if recover_in_place
+                          else not self._input_loss_diagnostic_sent)
                 self._input_uncertain = True
-                self._input_loss_count += 1
-                if self._input_recovery_deadline is None:
-                    self._input_recovery_deadline = received_at + _INPUT_RECOVERY_SECONDS
-                self._input_loss_details = dict(self._event_details)
-                if not self._input_loss_diagnostic_sent and self.on_diagnostic is not None:
+                if not recover_in_place:
+                    self._input_loss_count += 1
+                    if self._input_recovery_deadline is None:
+                        self._input_recovery_deadline = received_at + _INPUT_RECOVERY_SECONDS
+                    self._input_loss_details = dict(self._event_details)
+                if notify and self.on_diagnostic is not None:
                     self._input_loss_diagnostic_sent = True
                     try:
                         self.on_diagnostic("input_payload_unavailable", dict(self._event_details))
@@ -484,14 +525,14 @@ class ButtonReceiver:
         elif kind == 3 and self.ready and self.handle == handle and len(att) >= 3:
             if att[0] in (0x1B, 0x1D):
                 attribute = int.from_bytes(att[1:3], "little")
-                if self.observation:
+                if self.observation and self.on_input_report is None:
                     self.observation.notification(attribute, att[3:], attribute == self.attribute)
                 if attribute == self.attribute:
                     if not self.using_hid:
                         edges += self._report(att[3:], now)
                 elif self.on_notification is not None:
                     self.on_notification(attribute, att[3:], now)
-                elif self.observation and attribute in (0x3c, 0x3f):
+                elif self.observation and self.on_input_report is None and attribute in (0x3c, 0x3f):
                     self.observation.count("no_handler")
                     if attribute == 0x3f:
                         self.observation.control(att[3:], now, "unavailable", "no_handler")
@@ -521,24 +562,24 @@ class ButtonReceiver:
             return edges
         return edges + self._report(value, now)
 
-    def _event(self, data, now):
+    @staticmethod
+    def _connection_event_handle(data):
         if not isinstance(data, bytes) or len(data) < 2 or len(data) != data[1] + 2:
-            return self.stop(now, "invalid_hci_event")
+            raise ReceiveError("invalid_hci_event")
         body = data[2:]
-        handle = None
         if data[0] == 5 and len(body) == 4 and body[0] == 0:
-            handle = int.from_bytes(body[1:3], "little")
-        elif data[0] == 0x3E and len(body) >= 4 and body[0] in (1, 10, 0x29) and body[1] == 0:
-            handle = int.from_bytes(body[2:4], "little")
-        if handle is not None and handle == self.handle:
-            return self.stop(now, "connection_changed")
-        return []
+            return int.from_bytes(body[1:3], "little")
+        if data[0] == 0x3E and len(body) >= 4 and body[0] in (1, 10, 0x29) and body[1] == 0:
+            return int.from_bytes(body[2:4], "little")
+        return None
 
     def _report(self, value, now):
         # Only the selected ordinary HID report contributes these bounded
         # shape fields. Never retain a raw packet or any voice notification.
         self._event_details.update(attribute=self.attribute, length=min(len(value), 65535),
                                    report_code=value[0] if value else -1, tail_nonzero=bool(any(value[1:])))
+        if self.normalize_input_report is not None:
+            value = self.normalize_input_report(value)
         if len(value) != 8 or any(value[1:]) or (value[0] and value[0] not in _KEYS):
             return self.stop(now, "unknown_key_report")
         if self._input_uncertain:
@@ -548,7 +589,11 @@ class ButtonReceiver:
             self._input_loss_count = 0
             self._input_recovery_deadline = None
             self._input_loss_details = None
+            if self._recover_in_place_report_sizes and self.on_input_report is not None:
+                self.on_input_report(value, now)
             return []
+        if self.on_input_report is not None:
+            self.on_input_report(value, now)
         button = _KEYS.get(value[0])
         if button == self.button:
             return []
@@ -560,35 +605,31 @@ class ButtonReceiver:
             edges.append(self._edge("down", now))
         return edges
 
-    def _recoverable_input_loss(self, kind, data, capture_details, had_fragment):
+    def _header_only_notification(self, had_fragment):
         """Recognize the observed BTHPORT header-only ordinary notification."""
 
         details = self._event_details
         return (
-            kind == 3
-            and self.ready
-            and not had_fragment
+            not had_fragment
             and details["acl_header_parsed"]
-            and details["acl_handle"] == self.handle
             and details["acl_boundary"] in (0, 2)
             and details["acl_handle_valid"]
             and details["acl_reserved_flags_clear"]
-            and details["acl_declared_length"] == 15
+            and details["acl_declared_length"] == 7 + details["att_missing_length"]
             and details["acl_actual_length"] == 7
             and details["l2cap_header_parsed"]
-            and details["l2cap_declared_length"] == 11
+            and details["l2cap_declared_length"] == 3 + details["att_missing_length"]
             and details["l2cap_cid"] == 4
             and details["att_header_parsed"]
             and details["att_opcode"] in (0x1B, 0x1D)
-            and details["att_attribute"] == self.attribute
-            and details["att_missing_length"] == 8
-            and isinstance(capture_details, dict)
+            and details["att_attribute"] > 0
+            and 0 < details["att_missing_length"] <= _MAX_L2CAP_BYTES - 3
             and details["capture_metadata_available"]
             and details["capture_layout"] == "bthport_402_tdh"
             and details["capture_event_id"] == 402
             and details["capture_event_version"] == 0
             and details["capture_user_data_length"] == 19
-            and details["capture_property_length"] == len(data) == 11
+            and details["capture_property_length"] == 11
             and details["capture_extracted_length"] == 11
             and details["capture_length_match"]
         )

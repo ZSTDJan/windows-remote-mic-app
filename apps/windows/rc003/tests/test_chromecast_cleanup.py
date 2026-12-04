@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from winrt.runtime._internals import wrap_async
+from ovb_rc003 import chromecast_classic_input as classic
 from ovb_rc003 import chromecast_cleanup as cleanup
 from ovb_rc003 import chromecast_client as clients
 from ovb_rc003 import chromecast_pipe_windows as pipes
@@ -159,9 +160,22 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         for c in voice.chars[1:]:
             c.write_client_characteristic_configuration_descriptor_async.assert_awaited_once()
 
+    async def test_voice_close_does_not_query_windows_link_status_after_release(self):
+        target, _ = self.device(pending=False)
+        evidence = []
+        target.cleanup_observer = evidence.append
+        with mock.patch.object(target, "_connection_status", side_effect=AssertionError("late status read")) as read:
+            await target.close_voice()
+        read.assert_not_called()
+        self.assertEqual(target.voice_queries[-1]["step"], "closed")
+        self.assertEqual(target.voice_queries[-1]["connected"], -1)
+        self.assertEqual(evidence[-1]["outcome"], "success")
+
     async def test_pending_voice_command_is_retained_on_close_timeout(self):
         op, task = self.native_task()
         receiver = object.__new__(receivers.VoiceReceiver)
+        receiver.keyboard = None
+        receiver._stop_repair = None
         receiver._startup = deque()
         receiver.pending = (NS(value=b"\x0d\x01", attempt=1), task)
         receiver._pending_started = time.monotonic()
@@ -223,6 +237,54 @@ class CleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result, 2)
         self.assertFalse(any(f["type"] in ("retry", "stopped") for f in frames))
         voice.close.assert_not_called()
+
+    async def test_classic_query_pending_at_deadline_or_stop_retires_only_the_worker(self):
+        for request_stop in (False, True):
+            with self.subTest(request_stop=request_stop):
+                op = PendingNativeOperation()
+                target = NS(classic_input_model=classic._A_MODEL, changed=asyncio.Event(),
+                            voice_session=NS(session_status=1), _connection_status=lambda: 1,
+                            open=mock.AsyncMock(), close_voice=mock.AsyncMock(), close=mock.Mock(),
+                            device=NS(get_gatt_services_for_uuid_with_cache_mode_async=lambda *args: wrap_async(op)))
+                identity = SessionIdentity.create("a" * 64)
+                commands = Channel(identity, commands=True)
+                incoming = deque([commands.encode("start", mode="run")])
+                records = []
+                stop_queued = False
+
+                def read():
+                    nonlocal stop_queued
+                    if request_stop and op.completed is not None and not stop_queued:
+                        incoming.append(commands.encode("stop"))
+                        stop_queued = True
+                    return incoming.popleft() if incoming else None
+
+                pipe = NS(read=read, write=lambda raw: records.append(json.loads(raw)))
+                with mock.patch.multiple(worker, SelectedDevice=lambda _: target, enable_sensitive_logging=mock.Mock(),
+                                         _selected=lambda _: True, inspect_peer=mock.Mock(), verify_peer=mock.Mock()), \
+                        mock.patch.object(classic, "sensitive_logging_enabled", return_value=True), \
+                        mock.patch("ovb_rc003.xiaomi_input_recovery_windows.chromecast_keyboard_binding", return_value=None), \
+                        mock.patch.object(cleanup, "CLEANUP_TIMEOUT", .3), \
+                        mock.patch.object(classic, "_LINK_OPERATION_TIMEOUT", .06):
+                    task = asyncio.create_task(worker._receive_once(identity, NS(pid=123), pipe, {"attempt": 0}))
+                    try:
+                        done, _ = await asyncio.wait((task,), timeout=2)
+                        self.assertIn(task, done)
+                        with self.assertRaises(cleanup.RetireWorker):
+                            task.result()
+                    finally:
+                        op.finish()
+                        await asyncio.gather(task, return_exceptions=True)
+                target.close_voice.assert_not_called()
+                target.close.assert_not_called()
+                self.assertEqual(op.cancel_count, 1)
+                self.assertFalse(any(r["type"] in ("ready", "stopped") for r in records))
+                self.assertTrue(any(r["type"] == "diagnostic" and r["reason"] == "cleanup_unconfirmed"
+                                    for r in records))
+                timeout_events = [r for r in records if r["type"] == "diagnostic"
+                                  and r["stage"] == "capture" and r["phase"] == "failed"
+                                  and r["reason"] == "classic_link_query_timeout"]
+                self.assertEqual(len(timeout_events), 0 if request_stop else 1)
 
 
 class OwnedProcessTests(unittest.TestCase):

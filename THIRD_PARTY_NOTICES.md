@@ -6,6 +6,15 @@ with the installer and portable archive are under `THIRD_PARTY_LICENSES/`.
 Corresponding-source information for Qt for Python is recorded in
 `THIRD_PARTY_SOURCE.md`.
 
+## Optional Xiaomi keyboard driver
+
+The portable Windows runtime also carries the independent **Quarbor Universal
+Keyboard Driver 0.9.2.0**, copyright 2026 通化奇桦科技有限公司. Its original
+installer, driver files and Free Use / No Resale License are distributed
+together in `quarbor-keyboard/`. The Xiaomi 2 Pro button settings can launch
+the vendor installer for the selected device. The receiver uses its own
+protocol implementation. [Original distribution](https://github.com/leowzz/axonkey/releases/tag/v1.9.21)
+
 ## Frozen Python and audio runtime
 
 ### CPython 3.12.10
@@ -93,9 +102,9 @@ Source: <https://github.com/pywinrt/pywinrt>. License text:
 - Gadget asset: `frida-gadget-17.15.3-windows-x86_64.dll.xz`
 - Gadget SHA-256: `B566D70189B6D551AD8F4E0BEA24DE08A3D4C0F559BB35B2BDB67D45182240C2`
 
-The Gadget archive is not committed to this repository. Candidate builds fetch
-the pinned official asset and verify its hash before freezing it. Runtime
-verifies the archive again before use.
+This notice covers historical releases and the retained source diagnostics.
+Current Windows builds exclude the bindings, Gadget archive and legacy
+input modules from both executables and their runtime directory.
 
 ### Windows UI Automation support
 
@@ -209,6 +218,15 @@ package directly from VB-Audio and are encouraged to support the vendor through
 its Donationware model.
 
 ## Microsoft runtime components
+
+The Windows portable ZIP carries HIDMaestro.Core 2.3.0 and an app-local
+.NET 10.0.14 x64 runtime under `程序文件/keyboard-runtime/`. The SDK contains
+the signed usbip-win2 driver package. The original SDK license and third-party
+notices accompany the DLL. The .NET distribution includes its own license and
+third-party notices in the `dotnet` subdirectory.
+
+Sources: [HIDMaestro 2.3.0](https://github.com/hifihedgehog/HIDMaestro/releases/tag/v2.3.0)
+and [.NET 10 downloads](https://dotnet.microsoft.com/en-us/download/dotnet/10.0).
 
 The frozen Windows application may include Microsoft Universal C Runtime and
 Visual C++ runtime DLLs redistributed under Microsoft's applicable runtime

@@ -2,13 +2,14 @@
 from __future__ import annotations
 import asyncio
 import os
+import sys
 import threading
 import time
 
 from . import config, remote_selection, hid_elevation_windows
 from .chromecast_buttons import ButtonReceiver, empty_stop_details
-from .chromecast_channel import Channel, SessionIdentity, ParentLease, DIAGNOSTIC_REASONS
-from .chromecast_pipe_windows import Pipe, PipeError, inspect_peer, verify_peer, verify_same_user_image
+from .chromecast_channel import Channel, SessionIdentity, ParentLease, DIAGNOSTIC_REASONS, VOICE_LOG_EVENTS
+from .chromecast_pipe_windows import Pipe, PipeError, inspect_peer, verify_peer, verify_same_user_image, write_optional
 from .chromecast_etw_windows import Capture, sensitive_logging_enabled, enable_sensitive_logging
 from .chromecast_device_windows import SelectedDevice
 from .chromecast_observation import Observation
@@ -58,7 +59,17 @@ async def receive(identity, parent, pipe):
     input_epoch = 0
     reason, cleanup_ok, announced = "stopped", True, False
     stage = "start"
-    observation = Observation(lambda row: pipe.write(events.encode("evidence", record=row)))
+    observation = Observation(lambda row: write_optional(pipe, events, "evidence", record=row))
+
+    def send_voice(kind, attempt, data, stamp):
+        fields = dict(event=kind, attempt=attempt, data=data, time=stamp)
+        if kind in VOICE_LOG_EVENTS:
+            try:
+                write_optional(pipe, events, "voice", **fields)
+            except Exception:
+                observation.count("send_failed")
+        else:
+            pipe.write(events.encode("voice", **fields))
 
     def diagnostic(stage, phase, cause, details=None):
         try:
@@ -180,6 +191,8 @@ async def receive(identity, parent, pipe):
                     if announced:
                         pipe.write(events.encode_edge(edge))
                 if receiver._input_uncertain and hid_tap is None:
+                    if getattr(sys, "frozen", False):
+                        raise PipeError("input_payload_unavailable")
                     from .chromecast_hid_tap_windows import HidTap
 
                     receiver.begin_hid_fallback(time.monotonic())
@@ -233,9 +246,9 @@ async def receive(identity, parent, pipe):
                 receiver.observe_source("ready")
             if announced and voice_enabled and voice is None:
                 from .chromecast_voice_receiver import VoiceReceiver
-                voice = VoiceReceiver(device, lambda kind, attempt, data, stamp:
-                    pipe.write(events.encode("voice", event=kind, attempt=attempt, data=data, time=stamp)),
-                    detect_only=start["mode"] == "detect", observation=observation, input_epoch=input_epoch)
+                voice = VoiceReceiver(device, send_voice,
+                    detect_only=start["mode"] == "detect", observation=observation, input_epoch=input_epoch,
+                    selected_key=identity.entity)
                 receiver.on_notification = voice.notification
                 voice_open = asyncio.create_task(voice.open())
             if voice and voice_open.done():

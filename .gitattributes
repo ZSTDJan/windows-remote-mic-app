@@ -1,4 +1,7 @@
 * text=auto eol=lf
 
+# This UTF-8 Windows batch entry must retain CRLF for cmd.exe parsing.
+apps/windows/rc003/scripts/collect-receiver-startup-report.cmd text eol=crlf
+
 # Preserve third-party license texts without treating upstream spacing as a project error.
 THIRD_PARTY_LICENSES/** -whitespace

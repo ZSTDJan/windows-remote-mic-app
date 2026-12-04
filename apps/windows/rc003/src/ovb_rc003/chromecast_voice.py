@@ -23,13 +23,15 @@ _HOLD_HANDOFF_BYTES = 32768  # Bounded RAM only; never keep a recording on disk.
 MAX_INPUT_EPOCH = 2**31 - 1
 
 
-# Google initialization is explicit on every receiver connection. The runtime
-# below implements v1.0, 16-kHz ADPCM and physical hold-to-talk streams only.
+# Preserve the previously verified classic-model initialization. New-model
+# connections use atvv_protocol.GET_CAPABILITIES_V10: its 0003 field is a fixed
+# legacy value, not a codec request. The codec is learned from the CAPS reply.
 GET_CAPABILITIES = bytes((0x0a, 1, 0, 0, 2, 3))
 CAPABILITIES_TIMEOUT = 3.0
 CAPABILITIES_MAX_ATTEMPTS = 5
 VOICE_OPEN_RETRY_DELAYS = (1.0, 3.0, 5.0)
-# Initial connection, three timed retries, then at most one fresh-button fallback.
+# Initial connection, three timed retries and one immediate wake-by-button retry.
+# Classic run mode can continue at a slower rate on the confirmed input link.
 VOICE_OPEN_MAX_ATTEMPTS = 1 + len(VOICE_OPEN_RETRY_DELAYS) + 1
 
 
@@ -43,8 +45,17 @@ def parse_start_epoch(data):
     return epoch
 
 
-def supported_capabilities(payload):
-    return (isinstance(payload, bytes) and len(payload) == 9
+def supported_capabilities(payload, *, codec=2):
+    if type(codec) is not int:
+        return False
+    if codec == 1:
+        return (isinstance(payload, bytes) and len(payload) == 9
+                and payload[:5] == b"\x0b\x01\x00\x01\x03"
+                and int.from_bytes(payload[5:7], "big") == 134)
+    if codec != 2:
+        return False
+    # Some classic 9450 remotes append one byte to the standard response.
+    return (isinstance(payload, bytes) and len(payload) in (9, 10)
             and payload[:3] == b"\x0b\x01\x00" and payload[3] & 2 != 0
             and payload[4] == 3 and 1 <= int.from_bytes(payload[5:7], "big") <= 512)
 
@@ -99,6 +110,20 @@ class Effect:
     attempt: int
     value: object = None
     reason: str | None = None  # Snapshot when one call completes and starts attempts.
+    replayed_audio: bool = False
+
+
+def valid_physical_stream_id(stream_id, *, codec=2):
+    # Zero identifies a host-opened stream. 0xff is a command wildcard.
+    # Classic remotes can continue numbering past the reference range.
+    return 1 <= stream_id <= (0xfe if codec == 2 else 0x80)
+
+
+def valid_audio_start(payload, codec=2, software_stream=(0, 0)):
+    """Validate the remote's four-byte AUDIO_START control notification."""
+    return (isinstance(payload, bytes) and len(payload) == 4 and payload[0] == 4
+            and payload[2] == codec and ((payload[1] == 3 and valid_physical_stream_id(payload[3], codec=codec))
+                                         or (payload[3], payload[1]) == software_stream))
 
 
 class Recording:
@@ -108,9 +133,16 @@ class Recording:
     stream. Shortcut delivery alone must never call host_result(True). Errors
     retain cleanup ownership; a timeout does not turn an unknown mic into idle.
     """
-    def __init__(self, mode="hold", limit=DEFAULT_LIMIT):
+    def __init__(self, mode="hold", limit=DEFAULT_LIMIT, *, codec=2, allow_hold_handoff=True):
         if mode not in MODES or type(limit) is not int or limit not in LIMITS:
             raise ValueError("invalid_voice_preference")
+        if type(codec) is not int or codec not in (1, 2):
+            raise ValueError("invalid_voice_codec")
+        self.codec = codec
+        self._allow_hold_handoff = allow_hold_handoff
+        # The verified 9451 reports reason 1 for a host-requested stream;
+        # classic remotes report reason 0. Both use stream id 0.
+        self._software_stream = (0, 1 if codec == 1 else 0)
         self.mode, self.limit = mode, limit
         self.state = "idle"
         self.attempt = 0
@@ -170,7 +202,7 @@ class Recording:
 
     def _activate(self, now):
         if (self.state == "starting" and self.host_ready and self.stream is not None
-                and (self.mode == "hold" or self.stream == (0, 0))):
+                and (self.mode == "hold" or self.stream == self._software_stream)):
             self.state, self.started = "recording", now
             return [self._effect("state", "recording")]
         return []
@@ -191,7 +223,8 @@ class Recording:
         if self.state in ("stopping", "blocked"):
             return self._close_stream()
         self.state, self.phase_at, self.reason = "stopping", now, reason
-        self._hold_restart_allowed = self.mode == "hold" and reason == "released" and not self.shutting_down
+        self._hold_restart_allowed = (self._allow_hold_handoff and self.mode == "hold"
+                                      and reason == "released" and not self.shutting_down)
         self.open_pending = False
         effects = [self._effect("host_stop", reason if reason in ("second_press", "time_limit", "device_ended") else None),
                    self._effect("state", "stopping")]
@@ -233,9 +266,7 @@ class Recording:
             return self.finish(now, "invalid_control")
         opcode = payload[0]
         if opcode == 0x04:  # AUDIO_START: reason, codec, stream.
-            if len(payload) != 4 or payload[2] != 2 or not (
-                    (payload[1] == 3 and 1 <= payload[3] <= 128)
-                    or (payload[1] == 0 and payload[3] == 0)):
+            if not valid_audio_start(payload, self.codec, self._software_stream):
                 self.control_result = "unsupported_voice_stream"
                 return self.finish(now, "unsupported_voice_stream")
             self.control_result = "accepted_start"
@@ -271,7 +302,7 @@ class Recording:
                 return self.finish(now, "second_press")
             else:
                 effects = []
-            if stream == (0, 0):
+            if stream == self._software_stream:
                 if not self.possible_open:
                     return effects + self.finish(now, "unsolicited_open")
                 self.open_pending = False
@@ -284,7 +315,7 @@ class Recording:
                 return self.finish(now, "second_press")
             return []  # A physical start is the proven, deduplicated first press.
         if opcode == 0x00:
-            if len(payload) != 2 or payload[1] not in (0, 2):
+            if len(payload) != 2 or not (payload[1] in (0, 2) or (self.codec == 1 and payload[1] == 1)):
                 self.control_result = "invalid_stop"
                 return self.finish(now, "device_stop_failed")
             self.control_result = "accepted_stop"
@@ -295,7 +326,7 @@ class Recording:
                 self._hold_restart_allowed = allowed
             previous, self.stream = self.stream, None
             self.stop_seen = now
-            if previous == (0, 0):
+            if previous == self._software_stream:
                 self.possible_open = False
             if self.state in ("stopping", "blocked"):
                 # A STOP for a physical segment does not prove an outstanding
@@ -316,7 +347,7 @@ class Recording:
         if opcode == 0x0c:
             self.control_result = "device_open_failed"
             return self.finish(now, "device_open_failed")
-        if opcode == 0x0a and len(payload) == 7 and self.stream is not None:
+        if opcode == 0x0a and len(payload) == (3 if self.codec == 1 else 7) and self.stream is not None:
             self.control_result = "accepted_sync"
             if self._hold_start is not None:
                 return self._buffer_hold_packet("control", payload, now)
@@ -375,6 +406,19 @@ class Recording:
             return [self._effect("state", "blocked")]
         return self.finish(now, "device_command_failed")
 
+    def pending_stop_stream(self, now):
+        """Return the outstanding close only after the original stopping deadline."""
+        if (self.state != "blocked" or self.shutting_down or not self.host_released
+                or now - self.phase_at < STOP_TIMEOUT):
+            return None
+        return self.stream[0] if self.stream is not None else 0 if self.possible_open else None
+
+    def retry_stop(self, attempt, stream, now):
+        if attempt != self.attempt or stream != self.pending_stop_stream(now) or stream is None:
+            return []
+        self.closed_streams.discard(stream)
+        return self._close_stream()
+
     def tick(self, now):
         self._clock(now)
         if self.state == "starting" and now - self.phase_at >= START_TIMEOUT:
@@ -382,7 +426,8 @@ class Recording:
         if self.state == "recording":
             if self.mode == "toggle" and now - self.started >= self.limit:
                 return self.finish(now, "time_limit")
-            if self.stream is not None and now >= self.next_extend and 0 < now - self.last_audio < 2:
+            # Windows can timestamp the latest audio and this poll on the same tick.
+            if self.stream is not None and now >= self.next_extend and 0 <= now - self.last_audio < 2:
                 self.next_extend = now + EXTEND_SECONDS
                 return [self._effect("device", bytes((0x0e, self.stream[0])))]
         if self.state in ("stopping", "blocked"):
@@ -398,7 +443,8 @@ class Recording:
                     effects = [Effect("state", self.attempt, "idle", self.reason)] + self._begin(now)
                     self.last_audio = last_audio
                     return (effects + [self._effect("control", start)]
-                            + [self._effect(kind, data) for kind, data in packets])
+                            + [Effect(kind, self.attempt, data, replayed_audio=kind == "audio")
+                               for kind, data in packets])
             if (self.host_released and self.stream is None and not self.possible_open
                     and self.stop_seen is not None and now - max(self.stop_seen, self.last_audio) >= QUIET_SECONDS):
                 self.state = "idle"

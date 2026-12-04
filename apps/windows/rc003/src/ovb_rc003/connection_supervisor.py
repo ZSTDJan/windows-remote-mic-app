@@ -67,6 +67,10 @@ class ConnectionSupervisor:
         self.cleanup_count = 0
         self.last_error: Optional[BaseException] = None
 
+    @property
+    def stopping(self) -> bool:
+        return self._stopping
+
     def request_reconnect(self) -> None:
         """Call from any callback (a BLE disconnect notification, a protocol
         error, a dead HID listener, a failed playback write) to end the

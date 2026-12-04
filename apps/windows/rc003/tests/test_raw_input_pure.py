@@ -143,19 +143,20 @@ class _FakeRawInputUser32:
         size_result: int = 0,
         written_result: int | None = None,
         packet_size_delta: int = 0,
+        packet_type: int = 1,
     ):
         self.device_path = device_path
         self.device_handle = device_handle
         header_size = ctypes.sizeof(_RawInputHeader)
         packet_size = header_size + len(body)
         self.probe_header = _RawInputHeader(
-            dwType=1,
+            dwType=packet_type,
             dwSize=packet_size,
             hDevice=device_handle,
             wParam=0,
         )
         self.packet_header = _RawInputHeader(
-            dwType=1,
+            dwType=packet_type,
             dwSize=packet_size + packet_size_delta,
             hDevice=device_handle if packet_handle is None else packet_handle,
             wParam=0,

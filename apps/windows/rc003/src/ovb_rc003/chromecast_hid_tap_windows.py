@@ -23,7 +23,7 @@ import time
 import uuid
 
 from . import remote_layout, remote_selection
-from .chromecast_observation import HID_CONSTRUCTOR_PROBE_BYTES, HID_COUNTS, HID_ERROR_TYPES, valid_record
+from .chromecast_observation import HID_CONSTRUCTOR_PROBE_BYTES, HID_COUNTS, startup_record, valid_record
 
 
 MODULE = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "umdf" / "microsoft.bluetooth.profiles.hidovergatt.dll"
@@ -160,6 +160,8 @@ _startup_cancel = ContextVar("chromecast_hid_startup_cancel", default=None)
 _STARTUP_LIMIT = 128
 _PDB_DOWNLOAD_ATTEMPTS = 5
 _PDB_DOWNLOAD_SECONDS = 20
+_PDB_MAX_BYTES = 2_097_152
+_PDB_MAGIC = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"
 
 
 def _check_start_cancelled():
@@ -189,34 +191,6 @@ def _download_pdb(arguments, deadline):
             if process.poll() is None:
                 process.kill()
             process.communicate()
-
-
-def startup_record(step, state, *, started=None, error=None, script_line=-1, host_pid=-1,
-                   reason="none", details=None):
-    """Fixed metadata only; usable before a HID tap exists as well as in its thread."""
-    def error_type(value):
-        name = type(value).__name__ if value is not None else "none"
-        return name if name in HID_ERROR_TYPES else "other"
-
-    def code(value):
-        for name in ("winerror", "hresult", "errno"):
-            number = getattr(value, name, None)
-            if type(number) is int:
-                return number & 0xffffffff
-        return -1
-
-    try:
-        cause = getattr(error, "__cause__", None) or (None if getattr(error, '__suppress_context__', False)
-                                                     else getattr(error, '__context__', None))
-        row = dict(kind="hid_startup", elapsed_ms=0, step=step, state=state,
-            duration_ms=0 if started is None else min(2147483647, max(0, round((time.monotonic() - started) * 1000))),
-            error_type=error_type(error), cause_type=error_type(cause), native_code=code(error), cause_code=code(cause),
-            host_pid=host_pid if type(host_pid) is int else -1,
-            script_line=script_line if type(script_line) is int and 0 <= script_line <= 65535 else -1,
-            reason=getattr(error, "detail", reason), details=dict(details or {}))
-        return row if valid_record(row) else None
-    except Exception:
-        return None
 
 
 @contextmanager
@@ -254,11 +228,14 @@ def _selected_host_and_address(entity, details):
         raise TapError("hid_source_unconfirmed", detail="invalid_entity")
     found = set()
     details.update(hardware_matches=0, selected_matches=0, invalid_address=0, missing_container=0, invalid_pid=0)
+    registry_call = "open_enumerator"
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Enum\BTHLEDevice") as root:
+            registry_call = "count_services"
             count = winreg.QueryInfoKey(root)[0]
             details["registry_nodes"] = count
             for index in range(count):
+                registry_call = "enumerate_services"
                 name = winreg.EnumKey(root, index)
                 folded = name.casefold()
                 if not folded.startswith(_HID_SERVICE) or not any(hardware in folded for hardware in _GOOGLE_HARDWARE):
@@ -268,25 +245,34 @@ def _selected_host_and_address(entity, details):
                 if address is None:
                     details["invalid_address"] += 1
                     continue
+                registry_call = "open_service"
                 with winreg.OpenKey(root, name) as service:
+                    registry_call = "count_instances"
                     for member in range(winreg.QueryInfoKey(service)[0]):
+                        registry_call = "enumerate_instances"
                         instance = winreg.EnumKey(service, member)
+                        registry_call = "open_instance"
                         with winreg.OpenKey(service, instance) as key:
+                            registry_call = "read_container_id"
                             try:
                                 container, _ = winreg.QueryValueEx(key, "ContainerID")
                             except OSError:
                                 details["missing_container"] += 1
                                 continue
+                            registry_call = "parse_container_id"
                             if remote_selection.container_key(container) != entity:
                                 continue
                             details["selected_matches"] += 1
+                            registry_call = "open_host_diagnostic"
                             with winreg.OpenKey(key, r"Device Parameters\WUDFDiagnosticInfo") as info:
+                                registry_call = "read_host_pid"
                                 pid, _ = winreg.QueryValueEx(info, "HostPid")
                             if type(pid) is int and pid > 0:
                                 found.add((pid, address.group(1).lower()))
                             else:
                                 details["invalid_pid"] += 1
     except (OSError, ValueError) as exc:
+        details["registry_call"] = registry_call
         raise TapError("hid_source_unconfirmed", detail="registry_read") from exc
     details["host_candidates"] = len(found)
     if len(found) != 1:
@@ -331,15 +317,70 @@ def _symbol_cache() -> Path:
     return Path(root) / "RemoteMic" / "HidSymbols"
 
 
+def _pdb_matches(data: bytes, index: str) -> bool:
+    if not data.startswith(_PDB_MAGIC) or not 56 <= len(data) <= _PDB_MAX_BYTES:
+        return False
+    block_size, _, block_count, directory_size, _, block_map = struct.unpack_from("<6I", data, 32)
+    if block_size not in (512, 1024, 2048, 4096) or block_size * block_count != len(data):
+        return False
+    directory_blocks = (directory_size + block_size - 1) // block_size
+    if not 0 < directory_blocks <= block_size // 4:
+        return False
+
+    def block(number):
+        if not 0 < number < block_count:
+            raise ValueError("invalid PDB block")
+        start = number * block_size
+        return data[start:start + block_size]
+
+    try:
+        blocks = struct.unpack_from(f"<{directory_blocks}I", block(block_map))
+        directory = b"".join(block(number) for number in blocks)[:directory_size]
+        stream_count, = struct.unpack_from("<I", directory)
+        block_list = 4 + stream_count * 4
+        if stream_count < 4 or block_list > len(directory):
+            return False
+
+        headers = {}
+        for stream, size in enumerate(struct.unpack_from("<4I", directory, 4)):
+            nblocks = 0 if size == 0xffffffff else (size + block_size - 1) // block_size
+            next_list = block_list + nblocks * 4
+            if next_list > len(directory):
+                return False
+            if stream in (1, 3):
+                header_size = 28 if stream == 1 else 12
+                if not nblocks or size < header_size:
+                    return False
+                first, = struct.unpack_from("<I", directory, block_list)
+                headers[stream] = block(first)[:header_size]
+            block_list = next_list
+
+        _, _, pdb_age, guid = struct.unpack("<III16s", headers[1])
+        signature, _, dbi_age = struct.unpack("<III", headers[3])
+        image_age = int(index[32:], 16)
+        # Stripping public symbols can advance the PDB age. The DBI age
+        # matches the linked image (Microsoft PDB1::OpenValidate4).
+        return (signature == 0xffffffff and uuid.UUID(bytes_le=guid).hex.upper() == index[:32]
+                and pdb_age >= image_age and dbi_age in (0, image_age))
+    except (ValueError, struct.error):
+        return False
+
+
 def _ensure_pdb(module: Path) -> Path:
     name, index = _pdb_identity(module)
     with _trace_step("cache_lookup") as details:
         target = _symbol_cache() / name / index / name
-        present = target.is_file()
-        details["cache_present"] = int(present)
-        details["cache_size"] = target.stat().st_size if present else -1
-        cached = target.read_bytes() if present and details["cache_size"] <= 2_097_152 else b""
-        valid = present and details["cache_size"] <= 2_097_152 and cached[:32].startswith(b"Microsoft C/C++ MSF 7.00")
+        cached = b""
+        try:
+            size = target.stat().st_size if target.is_file() else -1
+            if 0 <= size <= _PDB_MAX_BYTES:
+                with target.open("rb") as stream:
+                    cached = stream.read(_PDB_MAX_BYTES + 1)
+        except FileNotFoundError:
+            size = -1
+        details["cache_present"] = int(size >= 0)
+        details["cache_size"] = size
+        valid = _pdb_matches(cached, index)
         if cached:
             details["pdb_sha256"] = hashlib.sha256(cached).hexdigest()
         details["cache_valid"] = int(valid)
@@ -361,7 +402,7 @@ def _ensure_pdb(module: Path) -> Path:
                     temporary.unlink(missing_ok=True)
                     result = _download_pdb(
                         [str(curl), "--fail", "--location", "--silent", "--show-error", "--max-time", "15",
-                         "--max-filesize", "2097152", "--write-out", "%{http_code}", "--output", str(temporary), url],
+                         "--max-filesize", str(_PDB_MAX_BYTES), "--write-out", "%{http_code}", "--output", str(temporary), url],
                         deadline,
                     )
                     details["return_code"] = result.returncode & 0xffffffff
@@ -390,12 +431,14 @@ def _ensure_pdb(module: Path) -> Path:
         _check_start_cancelled()
         with _trace_step("download_validate") as details:
             details["size"] = temporary.stat().st_size if temporary.is_file() else -1
-            if not 100_000 <= details["size"] <= 2_097_152:
+            if not 100_000 <= details["size"] <= _PDB_MAX_BYTES:
                 raise TapError("hid_symbol_unavailable", detail="download_size")
             downloaded = temporary.read_bytes()
             details["pdb_sha256"] = hashlib.sha256(downloaded).hexdigest()
-            if not downloaded[:32].startswith(b"Microsoft C/C++ MSF 7.00"):
+            if not downloaded.startswith(_PDB_MAGIC):
                 raise TapError("hid_symbol_unavailable", detail="download_signature")
+            if not _pdb_matches(downloaded, index):
+                raise TapError("hid_symbol_unavailable", detail="download_identity")
         with _trace_step("cache_commit"):
             _check_start_cancelled()
             os.replace(temporary, target)
@@ -622,7 +665,7 @@ function report(buffer) {
     if (lengths.has(size)) lengths.set(size, Math.min(2147483647, lengths.get(size) + 1));
     else if (lengths.size < 16) lengths.set(size, 1);
     else count("lengths_overflow");
-    if (size !== 8 && size !== 2) { count("length_rejected"); return null; }
+    if (size !== 8 && size !== 2 && size !== 1) { count("length_rejected"); return null; }
     errorStep = "access";
     const accessOut = Memory.alloc(Process.pointerSize);
     if (method(buffer, 0, "int", ["pointer", "pointer", "pointer"])(buffer, iid, accessOut) !== 0) {
@@ -635,6 +678,10 @@ function report(buffer) {
       count("data_error"); return null;
     }
     const bytes = new Uint8Array(bytesOut.readPointer().readByteArray(size));
+    // The selected 9450 variant reports a private key code, optionally with report ID 1.
+    if (size === 1 || (size === 2 && bytes[0] === 0x01)) {
+      return new Uint8Array([bytes[size - 1], 0, 0, 0, 0, 0, 0, 0]);
+    }
     if (size === 2) {
       // GATT omits the 0x02 report ID added by the downstream Windows copy.
       // Normalize only known Consumer usages from the selected adapter.

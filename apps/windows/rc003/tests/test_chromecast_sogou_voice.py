@@ -188,12 +188,15 @@ class SogouHostTests(unittest.TestCase):
                 identity = channel.SessionIdentity.create('a' * 64)
                 tx, rx = channel.Channel(identity, commands=False), channel.Channel(identity, commands=False)
                 rx.decode(tx.encode('ready'))
-                receiver = VoiceReceiver.__new__(VoiceReceiver)
-                receiver.gate, receiver.queue = gate, fixtures.deque()
-                receiver.recording_elapsed_ms = 0
                 sent = []
-                receiver.send = lambda kind, attempt, data, stamp: sent.append(rx.decode(tx.encode(
-                    'voice', event=kind, attempt=attempt, data=data, time=stamp)))
+
+                def send(kind, attempt, data, stamp):
+                    sent.append(rx.decode(tx.encode(
+                        'voice', event=kind, attempt=attempt, data=data, time=stamp)))
+
+                with mock.patch.object(config, 'load_config', return_value={}):
+                    receiver = VoiceReceiver(SimpleNamespace(), send)
+                receiver.gate = gate
                 receiver.effects(gate.tick(1.3 + limit))
                 def finish(identity, *, cancel_event):
                     self.assertFalse(self.owner._voice_shortcut.lock.locked())

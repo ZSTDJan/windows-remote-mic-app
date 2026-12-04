@@ -147,7 +147,6 @@ const
   InstallValidationFailureExitCode = 2;
 
 var
-  HidHelperInstallSucceeded: Boolean;
   InstallFilesCompleted: Boolean;
   InstallValidationFailed: Boolean;
   InstallRecoverySucceeded: Boolean;
@@ -577,7 +576,14 @@ begin
   end;
   if not FileExists(HelperPath) then
   begin
-    ErrorMessage := '管理员按键组件未能完整写入。';
+    ErrorMessage := '无线麦维护组件未能完整写入。';
+    Result := False;
+    exit;
+  end;
+  if (not FileExists(AddBackslash(UpgradeInternalPath) + 'keyboard-runtime\VoiceKeyboard.dll')) or
+     (not FileExists(AddBackslash(UpgradeInternalPath) + 'keyboard-runtime\dotnet\dotnet.exe')) then
+  begin
+    ErrorMessage := '豆包语音所需的虚拟键盘未能完整写入。';
     Result := False;
     exit;
   end;
@@ -1218,7 +1224,6 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   CommitError: String;
-  ResultCode: Integer;
   ValidationError: String;
 begin
   if CurStep <> ssPostInstall then
@@ -1236,25 +1241,6 @@ begin
     end;
     InstallFilesCompleted := True;
     DeleteObsoleteShortcuts;
-    HidHelperInstallSucceeded := RunApplicationMaintenance(
-      '--install-hid-helper',
-      ResultCode
-    );
-    if not HidHelperInstallSucceeded then
-    begin
-      if ResultCode = HidHelperAccountUnsupportedExitCode then
-        MsgBox(
-          '当前 Windows 账号不是管理员，不能启用管理员按键组件。请登录管理员账号后重试；在 UAC 中临时输入另一个管理员账号无效。',
-          mbError,
-          MB_OK
-        )
-      else
-        MsgBox(
-          '管理员按键组件未启用。打开无线麦，在“按键接收”中点击“修复权限”即可重试。',
-          mbError,
-          MB_OK
-        );
-    end;
   finally
     if (not InstallValidationFailed) or InstallRecoverySucceeded then
     begin
@@ -1284,11 +1270,7 @@ begin
     else
       WizardForm.FinishedLabel.Caption :=
         InstallValidationMessage + ' 安装目录已保留，防止继续误删；请关闭本窗口后联系维护人员处理。';
-    exit;
   end;
-  if not HidHelperInstallSucceeded then
-    WizardForm.FinishedLabel.Caption :=
-      '无线麦已安装；自定义按键映射可稍后在程序内启用。';
 end;
 
 function ShouldLaunchInstalledApplication(): Boolean;

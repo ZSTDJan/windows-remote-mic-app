@@ -301,20 +301,22 @@ class ButtonGestureDispatcher:
             reservation=reservation,
         )
 
-    def release(self, button_id: str) -> None:
+    def release(self, button_id: str, *, physical_hold_seconds: Optional[float] = None) -> None:
         # Sustained actions serialize their final down/up with timer callbacks.
         # Ordinary releases retain the existing nonblocking repeat cancellation.
         if self._is_sustained(button_id):
             with self._callback_lock:
                 with self._lock:
                     token = self._sustained_tokens.get(button_id)
-                self._release(button_id)
+                self._release(button_id, physical_hold_seconds, sustained=True)
                 if token is not None:
                     self._on_hold_end(token)
         else:
-            self._release(button_id)
+            self._release(button_id, physical_hold_seconds)
 
-    def _release(self, button_id: str) -> None:
+    def _release(
+        self, button_id: str, physical_hold_seconds: Optional[float] = None, *, sustained: bool = False
+    ) -> None:
         with self._lock:
             self._sustained_tokens.pop(button_id, None)
             generation = self._generation
@@ -335,7 +337,17 @@ class ButtonGestureDispatcher:
                 self._repeat_timer_tokens,
                 button_id,
             )
-            commands = self._recognizer.release(button_id)
+            # A queued physical release can beat a delayed timer. Consume the
+            # pending long press once, under the same lock as the timer.
+            commands = []
+            if (physical_hold_seconds is not None
+                    and self.LONG_PRESS_SECONDS <= physical_hold_seconds
+                    and (sustained or physical_hold_seconds < self.MAX_HOLD_SECONDS)
+                    and button_id in self._long_timer_tokens):
+                long_press = self._recognizer.long_press_timed_out(button_id)
+                if not sustained:
+                    commands.extend(long_press)
+            commands.extend(self._recognizer.release(button_id))
             callbacks = self._execute_commands_locked(commands)
             reservation = self._reserve_callbacks_locked(callbacks)
         self._emit(

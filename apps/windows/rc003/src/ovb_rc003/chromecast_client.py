@@ -16,23 +16,28 @@ import time
 from .chromecast_buttons import ButtonEdge
 from . import chromecast_diagnostics_windows as diagnostics
 from .diagnostic_trace import CleanupProgress
-from .chromecast_channel import Channel, SessionIdentity
+from .chromecast_channel import Channel, SessionIdentity, VOICE_LOG_EVENTS
 from .chromecast_pipe_windows import Pipe, PipeError, api, inspect_peer, verify_peer, bind_worker_peer, launch_worker
 from .receiver_startup_errors import WORK_DIRECTORY_FAILED
 
 _MESSAGES = {
     "recovering": "谷歌遥控器接收中断，正在恢复；恢复后请松开按键再按一次。",
     "source_unconfirmed": "还没有核实这只遥控器的信号，请唤醒遥控器后重新启动服务。",
+    "source_timeout": "遥控器接收未就绪。",
     "unsupported_layout": "这只 Chromecast 的报告格式尚未验证，本次没有接收按键。",
-    "input_interface_unavailable": "Windows 尚未提供谷歌遥控器的按键接口，请短按遥控器方向键后重新启动服务；仍失败请导出日志。",
+    "input_interface_unavailable": "Windows 尚未准备好这只谷歌遥控器的按键设备。",
     "input_identity_unconfirmed": "未找到属于所选谷歌遥控器的按键接口，请导出日志核查设备身份。",
+    "classic_link_unconfirmed": "无法确认谷歌遥控器的连接和设备信息。请重新启动服务，仍失败可导出日志。",
+    "classic_device_info_unavailable": "蓝牙已连接，无法读取谷歌遥控器信息。请重新启动服务，仍失败可导出日志。",
+    "classic_link_query_timeout": "蓝牙查询超时。请重新启动服务，仍失败可导出日志。",
     "radio_ambiguous": "目前只支持一个蓝牙适配器；适配器变化后请重新启动服务。",
-    "sensitive_logging_disabled": "蓝牙详细事件未开启，请在“选择设备”中重新使用谷歌遥控器。",
+    "sensitive_logging_disabled": "蓝牙详细事件未开启，请先在“设备”页启动遥控器服务。",
     "sensitive_logging_enable_failed": "蓝牙详细事件开启失败，谷歌遥控器暂不可用；请检查管理员权限或系统限制后重试。",
     "configured": "谷歌遥控器接收已准备。",
     "permission_cancelled": "管理员授权未完成，本次没有接收按键。",
     "capture_lost": "谷歌遥控器接收数据有丢失，已取消当前按键；请重新启动服务并导出日志。",
-    "input_payload_unavailable": "Windows 只提供了谷歌遥控器的按键包头，缺少按键内容，已停止接收；请导出日志核查。",
+    "invalid_acl_length": "谷歌遥控器的蓝牙接收数据格式异常，已停止接收。请导出日志反馈。",
+    "input_payload_unavailable": "Windows 只提供了谷歌遥控器的按键包头，普通按键暂不可用。请导出日志反馈。",
     "hid_source_unconfirmed": "未能确认所选谷歌遥控器的按键来源，已停止接收；请导出日志核查。",
     "hid_symbol_unavailable": "未能定位当前蓝牙驱动的按键入口，已停止接收；请检查网络后重试或导出日志。",
     "hid_capture_failed": "谷歌按键接收没有取得可靠报告，已停止接收；请导出日志核查。",
@@ -41,6 +46,7 @@ _MESSAGES = {
     "peer_identity_failed": "接收进程身份核对失败，本次未开始接收；请提供日志核查。",
     "pipe_connect_failed": "接收进程未能建立通信，本次未开始接收；请提供日志核查。",
 }
+_CLASSIC_LINK_HEARTBEATS = {"waiting_classic_wake", "checking_classic_link"}
 
 
 def message(reason):
@@ -66,7 +72,13 @@ class Client:
         self._restart_host = None
         self._lost_notified = False
         self.on_ready = None
+        self.on_wake_wait_changed = None
+        self.on_ordinary_input = None
+        self.on_voice_round = None
         self._gadget_fallback_seen = threading.Event()
+        self._wake_wait_until = 0.0
+        self._waiting_for_wake = False
+        self._last_classic_notice = None
         self.thread = None
         self.reason = "capture_failed"
         self.cleanup_confirmed = False
@@ -83,6 +95,7 @@ class Client:
         self._input_counts = dict.fromkeys(("received", "delivered", "down_delivered",
                                             "suppressed", "callback_failed", "stale"), 0)
         self._last_input_log = 0.0
+        self._logged_input_counts = None
         logger = logging.getLogger("ovb_rc003")
         self._shutdown = CleanupProgress(logger, "receiver", self.identity.generation[:12])
         self._worker_shutdown = CleanupProgress(logger, "worker_observed", self.identity.generation[:12])
@@ -95,7 +108,7 @@ class Client:
 
     def _log_input_flow(self, *, final=False):
         now = time.monotonic()
-        if not final and now - self._last_input_log < 2:
+        if not final and (now - self._last_input_log < 2 or self._input_counts == self._logged_input_counts):
             return
         self._last_input_log = now
         try:
@@ -103,6 +116,7 @@ class Client:
                 "Chromecast input delivery run=%s mode=%s final=%s counts=%s",
                 self.identity.generation[:12], self.mode, final,
                 json.dumps(self._input_counts, separators=(",", ":")))
+            self._logged_input_counts = self._input_counts.copy()
         except Exception:
             pass  # Logging failures cannot block a release or cleanup.
 
@@ -112,6 +126,10 @@ class Client:
             logging.getLogger("ovb_rc003").warning(
                 "Chromecast failure evidence: stage=%s reason=%s", event["stage"], event["reason"],
                 extra={"failure_key": f"chromecast:{event['stage']}:{event['reason']}"})
+        if event["stage"] == "ordinary_input":
+            if self.on_ordinary_input is not None and self.ready.is_set() and not self.failed.is_set():
+                self.on_ordinary_input(event["phase"] == "done")
+            return
         # A recoverable 'done' observation is not a terminal failure. Cleanup
         # errors must not overwrite the first authenticated receive failure.
         if (event["phase"] == "failed" and event["stage"] in
@@ -146,8 +164,45 @@ class Client:
             self._restart_requested.set()
             return True
 
+    def _observe_voice_log(self, event):
+        logger = logging.getLogger("ovb_rc003")
+        kind, attempt, data = event["event"], event["attempt"], event["data"]
+        try:
+            if kind == "lifecycle":
+                from .chromecast_voice import lifecycle_log_text
+                logger.info("Chromecast recording attempt=%s %s", attempt, lifecycle_log_text(data))
+            elif kind == "probe":
+                logger.info("Chromecast voice receive %s", data)
+            elif kind == "voice_keyboard_shortcut":
+                logger.info("豆包快捷键已选定 attempt=%s source_and_shortcut=%s", attempt, data)
+            elif kind == "voice_keyboard_sent":
+                logger.info("内置键盘已发送豆包快捷键 attempt=%s", attempt)
+        except Exception:
+            pass  # A log-only event cannot withdraw readiness.
+
     def _observe_evidence(self, event):
         record = event["record"]
+        if record["kind"] == "stage":
+            stage = record["stage"]
+            if (stage in _CLASSIC_LINK_HEARTBEATS | {"classic_link_ready"} and self.on_wake_wait_changed is not None
+                    and not (self.cancel.is_set() or self.ready.is_set() or self.failed.is_set())):
+                waiting = stage == "waiting_classic_wake"
+                if waiting != self._waiting_for_wake:
+                    self._waiting_for_wake = waiting
+                    self.on_wake_wait_changed(waiting)
+            if stage in _CLASSIC_LINK_HEARTBEATS:
+                if stage == self._last_classic_notice:
+                    return
+                self._last_classic_notice = stage
+            elif stage in {"classic_link_ready", "hid_primary_start", "stop"}:
+                self._last_classic_notice = None
+        if record["kind"] == "voice_round":
+            if self.on_voice_round is not None:
+                try:
+                    self.on_voice_round(self.identity, record)
+                except Exception:
+                    pass  # Optional evidence cannot interfere with voice or key delivery.
+            return
         logger = logging.getLogger("ovb_rc003")
         logger.info("Chromecast evidence run=%s seq=%s record=%s",
             self.identity.generation[:12], event["seq"], json.dumps(record, separators=(",", ":")),
@@ -201,7 +256,7 @@ class Client:
             if not fallback_extended and self._gadget_fallback_seen.is_set():
                 deadline = max(deadline, time.monotonic() + 40)
                 fallback_extended = True
-            if self.finished.is_set() or time.monotonic() >= deadline or (cancel_event and cancel_event.is_set()):
+            if self.finished.is_set() or time.monotonic() >= max(deadline, self._wake_wait_until) or (cancel_event and cancel_event.is_set()):
                 self.stop()
                 raise RuntimeError(message(self.reason))
         if self.finished.is_set() or self.cancel.is_set() or (cancel_event and cancel_event.is_set()):
@@ -374,6 +429,7 @@ class Client:
                         incoming, outgoing = Channel(self.identity, commands=False), Channel(self.identity, commands=True)
                         self._input_counts = dict.fromkeys(self._input_counts, 0)
                         self._last_input_log = 0.0
+                        self._logged_input_counts = None
                         self._worker_shutdown = CleanupProgress(logging.getLogger("ovb_rc003"), "worker_observed", generation[:12])
                         self._shutdown = CleanupProgress(logging.getLogger("ovb_rc003"), "receiver", generation[:12])
                         self._first_worker_failure = ""
@@ -383,6 +439,9 @@ class Client:
                         self.retry_ready.clear()
                         self._restart_requested.clear()
                         self._gadget_fallback_seen.clear()
+                        self._wake_wait_until = 0.0
+                        self._waiting_for_wake = False
+                        self._last_classic_notice = None
                         pipe.write(outgoing.encode("start", mode=self.mode, **voice_fields))
                         if self._restart_host is not None:
                             self._restart_host(self)
@@ -408,6 +467,9 @@ class Client:
                     event = incoming.decode(raw)
                     if event["type"] == "evidence":
                         record = event["record"]
+                        if record.get("kind") == "stage" and record.get("stage") in _CLASSIC_LINK_HEARTBEATS:
+                            ready_deadline = time.monotonic() + 30
+                            self._wake_wait_until = ready_deadline
                         if (record.get("kind") == "hid_startup"
                                 and record.get("step") == "gadget_fallback"
                                 and record.get("state") == "begin"):
@@ -450,6 +512,9 @@ class Client:
                                 "capture_length_match",
                             )))
                     elif event["type"] == "voice":
+                        if event["event"] in VOICE_LOG_EVENTS:
+                            self._observe_voice_log(event)
+                            continue
                         if self.failed.is_set():
                             continue
                         if not -.1 <= time.monotonic() - event["time"] <= 1:
@@ -458,13 +523,6 @@ class Client:
                             self._lose_input("capture_lost")
                             pipe.write(outgoing.encode("recover"))
                             continue
-                        if event["event"] == "probe":
-                            logging.getLogger("ovb_rc003").info("Chromecast voice receive %s", event["data"])
-                        if event["event"] == "lifecycle":
-                            from .chromecast_voice import lifecycle_log_text
-                            logging.getLogger("ovb_rc003").info("Chromecast recording attempt=%s %s",
-                                event["attempt"], lifecycle_log_text(event["data"]))
-                            continue  # Diagnostic metadata never drives host actions.
                         if self.on_voice:
                             self.on_voice(event)
                     elif event["type"] == "retry":

@@ -274,9 +274,11 @@ def verify():
         result['visible'] = window.isVisible()
         result['save_disabled'] = not window.findChild(QObject, 'launchBridgeOnAppStartSwitch').property('enabled')
         result['select_disabled'] = not window.findChild(QObject, 'selectRemoteButton').property('enabled')
-        result['export_enabled'] = window.findChild(QObject, 'deviceOpenLogButton').property('enabled')
         result['update_enabled'] = window.findChild(QObject, 'checkApplicationUpdateButton').property('enabled')
         tabs = window.findChild(QObject, 'tabBar')
+        tabs.setProperty('currentIndex', 3)
+        app.processEvents()
+        result['export_enabled'] = window.findChild(QObject, 'supportExportLink').property('enabled')
         for index in (1, 2, 0):
             tabs.setProperty('currentIndex', index)
             app.processEvents()

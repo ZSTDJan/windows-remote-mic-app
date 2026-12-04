@@ -21,7 +21,10 @@ SettingsDialog {
         }
         return null
     }
-    onPendingRemoteKeyChanged: syncSelection()
+    onPendingRemoteKeyChanged: {
+        restoreLegacySwitch.checked = false
+        syncSelection()
+    }
 
     function syncSelection() {
         devices.currentIndex = indexForKey(pendingRemoteKey)
@@ -78,7 +81,14 @@ SettingsDialog {
                     && !SettingsController.remoteDevicesRefreshing
                     && root.pendingRemoteKey.length > 0
                     && root.pendingChoice !== null && root.pendingChoice.canUse
-                onClicked: SettingsController.useRemoteDevice(root.pendingRemoteKey)
+                onClicked: {
+                    if (restoreLegacySwitch.visible && restoreLegacySwitch.checked) {
+                        restoreLegacySwitch.checked = false
+                        SettingsController.restoreLegacyRemoteSettings(root.pendingRemoteKey)
+                    } else {
+                        SettingsController.useRemoteDevice(root.pendingRemoteKey)
+                    }
+                }
             }
             CompactButton {
                 objectName: "refreshRemotesButton"
@@ -86,6 +96,20 @@ SettingsDialog {
                 text: qsTr("刷新")
                 enabled: !SettingsController.remoteSelectionBusy && !SettingsController.remoteDevicesRefreshing
                 onClicked: SettingsController.refreshRemoteDevices()
+            }
+        }
+        SettingsListRow {
+            tokens: root.tokens
+            Layout.fillWidth: true
+            visible: root.pendingChoice !== null && root.pendingChoice.canRestoreLegacy
+            titleText: qsTr("给这只小米恢复旧设置")
+            descriptionText: qsTr("会替换它当前的按键和语音设置")
+            CompactSwitch {
+                id: restoreLegacySwitch
+                objectName: "restoreLegacyRemoteSettingsSwitch"
+                tokens: root.tokens
+                enabled: !SettingsController.remoteSelectionBusy
+                Accessible.name: qsTr("给这只小米恢复旧设置")
             }
         }
         UiLabel {
@@ -102,7 +126,7 @@ SettingsDialog {
             tokens: root.tokens
             kind: noteKind
             Layout.fillWidth: true
-            text: qsTr("切换会结束录音，各设备设置分别保留。")
+            text: qsTr("切换会结束当前录音，按键和语音设置按设备保存。")
             wrapMode: Text.WordWrap
         }
     }

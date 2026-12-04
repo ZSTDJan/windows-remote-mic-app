@@ -76,18 +76,20 @@ from . import (
     config,
     connection_supervisor,
     diagnostic_trace,
-    doubao_rpc,
+    doubao_voice_keyboard,
     element_navigation_control_windows,
     element_navigation_runtime,
-    frida_compat,
     hid_identity,
     hotkey,
     key_detection_bridge,
+    device_mic_test,
     key_mapping,
     logging_setup,
+    quarbor_input_windows,
     raw_input_windows,
     rc003_doubao_session,
     remote_selection,
+    xiaomi_input_recovery_windows,
     voice_key_physicalizer_windows,
     voice_controller,
     voice_interaction_diagnostics_windows,
@@ -97,6 +99,12 @@ from . import (
     win32_input,
     win32_keys,
 )
+if getattr(sys, "frozen", False):
+    from . import xiaomi_input_reports as frida_compat
+else:
+    # Retain the historical source adapter for legacy fixture tests.
+    from . import frida_compat
+
 from .atvv_session import AudioStarted, AudioStopped, CapsReceived, MicButtonPressed, PcmStats
 
 
@@ -224,6 +232,9 @@ class RC003App:
         self._config = config.load_config(self._config_path)
         from . import remote_selection
         self._selected_remote_key = remote_selection.active_key(self._config)
+        self._xiaomi_missing_services = xiaomi_input_recovery_windows.MissingServices()
+        self._xiaomi_recovery_pending = False
+        self._xiaomi_recovery_target = None
         selected_profile = remote_selection.active_profile(self._config)
         self._remote_profile = selected_profile
         if selected_profile and not remote_selection.runtime_ready(selected_profile):
@@ -261,7 +272,9 @@ class RC003App:
         win32_input.set_diagnostic_trace(self._diagnostic_trace)
         voice_key_physicalizer_windows.set_diagnostic_trace(self._diagnostic_trace)
         wetype_control_windows.set_diagnostic_trace(self._diagnostic_trace)
-        doubao_rpc.set_diagnostic_trace(self._diagnostic_trace)
+        if not getattr(sys, "frozen", False):
+            from . import doubao_rpc
+            doubao_rpc.set_diagnostic_trace(self._diagnostic_trace)
         element_navigation_runtime.set_diagnostic_trace(self._diagnostic_trace)
         self._diagnostic_application_id = uuid.uuid4().hex
         logging_setup.log_diagnostic(self._logger, 'application_context',
@@ -280,6 +293,14 @@ class RC003App:
         self._runtime_hid_tap_state = "starting"
         self._runtime_voice_key_physicalizer_state = "starting"
         self._runtime_last_button_at: Optional[float] = None
+        self._runtime_button_presses: set[tuple[str, str]] = set()
+        self._runtime_complete_button_received = False
+        self._device_mic_connected_at = time.monotonic()
+        self._device_mic_capture = None
+        self._device_mic_received = False
+        self._device_mic_audio_started = False
+        self._device_mic_close_at = None
+        self._device_mic_release_guard_until = 0.0
         self._runtime_last_button_source = ""
         self._runtime_voice_active = False
         self._runtime_voice_state = bridge_runtime_status.VOICE_RUNTIME_NOT_TESTED
@@ -350,6 +371,7 @@ class RC003App:
         self._voice_focus_submit_method = ""
         self._voice_text_observation = "unknown"
         self._doubao_session = rc003_doubao_session.DoubaoSessionCoordinator()
+        self._doubao_keyboard_host = doubao_voice_keyboard.KeyboardHost()
         self._doubao_capture_watch_factory = lambda target_pid: (
             chromecast_host_activity.CaptureWatch(
                 reader=lambda: chromecast_host_activity.read_doubao_capture_for_pid(
@@ -411,6 +433,7 @@ class RC003App:
         self._raw_input_operation_lock = threading.RLock()
         self._raw_input_generation = 0
         self._raw_input_lost_generation = -1
+        self._chromecast_raw_run: Optional[str] = None
         self._raw_input_stopping = False
         self._raw_input_retry_timer: Optional[object] = None
         self._raw_input_retry_token: Optional[object] = None
@@ -432,7 +455,7 @@ class RC003App:
         self._voice_key_physicalizer_retry_token: Optional[object] = None
         self._voice_key_physicalizer_degraded_retry_deadline = 0.0
         self._voice_key_physicalizer_timer_factory = threading.Timer
-        self._hid_report_tap: Optional[frida_compat.RC003HidReportTap] = None
+        self._hid_report_tap: Optional[quarbor_input_windows.QuarborReceiver] = None
         self._direct_hid_usages: set[int] = set()
         self._direct_hid_report_seq = 0
         self._direct_hid_lock = threading.Lock()
@@ -503,6 +526,8 @@ class RC003App:
                 release_inputs=self._release_chromecast_inputs,
                 route_edge=self._route_chromecast_edge,
                 resume_input=self._resume_chromecast_input,
+                observe_input_fault=self._report_chromecast_keys,
+                observe_voice_round=self._record_chromecast_voice_round,
             )
         )
 
@@ -574,14 +599,21 @@ class RC003App:
             self._button_combos.reset()
             self._button_gestures.reset()
 
-    def _resume_chromecast_input(self):
+    def _resume_chromecast_input(self, run: str | None = None):
+        observer_listener = None
         with self._input_arbitration_lock:
             self._button_input_release_retry_stopping = False
             self._accept_input_events = True
             with self._raw_input_lifecycle_lock:
+                self._chromecast_raw_run = run
                 if (self._hid_listener is None or not self._hid_listener.is_running
                         or self._raw_input_lost_generation == self._raw_input_generation):
                     self._schedule_raw_input_recovery_locked()
+                else:
+                    observer_listener = self._hid_listener
+                    observer_listener.start_button_observation(run)
+        if observer_listener is not None:
+            observer_listener.refresh_button_observation()
 
     def _release_chromecast_inputs(self):
         with self._button_action_lock:
@@ -591,6 +623,8 @@ class RC003App:
 
     def _route_chromecast_edge(self, edge):
         if edge.action == "cancel":
+            with self._runtime_status_lock:
+                self._runtime_button_presses.discard(("chromecast", edge.button))
             with self._input_arbitration_lock:
                 self._cancel_input_gestures_for_buttons({edge.button}, reason="chromecast_cancel",
                                                        block_until_release=False)
@@ -642,8 +676,46 @@ class RC003App:
 
     async def _runtime_status_heartbeat(self) -> None:
         while True:
+            self._expire_device_mic_capture()
             self._publish_runtime_status()
             await asyncio.sleep(_RUNTIME_STATUS_HEARTBEAT_SECONDS)
+            if (self._remote_profile == remote_selection.RC003_PROFILE
+                    and self._runtime_connection_state == bridge_runtime_status.BridgeConnectionState.CONNECTED
+                    and self._ble_session is not None and not self._xiaomi_recovery_pending
+                    and await self._xiaomi_input_recovery_due()):
+                # The supervisor closes voice subscriptions before any device change.
+                self._xiaomi_recovery_pending = True
+                self._supervisor.request_reconnect()
+
+    async def _xiaomi_input_recovery_due(self) -> bool:
+        if (os.name != "nt" or self._supervisor.stopping
+                or self._runtime_raw_input_state != "quarbor"):
+            return False
+        session = self._ble_session
+        try:
+            target = self._xiaomi_recovery_target
+            if target is None:
+                target = await asyncio.to_thread(
+                    xiaomi_input_recovery_windows.selected_target, self._selected_remote_key)
+                self._xiaomi_recovery_target = target
+            state = (await asyncio.to_thread(xiaomi_input_recovery_windows.service_state, target)
+                     if target is not None else "unknown")
+            if state == "unknown":
+                self._xiaomi_recovery_target = None
+        except (OSError, ValueError):
+            state = "unknown"
+            self._xiaomi_recovery_target = None
+        if session is not self._ble_session:
+            return False
+        due = self._xiaomi_missing_services.due(state, time.monotonic())
+        with self._voice_shortcut.lock:
+            if not due or self._runtime_voice_active or not self._voice_settings_idle_locked():
+                return False
+        if not await xiaomi_input_recovery_windows.reachable(target):
+            return False
+        with self._voice_shortcut.lock:
+            return (not self._supervisor.stopping and session is self._ble_session and not self._runtime_voice_active
+                    and self._voice_settings_idle_locked())
 
     def _publish_runtime_status(
         self,
@@ -657,6 +729,8 @@ class RC003App:
                 is not bridge_runtime_status.BridgeConnectionState.CONNECTED
             ):
                 self._runtime_battery_level = None
+                self._runtime_button_presses.clear()
+                self._runtime_complete_button_received = False
             try:
                 bridge_runtime_status.publish_status(
                     self._config_root,
@@ -668,6 +742,7 @@ class RC003App:
                         self._runtime_voice_key_physicalizer_state
                     ),
                     last_button_at=self._runtime_last_button_at,
+                    complete_button_received=self._runtime_complete_button_received,
                     last_button_source=self._runtime_last_button_source,
                     voice_active=self._runtime_voice_active,
                     voice_runtime_state=self._runtime_voice_state,
@@ -689,6 +764,11 @@ class RC003App:
         voice_key_physicalizer_state: Optional[str] = None,
     ) -> None:
         with self._runtime_status_lock:
+            previous_ready = bridge_runtime_status.button_receiver_usable(
+                self._remote_profile, raw_input_state=self._runtime_raw_input_state,
+                hid_tap_state=self._runtime_hid_tap_state,
+                voice_key_physicalizer_state=self._runtime_voice_key_physicalizer_state,
+            )
             if raw_input_state is not None:
                 self._runtime_raw_input_state = str(raw_input_state)
             if hid_tap_state is not None:
@@ -697,6 +777,18 @@ class RC003App:
                 self._runtime_voice_key_physicalizer_state = str(
                     voice_key_physicalizer_state
                 )
+            ready = bridge_runtime_status.button_receiver_usable(
+                self._remote_profile, raw_input_state=self._runtime_raw_input_state,
+                hid_tap_state=self._runtime_hid_tap_state,
+                voice_key_physicalizer_state=self._runtime_voice_key_physicalizer_state,
+            )
+            if ready != previous_ready:
+                # A previous receiver must not confirm the newly ready path.
+                self._runtime_last_button_at = None
+                self._runtime_button_presses.clear()
+                self._runtime_complete_button_received = False
+                self._runtime_last_button_source = ""
+                self._runtime_last_button_publish_monotonic = 0.0
         self._publish_runtime_status()
 
     def _set_runtime_voice_active(self, active: bool) -> None:
@@ -788,6 +880,22 @@ class RC003App:
 
 
 
+    def _observe_complete_button(self, button_id, pressed, source) -> None:
+        if button_id == "mic" or self._runtime_complete_button_received:
+            return
+        with self._runtime_status_lock:
+            if self._runtime_connection_state is not bridge_runtime_status.BridgeConnectionState.CONNECTED:
+                return
+            edge = (source, button_id)
+            if pressed:
+                self._runtime_button_presses.add(edge)
+                return
+            if edge not in self._runtime_button_presses:
+                return
+            self._runtime_button_presses.clear()
+            self._runtime_complete_button_received = True
+        self._publish_runtime_status()
+
     def _record_runtime_button(self, event_source: str) -> None:
         now_wall = time.time()
         now_monotonic = time.monotonic()
@@ -809,6 +917,24 @@ class RC003App:
             self._logger.exception("bridge runtime status cleanup failed")
 
     async def _connect_once(self) -> None:
+        if (self._remote_profile == remote_selection.RC003_PROFILE
+                and (self._xiaomi_recovery_pending or await self._xiaomi_input_recovery_due())):
+            self._xiaomi_recovery_pending = False
+            with self._voice_shortcut.lock:
+                idle = not self._runtime_voice_active and self._voice_settings_idle_locked()
+            if (idle and self._ble_session is None and not self._supervisor.stopping
+                    and not self._xiaomi_missing_services.attempted):
+                self._xiaomi_missing_services.attempted = True
+                try:
+                    result = await asyncio.to_thread(
+                        xiaomi_input_recovery_windows.launch_worker, self._selected_remote_key)
+                except OSError as exc:
+                    self._logger.warning("RC003 input recovery helper unavailable: %s", type(exc).__name__)
+                else:
+                    self._logger.info("RC003 input service recovery result=%s", result)
+                    if result == 2:  # Preconditions changed before any device operation.
+                        self._xiaomi_missing_services.missing_since = None
+                        self._xiaomi_missing_services.attempted = False
         with self._voice_shortcut.lock:
             self._ble_callback_generation += 1
             callback_generation = self._ble_callback_generation
@@ -866,6 +992,7 @@ class RC003App:
                 diagnostics=connection_evidence,
             )
             stage = "connect_gatt"
+            self._device_mic_connected_at = time.monotonic()
             await self._ble_session.connect(candidate)
         except asyncio.CancelledError:
             raise
@@ -913,9 +1040,28 @@ class RC003App:
         if self._remote_profile == remote_selection.CHROMECAST_PROFILE:
             self._start_hid_listener()
             return
-        self._start_voice_key_physicalizer()
+        if (self._remote_profile == remote_selection.RC003_PROFILE
+                and self._configured_voice_hotkey_backend() == _VOICE_HOTKEY_BACKEND_DOUBAO
+                and doubao_voice_keyboard.installed_service() is not None):
+            try:
+                self._doubao_keyboard_host.warm_up()
+            except OSError:
+                pass  # A later gesture can prepare its own keyboard.
+        if (self._remote_profile == remote_selection.RC003_PROFILE
+                and xiaomi_input_recovery_windows.enhanced_keys_bound(self._selected_remote_key)):
+            receiver = quarbor_input_windows.QuarborReceiver(
+                self._selected_remote_key, self._on_direct_hid_report, self._on_hid_tap_status)
+            self._hid_report_tap = receiver
+            self._set_runtime_input_state(raw_input_state="quarbor", hid_tap_state="starting",
+                                          voice_key_physicalizer_state="not_required")
+            receiver.start()
+            self._start_hid_listener()
+            return
+        # With the Windows driver the OS owns the keys. Raw Input can observe
+        # the selected device without taking over or replaying its actions.
+        self._set_runtime_input_state(hid_tap_state="system_keys",
+                                      voice_key_physicalizer_state="not_required")
         self._start_hid_listener()
-        self._start_hid_report_tap()
 
     def _start_voice_key_physicalizer(self, *, recovering: bool = False) -> None:
         with self._voice_key_physicalizer_operation_lock:
@@ -1404,10 +1550,36 @@ class RC003App:
         with self._raw_input_operation_lock:
             self._start_hid_listener_owned(recovering=recovering)
 
+    def _report_chromecast_keys(self, run: str, *, end_connection: bool = False) -> None:
+        with self._raw_input_lifecycle_lock:
+            listener = self._hid_listener
+            if end_connection and self._chromecast_raw_run == run:
+                self._chromecast_raw_run = None
+        if listener is None:
+            logging_setup.log_diagnostic(
+                self._logger, "chromecast_raw_input", stage="receiver_fault",
+                receiver_run=run[:12], registered="listener_unavailable", connection_confirmed=False,
+            )
+        else:
+            listener.report_button_observation("receiver_fault", run, end_connection=end_connection)
+
+    def _record_chromecast_voice_round(self, identity, record) -> None:
+        if identity.entity != self._selected_remote_key:
+            return
+        run = identity.generation[:12]
+        attempt = record.get("attempt")
+        self._diagnostic_trace.emit(
+            "chromecast_voice_round", selected_ref=identity.entity[:12], receiver_run=run,
+            operation_id=f"{run}:voice:{attempt}" if attempt else run, record=record,
+        )
+
+    def _raw_listener_is_keyboard_only(self) -> bool:
+        return (self._remote_profile == remote_selection.CHROMECAST_PROFILE
+                or self._runtime_raw_input_state == "quarbor")
+
     def _set_raw_listener_state(self, state: str) -> None:
-        # Chromecast's device status belongs to its receiver, not the auxiliary
-        # keyboard tracker. Do not replace chromecast_ready on tracker recovery.
-        if self._remote_profile == remote_selection.CHROMECAST_PROFILE:
+        # The auxiliary tracker does not report the remote receiver's state.
+        if self._raw_listener_is_keyboard_only():
             self._logger.info("keyboard safety tracking state=%s", state)
         else:
             self._set_runtime_input_state(raw_input_state=state)
@@ -1477,7 +1649,7 @@ class RC003App:
                 self._raw_input_lost_generation = -1
 
         self._set_raw_listener_state("recovering" if recovering else "starting")
-        keyboard_only = self._remote_profile == remote_selection.CHROMECAST_PROFILE
+        keyboard_only = self._raw_listener_is_keyboard_only()
         enumeration, selection = {}, {}
         lookup_outcome = "lookup_interrupted"
         try:
@@ -1520,6 +1692,12 @@ class RC003App:
         listener = raw_input_windows.RawInputButtonListener(
             self._on_raw_button_event
         )
+        if self._remote_profile == remote_selection.CHROMECAST_PROFILE:
+            from .chromecast_raw_observation import ChromecastRawInputObserver
+            listener.set_button_observer(ChromecastRawInputObserver(
+                self._selected_remote_key, self._logger, generation,
+                on_private_report=self._chromecast_runtime.raw_button_report
+                if self._chromecast_runtime._allow_raw else None))
         with self._raw_input_lifecycle_lock:
             if (
                 self._raw_input_stopping
@@ -1527,6 +1705,8 @@ class RC003App:
                 or self._raw_input_generation != generation
             ):
                 return
+            if self._remote_profile == remote_selection.CHROMECAST_PROFILE:
+                listener.start_button_observation(self._chromecast_raw_run)
             self._hid_listener = listener
         if not keyboard_only:
             self._sync_physical_bindings_to_listener()
@@ -1565,6 +1745,7 @@ class RC003App:
                 if (
                     self._hid_listener is listener
                     and self._raw_input_generation == generation
+                    and self._runtime_hid_tap_state != "system_keys"
                 ):
                     self._raw_fallback_tracking_active = True
         set_device_removed_callback = getattr(
@@ -1608,6 +1789,8 @@ class RC003App:
         try:
             listener.start(device_path)
         except raw_input_windows.RawInputUnavailableError as exc:
+            if self._remote_profile == remote_selection.CHROMECAST_PROFILE:
+                listener.report_button_observation("listener_start_failed")
             if listener.is_running:
                 self._set_raw_listener_state("failed_running")
                 self._logger.exception(
@@ -1682,6 +1865,8 @@ class RC003App:
         BLE voice from starting.
         """
 
+        if getattr(sys, "frozen", False):
+            return
         self._set_runtime_input_state(hid_tap_state="starting")
         tap = frida_compat.RC003HidReportTap(
             self._on_direct_hid_report,
@@ -1875,6 +2060,8 @@ class RC003App:
             interception_armed=bool(self._direct_hid_interception_armed),
             interception_ready=bool(self._direct_hid_interception_ready),
         )
+        if self._runtime_hid_tap_state == "system_keys":
+            return
         signature = raw_input_windows.physical_signature(event)
         with self._input_arbitration_lock:
             if not self._raw_input_callback_is_current(
@@ -2828,6 +3015,7 @@ class RC003App:
         with self._input_arbitration_lock:
             with self._raw_input_lifecycle_lock:
                 self._raw_input_stopping = True
+                self._chromecast_raw_run = None
                 self._raw_input_generation += 1
                 self._cancel_raw_input_retry_locked()
         with self._button_action_lock:
@@ -2845,6 +3033,11 @@ class RC003App:
             failures.append(
                 "Doubao startup attempt did not settle; input owners retained"
             )
+        else:
+            try:
+                self._doubao_keyboard_host.close()
+            except (OSError, RuntimeError, TimeoutError):
+                failures.append("Doubao virtual keyboard did not close; owner retained")
 
         # Input loss is cancellation, not a click. Clear gesture timers before
         # listener shutdown emits forced releases, and release any Windows key
@@ -2964,7 +3157,8 @@ class RC003App:
         self._button_gestures.reset()
 
         physicalizer_state = "stopped"
-        if keyboard_release_complete and doubao_attempt_settled:
+        if (keyboard_release_complete and doubao_attempt_settled
+                and self._voice_shortcut.doubao_physicalizer is not None):
             try:
                 self._voice_shortcut.doubao_physicalizer.stop()
             except Exception:
@@ -3023,6 +3217,7 @@ class RC003App:
         failures: List[str] = []
         with self._voice_shortcut.lock:
             self._accept_ble_events = False
+            self._finish_device_mic_capture(publish=False)
             attempt = self._doubao_session.cancel_current()
             active_attempt = self._active_doubao_attempt_locked()
             cleanup_attempt = active_attempt
@@ -3171,6 +3366,9 @@ class RC003App:
 
         if not failures:
             with self._voice_shortcut.lock:
+                self._set_runtime_voice_active(False)
+                if self._current_voice_runtime_state() in bridge_runtime_status.VOICE_RUNTIME_BUSY_STATES:
+                    self._set_runtime_voice_result(bridge_runtime_status.VOICE_RUNTIME_NOT_TESTED)
                 self._apply_pending_voice_settings_if_idle_locked()
 
         self._logger.info("cleanup: attempted release of hotkey state and BLE/HID/audio")
@@ -3188,6 +3386,8 @@ class RC003App:
         self._publish_runtime_status(
             bridge_runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE
         )
+        with self._voice_shortcut.lock:
+            self._finish_device_mic_capture(publish=False)
         self._logger.info("BLE reported disconnected; requesting reconnect")
         self._supervisor.request_reconnect()
 
@@ -3656,6 +3856,8 @@ class RC003App:
                 "hotkey",
                 "playback",
             )
+        elif attempt.resource("keyboard") is not None:
+            attempt.add_cleanup_debts("hotkey")
         self._voice_shortcut.pending_tokens = attempt.snapshot.tokens
         self._voice_shortcut.pending_backend = _VOICE_HOTKEY_BACKEND_DOUBAO
         self._voice_shortcut.active_backend = _VOICE_HOTKEY_BACKEND_DOUBAO
@@ -3675,9 +3877,9 @@ class RC003App:
         reason: str,
     ) -> None:
         debts = attempt.cleanup_debt_snapshot()
-        generation = self._voice_shortcut.control_generation(
-            _VOICE_HOTKEY_BACKEND_DOUBAO
-        )
+        native_keyboard = attempt.snapshot.keyboard_target is not None
+        generation = (None if native_keyboard else self._voice_shortcut.control_generation(
+            _VOICE_HOTKEY_BACKEND_DOUBAO))
         if "playback" in debts:
             writer = self._voice_audio.writer
             if writer is None:
@@ -3706,7 +3908,9 @@ class RC003App:
                     self._supervisor.request_reconnect()
 
         released = True
-        if "hotkey" in debts:
+        if "hotkey" in debts and native_keyboard:
+            released = self._finish_rc003_virtual_keyboard(attempt)
+        elif "hotkey" in debts:
             try:
                 expected_markers = len(
                     tuple(
@@ -3779,11 +3983,23 @@ class RC003App:
             )
 
         with self._voice_shortcut.lock:
+            if native_keyboard:
+                if not cleanup_succeeded:
+                    result = bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED
+                elif self._voice_audio.writer is not None and self._voice_audio.writer.failure is not None:
+                    result = bridge_runtime_status.VOICE_RUNTIME_NOT_TESTED
+                elif self._voice_audio.stats.frames:
+                    result = bridge_runtime_status.VOICE_RUNTIME_SUCCESS
+                else:
+                    result = bridge_runtime_status.VOICE_RUNTIME_AUDIO_EMPTY
+                self._set_runtime_voice_result(
+                    result, provider=voice_program_manager.VOICE_PROGRAM_DOUBAO_IME,
+                )
             if cleanup_succeeded:
                 self._set_runtime_voice_active(False)
                 if not self._voice_audio_stream_active:
-                    stats = self._voice_audio.stats.summary()
-                    self._voice_shortcut.record_audio_result(int(stats["frames"]))
+                    if not native_keyboard:
+                        self._voice_shortcut.record_audio_result(self._voice_audio.stats.frames)
                     self._finish_voice_mic_gesture()
                     self._finish_doubao_diagnostic_after_cleanup_locked(
                         reason="asynchronous_release_complete",
@@ -4271,8 +4487,8 @@ class RC003App:
             with self._input_arbitration_lock:
                 if not self._direct_hid_interception_ready:
                     return
-        raw_mapping_bypassed = False
-        if event_source.startswith("raw_"):
+        raw_mapping_bypassed = event_source.startswith("raw_")
+        if raw_mapping_bypassed and self._runtime_hid_tap_state != "system_keys":
             with self._input_arbitration_lock:
                 if (
                     self._direct_hid_interception_armed
@@ -4283,8 +4499,6 @@ class RC003App:
                 # Raw Input can observe Windows' original key event, but it
                 # cannot suppress that event. Until the HID tap owns the
                 # report, every custom mapping must therefore fail closed.
-                raw_mapping_bypassed = True
-
                 if button_id in self._raw_fallback_buttons_down:
                     if not is_pressed:
                         self._cancel_raw_fallback_hold_guard_locked(button_id)
@@ -4330,9 +4544,13 @@ class RC003App:
                             button_id,
                             event_source,
                         )
+        self._observe_complete_button(button_id, is_pressed, event_source)
         if is_pressed:
             self._record_runtime_button(event_source)
         if button_id == "mic":
+            if (self._remote_profile == remote_selection.RC003_PROFILE
+                    and self._device_mic_event("press" if is_pressed else "release")):
+                return
             detection_handled, detection_captured = (
                 self._handle_key_detection_mic_event(
                     "physical_down" if is_pressed else "physical_up",
@@ -4524,7 +4742,14 @@ class RC003App:
                 if is_pressed
                 else self._button_combos.release(button_id)
             )
-            self._dispatch_button_combo_commands(commands)
+            receiver = self._hid_report_tap
+            if (not is_pressed and event_source == "hid_tap" and hid_usage is not None
+                    and isinstance(receiver, quarbor_input_windows.QuarborReceiver)
+                    and commands == [button_combo.ComboCommand.forward_release(button_id)]):
+                self._button_gestures.release(
+                    button_id, physical_hold_seconds=receiver.released_durations.get(hid_usage))
+            else:
+                self._dispatch_button_combo_commands(commands)
         self._apply_pending_settings_if_idle()
 
     def _block_input_until_release(self, buttons: set[str]) -> None:
@@ -4777,10 +5002,13 @@ class RC003App:
                 pass
             elif action.kind == key_mapping.ActionKind.KEY_COMBO:
                 win32_input.send_key_combo_tap(action.keys)
-            elif action.kind == key_mapping.ActionKind.TEXT:
+            elif action.kind in key_mapping.TEXT_INPUT_MODES:
                 if not self._accept_input_events:
                     return
-                win32_input.paste_text(action.text)
+                if action.kind == key_mapping.ActionKind.TYPE_TEXT:
+                    win32_input.type_text(action.text)
+                else:
+                    win32_input.paste_text(action.text)
             elif action.kind == key_mapping.ActionKind.ESCAPE:
                 win32_input.send_escape()
             elif action.kind == key_mapping.ActionKind.RETURN:
@@ -5046,6 +5274,73 @@ class RC003App:
 
     # -- ATVV control-channel events (mic button + audio start/stop) ------
 
+    def _finish_device_mic_capture(self, *, publish: bool) -> None:
+        request = self._device_mic_capture
+        if request is not None and publish:
+            device_mic_test.finish(self._config_root, request, self._device_mic_received)
+            self._device_mic_release_guard_until = time.monotonic() + _KEY_DETECTION_MIC_RELEASE_GRACE_SECONDS
+        self._device_mic_capture = None
+        self._device_mic_audio_started = False
+        self._device_mic_close_at = None
+        self._device_mic_received = False
+
+    def _device_mic_event(self, kind: str) -> bool:
+        with self._voice_shortcut.lock:
+            request = self._device_mic_capture
+            if request is None:
+                if kind == "release" and time.monotonic() < self._device_mic_release_guard_until:
+                    return True
+                if (kind not in ("press", "audio_started") or not self._selected_remote_key
+                        or self._runtime_voice_active or self._voice_mic_gesture_active
+                        or self._ble_session is None):
+                    return False
+                request = device_mic_test.pending(
+                    self._config_root, self._selected_remote_key, self._device_mic_connected_at)
+                if request is None:
+                    return False
+                self._device_mic_capture = request
+                if not request.accepting_audio() or device_mic_test.poll(self._config_root, request) is not None:
+                    if kind == "audio_started" or self._ble_session.session.mic_open:
+                        self._device_mic_close_at = time.monotonic()
+                        self._ble_session.send_mic_close_threadsafe()
+                    return True
+                if kind == "press" and not self._ble_session.session.mic_open:
+                    self._ble_session.send_mic_open_threadsafe()
+            if kind == "audio_started" and self._device_mic_close_at is None:
+                if request.accepting_audio() and device_mic_test.poll(self._config_root, request) is None:
+                    self._device_mic_audio_started = True
+                else:
+                    self._device_mic_close_at = time.monotonic()
+                    self._ble_session.send_mic_close_threadsafe()
+            elif kind == "audio_stopped":
+                self._finish_device_mic_capture(publish=True)
+            elif kind == "release" and self._device_mic_close_at is None:
+                self._device_mic_close_at = time.monotonic()
+                if self._ble_session is not None:
+                    self._ble_session.send_mic_close_threadsafe()
+            return True
+
+    def _expire_device_mic_capture(self) -> None:
+        with self._voice_shortcut.lock:
+            request = self._device_mic_capture
+            if request is None:
+                return
+            if self._ble_session is None or not self._accept_ble_events:
+                self._finish_device_mic_capture(publish=False)
+                return
+            now = time.monotonic()
+            if self._device_mic_close_at is None:
+                if request.accepting_audio() and device_mic_test.pending(
+                        self._config_root, self._selected_remote_key, self._device_mic_connected_at) == request:
+                    return
+                self._device_mic_close_at = now
+                self._ble_session.send_mic_close_threadsafe()
+                return
+            if not self._ble_session.session.mic_open:
+                self._finish_device_mic_capture(publish=True)
+            elif now - self._device_mic_close_at >= 2.0:
+                self._supervisor.request_reconnect()
+
     def _on_control_event(
         self,
         event: object,
@@ -5053,6 +5348,14 @@ class RC003App:
         _ble_generation: Optional[int] = None,
     ) -> None:
         if not self._accepts_ble_callback(_ble_generation):
+            return
+        if isinstance(event, MicButtonPressed) and self._device_mic_event("press"):
+            return
+        if isinstance(event, AudioStarted) and (
+            self._device_mic_capture is not None or event.reason == 3
+        ) and self._device_mic_event("audio_started"):
+            return
+        if isinstance(event, AudioStopped) and self._device_mic_event("audio_stopped"):
             return
         atvv_session_id = getattr(event, "session_id", None)
         reason = getattr(event, "reason", None)
@@ -5339,7 +5642,16 @@ class RC003App:
                         and not self._voice_mic_gesture_sources_down
                     ):
                         self._finish_voice_mic_gesture()
-                if runtime_voice_was_active:
+                native_doubao = (doubao_attempt is not None
+                                 and doubao_attempt.snapshot.keyboard_target is not None)
+                if native_doubao:
+                    if runtime_voice_was_active:
+                        self._set_runtime_voice_result(
+                            bridge_runtime_status.VOICE_RUNTIME_FINISHING if action_applied
+                            else bridge_runtime_status.VOICE_RUNTIME_HOST_STOP_FAILED,
+                            provider=voice_program_manager.VOICE_PROGRAM_DOUBAO_IME,
+                        )
+                elif runtime_voice_was_active:
                     wetype_result_recorded = self._voice_shortcut.record_audio_result(
                         int(stats["frames"])
                     )
@@ -5415,7 +5727,7 @@ class RC003App:
             audio.begin_observation(self._voice_operation_id)
         try:
             backend = effective_backend or self._configured_voice_hotkey_backend()
-            tokens = effective_hotkey_tokens or tuple(
+            tokens = effective_hotkey_tokens if effective_hotkey_tokens is not None else tuple(
                 (*self._voice_shortcut.hotkey.modifiers, self._voice_shortcut.hotkey.key))
             mode = str(provider_shortcut_mode or self._voice_shortcut.controller.trigger_mode.value)
             effective = (backend, tokens, mode, self._config.get('remote_recording_mode', 'hold'),
@@ -5439,7 +5751,7 @@ class RC003App:
             self._voice_attempt_id = ""
             return
         backend = effective_backend or self._configured_voice_hotkey_backend()
-        tokens = effective_hotkey_tokens or tuple(
+        tokens = effective_hotkey_tokens if effective_hotkey_tokens is not None else tuple(
             (*self._voice_shortcut.hotkey.modifiers, self._voice_shortcut.hotkey.key)
         )
         shortcut_mode = str(
@@ -5564,6 +5876,9 @@ class RC003App:
         self,
         attempt: rc003_doubao_session.DoubaoAttempt,
     ) -> bool:
+        keyboard = attempt.resource("keyboard")
+        if keyboard is not None:
+            return keyboard.healthy()
         generation, pid = attempt.target_identity()
         return bool(
             generation is not None
@@ -5590,6 +5905,16 @@ class RC003App:
             self._supervisor.request_reconnect()
             return False
         tokens = tuple(self._voice_shortcut.hotkey.modifiers) + (self._voice_shortcut.hotkey.key,)
+        keyboard_target = None
+        if doubao_voice_keyboard.installed_service() is not None:
+            try:
+                keyboard_target = doubao_voice_keyboard.focus.current_target()
+            except OSError:
+                self._logger.info("Doubao virtual keyboard: focused input is unavailable")
+                return False
+        if keyboard_target is None and getattr(sys, "frozen", False):
+            self._set_runtime_voice_result(bridge_runtime_status.VOICE_RUNTIME_HOST_START_FAILED)
+            return False
         session = self._ble_session
         arrival_watermark = int(
             getattr(session, "audio_arrival_watermark", -1)
@@ -5605,6 +5930,7 @@ class RC003App:
             ),
             send_device_open=bool(send_device_open),
             arrival_watermark=arrival_watermark,
+            keyboard_target=keyboard_target,
         )
         self._voice_pcm_forwarding_enabled = False
         self._voice_pcm_min_arrival_sequence = None
@@ -5690,6 +6016,31 @@ class RC003App:
             return {"hotkey"}
         return set()
 
+    def _finish_rc003_virtual_keyboard(self, attempt: rc003_doubao_session.DoubaoAttempt) -> bool:
+        keyboard = attempt.resource("keyboard")
+        if keyboard is None:
+            return True
+        deadline = time.monotonic() + 3.0
+        try:
+            result = None
+            while time.monotonic() < deadline:
+                result = keyboard.finish()
+                if result is not None:
+                    break
+                time.sleep(.025)
+            keyboard.abandon()
+            if not keyboard.keys_released():
+                return False
+            if result is not True and keyboard.sent:
+                captures = keyboard.active()
+                if captures and (keyboard.identity is None or keyboard.identity in captures):
+                    return False
+            attempt.release_resource("keyboard", keyboard)
+            return True
+        except (OSError, RuntimeError):
+            self._logger.exception("Doubao virtual keyboard release failed")
+        return False
+
     def _run_rc003_doubao_attempt(
         self,
         attempt: rc003_doubao_session.DoubaoAttempt,
@@ -5697,6 +6048,8 @@ class RC003App:
         existing_sink,
     ) -> None:
         snapshot = attempt.snapshot
+        keyboard_target = snapshot.keyboard_target
+        keyboard = None
         sink = existing_sink
         private_sink = False
         prepared = None
@@ -5731,121 +6084,164 @@ class RC003App:
             if not getattr(prepared, "ready", True):
                 outcome = "prepare_timeout"
                 return
-            if not self._prepare_doubao_voice_physicalizer(
-                snapshot.tokens, cancel_event=attempt.cancel_event
-            ):
-                outcome = (
-                    "cancelled_before_dispatch"
-                    if attempt.cancelled()
-                    else "physicalizer_failed"
-                )
-                return
-            physicalizer_generation = int(self._voice_shortcut.doubao_physicalizer.generation)
-            physicalizer_pid = self._voice_shortcut.doubao_physicalizer.target_pid
-            if (
-                physicalizer_pid is None
-                or not self._voice_shortcut.doubao_physicalizer.is_active_generation(
-                    physicalizer_generation
-                )
-            ):
-                outcome = "physicalizer_target_unavailable"
-                return
-            attempt.bind_physicalizer(
-                physicalizer_generation,
-                int(physicalizer_pid),
-            )
-            try:
-                watch = self._doubao_capture_watch_factory(int(physicalizer_pid))
-            except TypeError:
-                # Test/injected factories predating target scoping remain
-                # usable; the production factory always consumes the PID.
-                watch = self._doubao_capture_watch_factory()
-            watch.begin()
-            self._capture_voice_focus_before()
-            with self._voice_shortcut.lock:
-                if (
-                    not self._doubao_attempt_matches_locked(attempt)
-                    or not self._doubao_attempt_target_healthy(attempt)
-                ):
+            if keyboard_target is not None:
+                if prepared.input_target != keyboard_target:
+                    outcome = "input_field_changed"
+                    return
+                if not prepared.wait_settled(_DOUBAO_HOST_READY_TIMEOUT_SECONDS):
+                    outcome = "profile_preparation_pending"
+                    return
+                if not self._voice_shortcut.doubao_control.release_prepared(prepared):
                     outcome = "cancelled_before_dispatch"
                     return
-            try:
-                expected_markers = len(
-                    tuple(dict.fromkeys(win32_keys.resolve_vk_codes(snapshot.tokens)))
+                prepared = None
+                if attempt.cancelled():
+                    outcome = "cancelled_before_dispatch"
+                    return
+                keyboard = doubao_voice_keyboard.Session(
+                    keyboard_target, "hold", host=self._doubao_keyboard_host
                 )
-            except win32_keys.UnknownKeyTokenError:
-                expected_markers = 0
-            self._voice_shortcut.doubao_physicalizer.expect_markers("down", expected_markers)
-            trace_context = {
-                **self._diagnostic_trace.current_context(),
-                "action": voice_controller.VoiceHostAction.KEY_DOWN.value,
-            }
-            self._diagnostic_trace.emit(
-                "voice_hotkey_requested",
-                **trace_context,
-                backend=_VOICE_HOTKEY_BACKEND_DOUBAO,
-                tokens=list(snapshot.tokens),
-                source="rc003_doubao_session",
-            )
-            attempt.mark_dispatch_started()
-            dispatched = bool(
-                self._voice_shortcut.doubao_control.dispatch_prepared(
-                    prepared,
-                    cancelled=attempt.cancelled,
-                )
-            )
-            dispatch_may_have_sent = bool(
-                dispatched
-                or self._voice_shortcut.control_flag(
-                    "cleanup_pending",
-                    _VOICE_HOTKEY_BACKEND_DOUBAO,
-                )
-            )
-            generation = self._voice_shortcut.control_generation(
-                _VOICE_HOTKEY_BACKEND_DOUBAO
-            )
-            self._diagnostic_trace.emit(
-                "voice_hotkey_result",
-                **trace_context,
-                backend=_VOICE_HOTKEY_BACKEND_DOUBAO,
-                delivered=bool(dispatched),
-                generation=int(generation) if generation is not None else -1,
-                cleanup_pending=bool(
-                    self._voice_shortcut.control_flag(
-                        "cleanup_pending", _VOICE_HOTKEY_BACKEND_DOUBAO
+                self._logger.info("豆包快捷键已选定 mode=hold shortcut=%s read=%s",
+                                  keyboard.shortcut, keyboard.shortcut_read)
+                attempt.retain_resource("keyboard", keyboard)
+                attempt.mark_dispatch_started()
+                capture_deadline = None
+                while time.monotonic() < (capture_deadline or keyboard.start_deadline):
+                    with self._voice_shortcut.lock:
+                        if not self._doubao_attempt_matches_locked(attempt):
+                            break
+                        keyboard.poll_start(True)
+                    if keyboard.take_press_report():
+                        self._logger.info("内置键盘已发送豆包快捷键 mode=hold shortcut=%s", keyboard.shortcut)
+                    dispatched = dispatch_may_have_sent = keyboard.sent
+                    if keyboard.sent and capture_deadline is None:
+                        capture_deadline = time.monotonic() + _DOUBAO_HOST_READY_TIMEOUT_SECONDS
+                    if keyboard.confirm():
+                        self._logger.info("豆包已收到快捷键并开麦 mode=hold shortcut=%s", keyboard.shortcut)
+                        break
+                    attempt.cancel_event.wait(_DOUBAO_HOST_READY_POLL_SECONDS)
+                else:
+                    outcome = "host_not_ready"
+                    return
+                if attempt.cancelled() or keyboard.identity is None:
+                    outcome = "cancelled_waiting_host"
+                    return
+            else:
+                if not self._prepare_doubao_voice_physicalizer(
+                    snapshot.tokens, cancel_event=attempt.cancel_event
+                ):
+                    outcome = (
+                        "cancelled_before_dispatch"
+                        if attempt.cancelled()
+                        else "physicalizer_failed"
                     )
-                ),
-            )
-            if not dispatched:
-                outcome = (
-                    "cancelled_before_dispatch"
-                    if attempt.cancelled()
-                    else (
-                        "dispatch_uncertain"
-                        if dispatch_may_have_sent
-                        else "dispatch_failed"
+                    return
+                physicalizer_generation = int(self._voice_shortcut.doubao_physicalizer.generation)
+                physicalizer_pid = self._voice_shortcut.doubao_physicalizer.target_pid
+                if (
+                    physicalizer_pid is None
+                    or not self._voice_shortcut.doubao_physicalizer.is_active_generation(
+                        physicalizer_generation
                     )
-                )
-                return
-            attempt.transition(rc003_doubao_session.WAITING_HOST)
-            deadline = time.monotonic() + _DOUBAO_HOST_READY_TIMEOUT_SECONDS
-            host_ready = False
-            while not attempt.cancelled() and time.monotonic() < deadline:
-                if not self._doubao_attempt_target_healthy(attempt):
+                ):
                     outcome = "physicalizer_target_unavailable"
                     return
-                watch.poll(time.monotonic())
-                if watch.identity is not None and watch.status == "tracking":
-                    host_ready = True
-                    break
-                attempt.cancel_event.wait(_DOUBAO_HOST_READY_POLL_SECONDS)
-            if not host_ready:
-                outcome = (
-                    "cancelled_waiting_host"
-                    if attempt.cancelled()
-                    else "host_not_ready"
+                attempt.bind_physicalizer(
+                    physicalizer_generation,
+                    int(physicalizer_pid),
                 )
-                return
+                try:
+                    watch = self._doubao_capture_watch_factory(int(physicalizer_pid))
+                except TypeError:
+                    # Test/injected factories predating target scoping remain
+                    # usable; the production factory always consumes the PID.
+                    watch = self._doubao_capture_watch_factory()
+                watch.begin()
+                self._capture_voice_focus_before()
+                with self._voice_shortcut.lock:
+                    if (
+                        not self._doubao_attempt_matches_locked(attempt)
+                        or not self._doubao_attempt_target_healthy(attempt)
+                    ):
+                        outcome = "cancelled_before_dispatch"
+                        return
+                try:
+                    expected_markers = len(
+                        tuple(dict.fromkeys(win32_keys.resolve_vk_codes(snapshot.tokens)))
+                    )
+                except win32_keys.UnknownKeyTokenError:
+                    expected_markers = 0
+                self._voice_shortcut.doubao_physicalizer.expect_markers("down", expected_markers)
+                trace_context = {
+                    **self._diagnostic_trace.current_context(),
+                    "action": voice_controller.VoiceHostAction.KEY_DOWN.value,
+                }
+                self._diagnostic_trace.emit(
+                    "voice_hotkey_requested",
+                    **trace_context,
+                    backend=_VOICE_HOTKEY_BACKEND_DOUBAO,
+                    tokens=list(snapshot.tokens),
+                    source="rc003_doubao_session",
+                )
+                attempt.mark_dispatch_started()
+                dispatched = bool(
+                    self._voice_shortcut.doubao_control.dispatch_prepared(
+                        prepared,
+                        cancelled=attempt.cancelled,
+                    )
+                )
+                dispatch_may_have_sent = bool(
+                    dispatched
+                    or self._voice_shortcut.control_flag(
+                        "cleanup_pending",
+                        _VOICE_HOTKEY_BACKEND_DOUBAO,
+                    )
+                )
+                generation = self._voice_shortcut.control_generation(
+                    _VOICE_HOTKEY_BACKEND_DOUBAO
+                )
+                self._diagnostic_trace.emit(
+                    "voice_hotkey_result",
+                    **trace_context,
+                    backend=_VOICE_HOTKEY_BACKEND_DOUBAO,
+                    delivered=bool(dispatched),
+                    generation=int(generation) if generation is not None else -1,
+                    cleanup_pending=bool(
+                        self._voice_shortcut.control_flag(
+                            "cleanup_pending", _VOICE_HOTKEY_BACKEND_DOUBAO
+                        )
+                    ),
+                )
+                if not dispatched:
+                    outcome = (
+                        "cancelled_before_dispatch"
+                        if attempt.cancelled()
+                        else (
+                            "dispatch_uncertain"
+                            if dispatch_may_have_sent
+                            else "dispatch_failed"
+                        )
+                    )
+                    return
+                attempt.transition(rc003_doubao_session.WAITING_HOST)
+                deadline = time.monotonic() + _DOUBAO_HOST_READY_TIMEOUT_SECONDS
+                host_ready = False
+                while not attempt.cancelled() and time.monotonic() < deadline:
+                    if not self._doubao_attempt_target_healthy(attempt):
+                        outcome = "physicalizer_target_unavailable"
+                        return
+                    watch.poll(time.monotonic())
+                    if watch.identity is not None and watch.status == "tracking":
+                        host_ready = True
+                        break
+                    attempt.cancel_event.wait(_DOUBAO_HOST_READY_POLL_SECONDS)
+                if not host_ready:
+                    outcome = (
+                        "cancelled_waiting_host"
+                        if attempt.cancelled()
+                        else "host_not_ready"
+                    )
+                    return
             session = self._ble_session
             readiness_watermark = int(
                 getattr(session, "audio_arrival_watermark", snapshot.arrival_watermark)
@@ -5886,13 +6282,14 @@ class RC003App:
                 self._voice_shortcut.pending_tokens = None
                 self._voice_shortcut.pending_backend = None
                 self._voice_shortcut.begin_runtime(_VOICE_HOTKEY_BACKEND_DOUBAO)
-                generation = self._voice_shortcut.control_generation(
-                    _VOICE_HOTKEY_BACKEND_DOUBAO
-                )
-                self._voice_shortcut.track_generation(
-                    generation,
-                    _VOICE_HOTKEY_BACKEND_DOUBAO,
-                )
+                if keyboard is None:
+                    generation = self._voice_shortcut.control_generation(
+                        _VOICE_HOTKEY_BACKEND_DOUBAO
+                    )
+                    self._voice_shortcut.track_generation(
+                        generation,
+                        _VOICE_HOTKEY_BACKEND_DOUBAO,
+                    )
                 self._voice_shortcut.ui_confirmation = "confirmed"
                 self._voice_pcm_min_arrival_sequence = readiness_watermark
                 self._voice_pcm_forwarding_enabled = True
@@ -5907,9 +6304,10 @@ class RC003App:
                     backend=_VOICE_HOTKEY_BACKEND_DOUBAO,
                 )
                 if not self._arm_voice_hold_watchdog_locked():
-                    self._force_voice_hold_release_locked(
-                        "voice hold safety timer unavailable"
-                    )
+                    if keyboard is None:
+                        self._force_voice_hold_release_locked(
+                            "voice hold safety timer unavailable"
+                        )
                     outcome = "watchdog_failed"
                     return
                 if snapshot.send_device_open and self._ble_session is not None:
@@ -5932,13 +6330,18 @@ class RC003App:
             self._logger.exception("Doubao asynchronous voice start failed")
         finally:
             if not committed:
-                cleanup_debts.update(
-                    self._finish_cancelled_doubao_control(
-                        attempt,
-                        prepared,
-                        dispatched=dispatched,
+                if keyboard is not None:
+                    if not self._finish_rc003_virtual_keyboard(attempt):
+                        with self._voice_shortcut.lock:
+                            self._request_active_doubao_cleanup_locked(attempt, reason="voice start cancelled")
+                elif keyboard_target is None or prepared is not None:
+                    cleanup_debts.update(
+                        self._finish_cancelled_doubao_control(
+                            attempt,
+                            prepared,
+                            dispatched=dispatched,
+                        )
                     )
-                )
                 if private_sink and sink is not None:
                     try:
                         sink.close()
@@ -6026,7 +6429,14 @@ class RC003App:
             self._logger.warning("voice startup rejected: %s", issue)
             self._set_runtime_voice_result(bridge_runtime_status.VOICE_RUNTIME_HOST_START_FAILED)
             return False
-        self._ensure_voice_diagnostic_attempt()
+        provider = voice_program_manager.normalize_voice_program_settings(
+            self._config.get("voice_program"))["provider"]
+        missing_shortcut = (
+            self._remote_profile == remote_selection.RC003_PROFILE
+            and provider in {voice_program_manager.VOICE_PROGRAM_WETYPE, voice_program_manager.VOICE_PROGRAM_SOGOU}
+            and not config.voice_hotkey_for_provider(self._config, provider, trigger="hold")
+        )
+        self._ensure_voice_diagnostic_attempt(effective_hotkey_tokens=() if missing_shortcut else None)
         if not self._accept_input_events or not self._accept_ble_events:
             self._voice_pcm_forwarding_enabled = False
             self._finish_voice_diagnostic_attempt(
@@ -6056,6 +6466,11 @@ class RC003App:
                 )
                 return False
             self._voice_shortcut.pending_tokens = None
+
+        if missing_shortcut:
+            self._set_runtime_voice_result(bridge_runtime_status.VOICE_RUNTIME_SHORTCUT_MISSING)
+            self._finish_voice_diagnostic_attempt("failed_before_send", reason="shortcut_missing")
+            return False
 
         if (
             self._remote_profile == remote_selection.RC003_PROFILE
@@ -6356,6 +6771,12 @@ class RC003App:
         """Queue one immutable PCM frame without blocking the BLE worker."""
 
         with self._voice_shortcut.lock:
+            if self._device_mic_capture is not None:
+                if (self._device_mic_audio_started and self._device_mic_capture.accepting_audio()
+                        and self._accepts_ble_callback(_ble_generation)
+                        and len(samples) > 0):
+                    self._device_mic_received = True
+                return
             sink = self._voice_audio.sink
             doubao_attempt = self._active_doubao_attempt_locked()
             if (

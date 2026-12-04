@@ -7,7 +7,7 @@ name = "remote-mic-rc003"
 version = "0.1.0"
 description = "Remote Mic - Xiaomi RC003 Windows client (partially real-device-verified source/build candidate)"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 license = { text = "GPL-3.0-only" }
 
 [tool.setuptools.packages.find]

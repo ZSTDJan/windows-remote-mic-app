@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 from . import remote_selection, raw_input_windows
 
@@ -36,14 +37,14 @@ _QUERY_PREFIX = r'''
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-function Ref($value) {
+function Ref($value,[int]$digits=12) {
  $id = [guid]$value; $hex = $id.ToString('N')
  $prefix = [Text.Encoding]::UTF8.GetBytes("RemoteMic physical remote v1`0")
  $data = New-Object byte[] ($prefix.Length + 16)
  [Array]::Copy($prefix,$data,$prefix.Length)
  for($i=0;$i -lt 16;$i++) { $data[$prefix.Length+$i]=[Convert]::ToByte($hex.Substring($i*2,2),16) }
  $sha=[Security.Cryptography.SHA256]::Create()
- try { return ([BitConverter]::ToString($sha.ComputeHash($data))).Replace('-','').ToLower().Substring(0,12) }
+ try { return ([BitConverter]::ToString($sha.ComputeHash($data))).Replace('-','').ToLower().Substring(0,$digits) }
  finally { $sha.Dispose() }
 }
 $r=@{registry_state='unknown'; registry_kind='unknown'; registry_value=-1; nodes=@(); adapters=@(); drivers=@(); events=@(); errors=@()}
@@ -141,7 +142,19 @@ Snapshot 'complete'
 # retained solely for projection tests, not used by runtime collection.
 _QUERY = _QUERY_PREFIX + _REGISTRY_QUERY + _PNP_QUERY + _DRIVERS_QUERY + _EVENTS_QUERY
 _QUERY_PARTS = (('registry', _REGISTRY_QUERY, 3), ('events', _EVENTS_QUERY, 5),
-                ('drivers', _DRIVERS_QUERY, 5), ('pnp', _PNP_QUERY, 8))
+                ('drivers', _DRIVERS_QUERY, 5), ('pnp', _PNP_QUERY, 8), ('radio', None, 8))
+
+
+def radio_snapshot(entity="", timeout=8):
+    from . import bluetooth_radio_diagnostics as radios
+    try:
+        raw = _environment(_QUERY_PREFIX + radios.query(entity), timeout=timeout, snapshots=True,
+                           keep_failed_snapshots=True)
+    except subprocess.TimeoutExpired:
+        raw = {"error": "query_timeout"}
+    except Exception:
+        raw = {"error": "query_failed"}
+    return radios.project(raw)
 
 
 def _raw_snapshot(entity):
@@ -168,14 +181,30 @@ def _raw_snapshot(entity):
 
 def _hid_driver_snapshot():
     """Fingerprint the fixed on-disk HID driver before any slow PnP query."""
-    from .chromecast_hid_tap_windows import MODULE, _KNOWN_LAYOUTS
-    from .frida_hid_tap_runtime import sha256_file
+    module = (Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" /
+              "umdf" / "microsoft.bluetooth.profiles.hidovergatt.dll")
+    return _driver_snapshot(module, hid_layout=True)
+
+
+def _bthport_driver_snapshot():
+    """Identify the driver that produces 402, independently of the HID driver."""
+    module = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "drivers" / "bthport.sys"
+    return _driver_snapshot(module)
+
+
+def _driver_snapshot(module, *, hid_layout=False):
+    from hashlib import file_digest
+
     row = {"scope": "on_disk_not_loaded_module"}
     try:
-        row["sha256"] = sha256_file(MODULE)
-        row["known_layout"] = row["sha256"] in _KNOWN_LAYOUTS
+        with module.open("rb") as stream:
+            row["sha256"] = file_digest(stream, "sha256").hexdigest()
+        if hid_layout and not getattr(sys, "frozen", False):
+            from .chromecast_hid_tap_windows import _KNOWN_LAYOUTS
+
+            row["known_layout"] = row["sha256"] in _KNOWN_LAYOUTS
         import pefile
-        image = pefile.PE(str(MODULE), fast_load=True)
+        image = pefile.PE(str(module), fast_load=True)
         try:
             row["machine"] = int(image.FILE_HEADER.Machine)
             image.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY['IMAGE_DIRECTORY_ENTRY_RESOURCE']])
@@ -234,7 +263,7 @@ $r | ConvertTo-Json -Depth 4 -Compress
 '''
 
 
-def _environment(query=_QUERY, *, timeout=25, snapshots=None):
+def _environment(query=_QUERY, *, timeout=25, snapshots=None, keep_failed_snapshots=False):
     global _child
     snapshots = query == _QUERY if snapshots is None else snapshots
     executable = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
@@ -269,7 +298,7 @@ def _environment(query=_QUERY, *, timeout=25, snapshots=None):
     # stage even when a later system query hangs. Exit-event queries stay atomic.
     if expired is not None and not snapshots:
         raise expired
-    if process.returncode != 0 and expired is None:
+    if process.returncode != 0 and expired is None and not keep_failed_snapshots:
         return {"error": "query_failed"}
     if len(output) > (262144 if snapshots else 65536):
         return {"error": "query_size_limit"}
@@ -285,10 +314,12 @@ def _environment(query=_QUERY, *, timeout=25, snapshots=None):
         if snapshot is not None:
             if expired is not None:
                 snapshot.update(error="query_timeout", partial=True)
+            elif keep_failed_snapshots and process.returncode != 0:
+                snapshot.update(error="query_cancelled" if _closing else "query_failed", partial=True)
             return snapshot
         if expired is not None:
             raise expired
-        return {"error": "query_failed"}
+        return {"error": "query_cancelled" if keep_failed_snapshots and _closing else "query_failed"}
     return json.loads(output.decode("utf-8-sig"))
 
 
@@ -327,6 +358,7 @@ def _collect(entity, cause, requested_at):
               "scope": "read_only_snapshot_not_proof_of_driver_setting_effect"}
     common["capture_settings"] = capture_settings_snapshot()
     common["hid_driver"] = _hid_driver_snapshot()
+    common["bthport_driver"] = _bthport_driver_snapshot()
     try:
         common["raw_input"] = _raw_snapshot(entity)
     except Exception:
@@ -338,7 +370,8 @@ def _collect(entity, cause, requested_at):
         logger.info('Chromecast system query: device_ref=%s cause=%s part=%s state=begin deadline_ms=%s',
                     entity[:12], cause, name, timeout * 1000)
         try:
-            environment = _environment(_QUERY_PREFIX + query, timeout=timeout, snapshots=True)
+            environment = (radio_snapshot(entity, timeout) if name == "radio" else
+                           _environment(_QUERY_PREFIX + query, timeout=timeout, snapshots=True))
         except subprocess.TimeoutExpired:
             environment = {"error": "query_timeout"}
         except Exception:

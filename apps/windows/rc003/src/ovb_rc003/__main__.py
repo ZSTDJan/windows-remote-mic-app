@@ -98,6 +98,7 @@ Dry-run, diagnostics and help touch neither application nor bridge ownership.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 import uuid
@@ -211,12 +212,8 @@ def _dry_run() -> int:
         device_catalog,
         device_profile,
         dev_session,
-        doubao_rpc,
         element_navigation_control_windows,
         element_navigation_runtime,
-        frida_compat,
-        frida_hid_tap_injector,
-        hid_source_injector,
         hid_elevation_windows,
         hid_helper_consumers,
         hid_identity,
@@ -283,6 +280,8 @@ def _qt_runtime_check() -> int:
 def _register_current_hid_helper_consumer() -> None:
     """Best-effort registration for a frozen installed or portable copy."""
 
+    if getattr(sys, "frozen", False):
+        return  # Published Windows-API inputs do not own the old helper task.
     from . import config, hid_helper_consumers
 
     try:
@@ -811,6 +810,16 @@ def _handoff_previous_application(
 
 def main() -> None:
     args = dev_session.consume_marker(sys.argv[1:])
+    if getattr(sys, "frozen", False) and any(flag in args for flag in (
+        "--rc003-source-injector", "--rc003-hid-injector",
+        "--install-hid-helper", "--doubao-handsfree-finish",
+    )):
+        raise SystemExit(INVALID_ARGUMENTS_EXIT_CODE)
+    if args[:1] == ["--recover-xiaomi-input-device"]:
+        from . import xiaomi_input_recovery_windows
+        if len(args) != 2:
+            raise SystemExit(2)
+        raise SystemExit(xiaomi_input_recovery_windows.run_worker(args[1]))
     if any(flag in args for flag in ('--receiver-startup-report', '--receiver-report-worker')):
         from . import receiver_startup_report
         if not args or args[0] not in (receiver_startup_report.FLAG, receiver_startup_report.CHILD_FLAG):
@@ -1065,13 +1074,11 @@ def _run_settings(
         return
     if getattr(sys, "frozen", False) and sys.platform == "win32":
         try:
-            # Both token states are supported. The HID injector chooses the
-            # direct child or registered helper from the actual process token.
-            hid_elevation_windows.query_process_elevated()
+            elevated = hid_elevation_windows.query_process_elevated()
         except Exception:  # noqa: BLE001 - the desktop startup must fail closed
             single_instance.show_bridge_startup_blocked_notice(
                 "无法确认无线麦当前的权限状态。\n\n"
-                "请关闭程序后重新普通双击打开。"
+                "请关闭程序后重新打开。"
             )
             raise SystemExit(DESKTOP_PERMISSION_UNAVAILABLE_EXIT_CODE)
         try:
@@ -1090,6 +1097,21 @@ def _run_settings(
                     "无线麦正在安装或卸载。完成后再打开。"
                 )
             raise SystemExit(INSTALLER_MAINTENANCE_ACTIVE_EXIT_CODE)
+        if not elevated:
+            # Only the regular desktop modes are relaunched. Build diagnostics
+            # and maintenance commands have already returned from main().
+            arguments = (
+                "--bridge" if start_bridge else ("--background" if start_hidden else "--settings")
+            )
+            try:
+                os.startfile(sys.executable, "runas", arguments)
+            except OSError:
+                if not start_hidden:
+                    single_instance.show_bridge_startup_blocked_notice(
+                        "无线麦需要 Windows 管理员授权。请重新打开并在 Windows 提示中选择“是”。"
+                    )
+                raise SystemExit(DESKTOP_PERMISSION_UNAVAILABLE_EXIT_CODE) from None
+            return
 
     def run_owned_application() -> None:
         with single_instance.ApplicationInstanceGuard():

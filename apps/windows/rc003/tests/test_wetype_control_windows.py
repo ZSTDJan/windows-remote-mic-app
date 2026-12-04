@@ -341,6 +341,19 @@ class StaThreadTests(unittest.TestCase):
             self.assertTrue(source.settled.wait(1))
         self.assertEqual(manager.activations, [DOUBAO_PROFILE])
 
+    def test_voice_activation_keeps_the_input_field_captured_by_the_caller(self):
+        target = object()
+        manager = FakeProfileManager([PREVIOUS_PROFILE], [DOUBAO_PROFILE])
+        with (mock.patch.object(wetype_control_windows, "_InputProfileManager", return_value=manager),
+              mock.patch.object(wetype_control_windows, "_profile_registry_text", side_effect=profile_registry_text),
+              mock.patch.object(directed, "current_target") as current,
+              mock.patch.object(directed, "activate_for_target", return_value=(True, target)) as activate):
+            operation = wetype_control_windows.begin_doubao_voice_activation(target)
+            self.assertTrue(operation.result(0.5))
+        current.assert_not_called()
+        self.assertEqual(activate.call_args.kwargs["expected"], target)
+        self.assertIs(operation.input_target, target)
+
     def test_callback_runs_on_a_different_thread(self):
         caller_thread = threading.get_ident()
         worker_thread = wetype_control_windows._run_on_sta_thread(

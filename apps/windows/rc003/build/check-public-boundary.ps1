@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Scans apps/windows/rc003 for content that must never ship in this public,
@@ -108,12 +108,17 @@ $elevationMarkers = @("runas", "ShellExecute", "IsUserAnAdmin", "RequireAdminist
 $reviewedElevationMarkers = @{
     # User-selected EXE launch: fixed ordinary open verb, no elevation request.
     "src/ovb_rc003/action_executor.py" = @("ShellExecute")
+    "src/ovb_rc003/shell_targets.py" = @("ShellExecute")
     "src/ovb_rc003/chromecast_pipe_windows.py" = @("runas", "ShellExecute")
     # Source-only one-shot HID worker; fixed launcher and authenticated pipe.
     "src/ovb_rc003/hid_source_injector.py" = @("runas", "ShellExecute")
     "scripts/sogou_normal_submit_test.py" = @("IsUserAnAdmin")
     "scripts/sogou_stop_probe.py" = @("IsUserAnAdmin")
 }
+$reviewedUseShellExecuteFalseRelativePaths = @(
+    # Test fixture starts only its own child process with Shell execution explicitly disabled.
+    "tests/fixtures/device_read_capture_driver.ps1"
+)
 $autostartMarkers = @("CurrentVersion\Run", "userstartup")
 
 # Generated/build-output directories - never source, always safe to
@@ -258,9 +263,27 @@ function Remove-CommentLines {
     return ($kept -join "`n")
 }
 
+function Get-PublicBoundaryFiles {
+    param([string]$Root)
+
+    $remaining = New-Object 'System.Collections.Generic.Stack[string]'
+    $remaining.Push($Root)
+    while ($remaining.Count -gt 0) {
+        foreach ($entry in (Get-ChildItem -LiteralPath $remaining.Pop())) {
+            if ($entry.PSIsContainer) {
+                if (-not (Test-ExcludedGeneratedPath -FullName $entry.FullName -ExcludedDirNames $excludedDirNames)) {
+                    $remaining.Push($entry.FullName)
+                }
+            } else {
+                $entry
+            }
+        }
+    }
+}
+
 Push-Location $ProjectRoot
 try {
-    $allFiles = Get-ChildItem -Recurse -File | Where-Object {
+    $allFiles = Get-PublicBoundaryFiles -Root $ProjectRoot | Where-Object {
         $relativePath = Get-NormalizedRelativePath -FullName $_.FullName -Root $ProjectRoot
         $isExcludedRootFile = @(
             $excludedRootFilePatterns | Where-Object { $relativePath -like $_ }
@@ -342,7 +365,19 @@ try {
                 }
             }
             foreach ($marker in $elevationMarkers) {
-                if ($effectiveText.Contains($marker) -and
+                $elevationText = $effectiveText
+                if (($marker -eq "runas") -and ($relativePath -eq "src/ovb_rc003/__main__.py")) {
+                    # The desktop asks Windows to reopen this executable after user approval.
+                    $desktopRelaunch = 'os.startfile(sys.executable, "runas", arguments)'
+                    $elevationText = ([regex][regex]::Escape($desktopRelaunch)).Replace($elevationText, "", 1)
+                }
+                if (
+                    ($marker -eq "ShellExecute") -and
+                    ($reviewedUseShellExecuteFalseRelativePaths -contains $relativePath)
+                ) {
+                    $elevationText = ([regex]'\bUseShellExecute\s*=\s*false\b').Replace($elevationText, "", 1)
+                }
+                if ($elevationText.Contains($marker) -and
                     -not ($reviewedElevationMarkers[$relativePath] -contains $marker)) {
                     $violations.Add("elevation marker ('$marker') in: $($file.FullName)")
                 }

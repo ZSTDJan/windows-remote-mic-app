@@ -375,13 +375,15 @@ def selected_raw_path(paths: list[str], key: str, *, resolve=None, diagnostic: d
 async def _scan_paired(*, diagnostic=None) -> list[dict]:
     diagnostic = diagnostic or _ScanDiagnostic()
     diagnostic.stage("winrt_import")
-    from . import ble_transport_winrt, identity
+    from . import ble_transport_winrt, identity, google_tv_remote
     winrt = ble_transport_winrt._import_winrt()
     diagnostic.stage("selector")
     selector = winrt.bluetooth_le_device.get_device_selector_from_pairing_state(True)
     diagnostic.stage("enumerate")
     devices = await winrt.device_information.find_all_async_aqs_filter_and_additional_properties(
-        selector, ["System.Devices.Aep.ContainerId"])
+        selector, ["System.Devices.Aep.ContainerId", "System.Devices.Aep.IsConnected"])
+    from winrt.system import unbox_boolean
+
     diagnostic.stage("device_rows")
     rows = {}
     for info in devices:
@@ -396,11 +398,20 @@ async def _scan_paired(*, diagnostic=None) -> list[dict]:
             continue
         name = getattr(info, "name", "") or ""
         profile = (RC003_PROFILE if identity.matches_rc003_name(name) else
-                   CHROMECAST_PROFILE if str(name).strip().casefold() == "chromecast remote" else "")
+                   CHROMECAST_PROFILE if str(name).strip().casefold() in
+                   ("chromecast remote", google_tv_remote.BLUETOOTH_NAME.casefold()) else "")
         diagnostic.record["supported" if profile else "unsupported"] += 1
         # Unsupported names are display-only; saved selection still contains only digests/profiles.
         row = {"key": key, "profile": profile,
                "label": label(key, profile) if profile else _unsupported_label(name, key)}
+        try:
+            value = dict(info.properties).get("System.Devices.Aep.IsConnected")
+            connected = value if type(value) is bool else unbox_boolean(value) if value is not None else None
+        except (AttributeError, TypeError, ValueError, OSError):
+            connected = None
+        row["connected"] = connected
+        if key in rows and rows[key]["connected"] != connected:
+            row["connected"] = None
         if key in rows and rows[key]["profile"] != row["profile"]:
             raise SelectionError("同一设备的类型信息存在冲突，请重新检查。")
         rows[key] = row
@@ -550,7 +561,9 @@ def _read_scan_result(result_path: str, returncode: int) -> list[dict]:
         raise SelectionError("设备列表读取失败，请重试。")
     keys = set()
     for row in rows:
-        if (not isinstance(row, dict) or set(row) != {"key", "profile", "label"}
+        if (not isinstance(row, dict) or set(row) - {"key", "profile", "label", "connected"}
+                or not {"key", "profile", "label"} <= set(row)
+                or (row.get("connected") is not None and type(row["connected"]) is not bool)
                 or not valid_key(row.get("key")) or row["key"] in keys
                 or row.get("profile") not in KNOWN_PROFILES | {""}):
             raise SelectionError("设备列表读取失败，请重试。")

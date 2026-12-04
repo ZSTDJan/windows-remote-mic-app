@@ -50,7 +50,7 @@ _OPEN_APPLICATION_DISPLAY = f"打开{product_identity.DISPLAY_NAME}"
 # ``方向上`` back into a generic ``key_combo`` just because the platform uses
 # a key event to deliver it.
 _REFERENCE_ACTION_LABELS: Dict[key_mapping.ActionKind, str] = {
-    key_mapping.ActionKind.TEXT: "输入文字",
+    key_mapping.ActionKind.TEXT: "预设文字",
     key_mapping.ActionKind.OPEN_PROGRAM: "打开程序",
     key_mapping.ActionKind.ESCAPE: "Escape",
     key_mapping.ActionKind.RETURN: "回车",
@@ -130,7 +130,7 @@ ACTION_OPTION_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "右键菜单",
         ),
     ),
-    ("文字输入", ("输入文字",)),
+    ("文字输入", (_REFERENCE_ACTION_LABELS[key_mapping.ActionKind.TEXT],)),
     (
         "系统与媒体",
         (
@@ -190,6 +190,7 @@ def voice_hotkey_for_trigger_mode(trigger_mode: key_mapping.VoiceTriggerMode) ->
 _VOICE_DISPLAY = "语音（使用专用组合键）"
 _VOICE_HOLD_DISPLAY = "按住说话"
 _REMOVED_VOICE_DISPLAY = "已停用：旧语音配置（请重新选择）"
+UNRECOGNIZED_ACTION_DISPLAY = "动作无法识别"
 _PRIMARY_VOICE_DISPLAYS = (_VOICE_HOLD_DISPLAY,)
 
 # Secondary gestures are optional.  Keep an explicit display value in the
@@ -246,7 +247,8 @@ def _action_to_display(action: key_mapping.ButtonAction) -> str:
         return _VOICE_HOLD_DISPLAY
     if action.kind == key_mapping.ActionKind.QUICKER_URI:
         return action.uri
-    reference_label = _REFERENCE_ACTION_LABELS.get(action.kind)
+    kind = key_mapping.ActionKind.TEXT if action.kind in key_mapping.TEXT_INPUT_MODES else action.kind
+    reference_label = _REFERENCE_ACTION_LABELS.get(kind)
     if reference_label is not None:
         return reference_label
     # Make old configs readable even before the loader has had a chance to
@@ -384,6 +386,7 @@ def _validated_button_action(
     base_bindings: Optional[dict] = None,
     text_content: Optional[str] = None,
     program_path: Optional[str] = None,
+    text_input_mode: Optional[str] = None,
 ) -> Optional[key_mapping.ButtonAction]:
     """Parse one editor field using the same rules as the final save."""
 
@@ -406,6 +409,7 @@ def _validated_button_action(
             f"{trigger_label}：旧语音配置已停用，请重新选择",
         )
 
+    original = None
     if base_bindings is not None:
         original = key_mapping.button_action_for(
             base_bindings, button_id, key_mapping.ButtonTrigger(trigger)
@@ -425,22 +429,27 @@ def _validated_button_action(
         raise SettingsValidationError(button_id, message) from exc
 
     if action.kind == key_mapping.ActionKind.TEXT:
-        if text_content is None and base_bindings is not None:
-            original = key_mapping.button_action_for(
-                base_bindings, button_id, key_mapping.ButtonTrigger(trigger)
-            )
-            text_content = original.text if original.kind == key_mapping.ActionKind.TEXT else ""
+        kind = key_mapping.ActionKind.TEXT
+        if original is not None and original.kind in key_mapping.TEXT_INPUT_MODES:
+            kind = original.kind
+            if text_content is None:
+                text_content = original.text
+        if text_input_mode == "typing":
+            kind = key_mapping.ActionKind.TYPE_TEXT
+        elif text_input_mode == "paste":
+            kind = key_mapping.ActionKind.TEXT
+        elif text_input_mode is not None:
+            raise SettingsValidationError(button_id, f"{trigger_label}：请选择文字输入方式。")
         try:
-            content = key_mapping.validate_preset_text(text_content)
+            content = key_mapping.validate_preset_text(
+                text_content, typing=kind == key_mapping.ActionKind.TYPE_TEXT,
+            )
         except ValueError as exc:
             raise SettingsValidationError(button_id, f"{trigger_label}：{exc}") from exc
-        action = key_mapping.ButtonAction(key_mapping.ActionKind.TEXT, text=content)
+        action = key_mapping.ButtonAction(kind, text=content)
 
     if action.kind == key_mapping.ActionKind.OPEN_PROGRAM:
-        if program_path is None and base_bindings is not None:
-            original = key_mapping.button_action_for(
-                base_bindings, button_id, key_mapping.ButtonTrigger(trigger)
-            )
+        if program_path is None and original is not None:
             program_path = original.program_path
         try:
             path = key_mapping.normalize_program_path(program_path)
@@ -472,15 +481,35 @@ def button_action_validation_message(
     base_bindings: Optional[dict] = None,
     text_content: Optional[str] = None,
     program_path: Optional[str] = None,
+    text_input_mode: Optional[str] = None,
 ) -> str:
     """Return a user-facing editor error, or an empty string when valid."""
 
+    if (text == UNRECOGNIZED_ACTION_DISPLAY and
+            _unrecognized_saved_action(base_bindings, button_id, trigger) is not None):
+        return ""
     try:
-        _validated_button_action(button_id, trigger, text, base_bindings=base_bindings,
-                                 text_content=text_content, program_path=program_path)
+        _validated_button_action(
+            button_id, trigger, text, base_bindings=base_bindings,
+            text_content=text_content, program_path=program_path, text_input_mode=text_input_mode,
+        )
     except SettingsValidationError as exc:
         return exc.message
     return ""
+
+
+def _unrecognized_saved_action(bindings: Optional[dict], button: str, trigger: str) -> object:
+    if not bindings:
+        return None
+    if trigger == key_mapping.ButtonTrigger.SINGLE_CLICK.value:
+        raw = bindings.get("bindings", {}).get(button)
+    else:
+        raw = bindings.get("secondary_bindings", {}).get(button, {}).get(trigger)
+    try:
+        key_mapping.ButtonAction.from_dict(raw)
+    except (KeyError, TypeError, ValueError):
+        return raw
+    return None
 
 
 def _endpoint_display(endpoint: audio_output.AudioEndpoint) -> str:
@@ -508,6 +537,7 @@ def build_save_model(
     display_note_map: Optional[Dict[str, Dict[str, str]]] = None,
     text_content_map: Optional[Dict[str, Dict[str, str]]] = None,
     program_path_map: Optional[Dict[str, Dict[str, str]]] = None,
+    text_input_mode_map: Optional[Dict[str, Dict[str, str]]] = None,
     hotkey_text: str,
     trigger_mode: key_mapping.VoiceTriggerMode,
     endpoint_display_text: str,
@@ -539,6 +569,11 @@ def build_save_model(
     for button_id, text in button_display_map.items():
         if selected_device_profile == device_catalog.CHROMECAST_ID and button_id not in allowed_buttons:
             raise SettingsValidationError(button_id, "该按键不属于当前遥控器。")
+        if text == UNRECOGNIZED_ACTION_DISPLAY:
+            raw = _unrecognized_saved_action(base_bindings, button_id, "single_click")
+            if raw is not None:
+                bindings[button_id] = copy.deepcopy(raw)
+                continue
         action = _validated_button_action(
             button_id,
             key_mapping.ButtonTrigger.SINGLE_CLICK.value,
@@ -548,6 +583,7 @@ def build_save_model(
                           if text_content_map is not None else None),
             program_path=(program_path_map.get(button_id, {}).get("single_click", "")
                           if program_path_map is not None else None),
+            text_input_mode=(text_input_mode_map or {}).get(button_id, {}).get("single_click"),
         )
         if action is None:
             continue
@@ -622,6 +658,11 @@ def build_save_model(
             if not isinstance(trigger_map, dict):
                 continue
             for trigger_name, text in trigger_map.items():
+                if text == UNRECOGNIZED_ACTION_DISPLAY:
+                    raw = _unrecognized_saved_action(base_bindings, button_id, trigger_name)
+                    if raw is not None:
+                        secondary_bindings.setdefault(button_id, {})[trigger_name] = copy.deepcopy(raw)
+                        continue
                 action = _validated_button_action(
                     button_id,
                     trigger_name,
@@ -631,6 +672,7 @@ def build_save_model(
                                   if text_content_map is not None else None),
                     program_path=(program_path_map.get(button_id, {}).get(trigger_name, "")
                                   if program_path_map is not None else None),
+                    text_input_mode=(text_input_mode_map or {}).get(button_id, {}).get(trigger_name),
                 )
                 if action is None:
                     continue

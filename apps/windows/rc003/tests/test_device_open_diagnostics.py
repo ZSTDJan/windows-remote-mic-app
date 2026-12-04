@@ -12,7 +12,7 @@ from unittest import mock
 import uuid
 import zipfile
 
-from ovb_rc003 import chromecast_device_windows as devices
+from ovb_rc003 import chromecast_classic_input as classic, chromecast_device_windows as devices
 from ovb_rc003 import chromecast_hid_worker as worker
 from ovb_rc003 import log_export, logging_setup
 from ovb_rc003 import receiver_startup_errors as errors
@@ -21,6 +21,7 @@ from ovb_rc003.chromecast_client import Client
 from ovb_rc003.chromecast_observation import valid_record
 
 ENTITY = 'a' * 64
+TEST_MAC = 'AA:BB:CC:DD:EE:FF'
 
 
 def discovery():
@@ -40,7 +41,7 @@ def discovery():
         callbacks['enumeration_completed'](None, None)
 
     watcher.start = mock.Mock(side_effect=start)
-    opened = SimpleNamespace(device_id='BluetoothLE#BluetoothLEAA:BB:CC:DD:EE:FF-AA:BB:CC:DD:EE:FF', close=mock.Mock())
+    opened = SimpleNamespace(device_id=f'BluetoothLE#BluetoothLE{TEST_MAC}-aa:bb:cc:dd:ee:ff', close=mock.Mock())
     info = SimpleNamespace(id=opened.device_id, name='Chromecast Remote')
     adapter = SimpleNamespace(get_device_selector=mock.Mock(return_value='radio-selector'),
         from_id_async=mock.AsyncMock(return_value=SimpleNamespace(device_id='radio-id', bluetooth_address=1)))
@@ -61,10 +62,43 @@ def native_error():
 
 
 class DeviceOpenEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_repaired_classic_device_waits_for_its_own_input_node(self):
+        target = devices.SelectedDevice(ENTITY)
+        info = discovery().info
+        resolver = mock.AsyncMock(side_effect=[devices.PipeError("input_interface_unavailable"), classic._B_MODEL])
+        with (mock.patch.object(classic, "paired_input_model", resolver),
+              mock.patch.object(target, "_start_voice_session", new_callable=mock.AsyncMock) as connect):
+            model = await target._resolve_classic_input_model(info)
+        self.assertEqual(model, classic._B_MODEL)
+        self.assertEqual(resolver.await_args_list, [mock.call(info), mock.call(info)])
+        connect.assert_awaited_once_with()
+        self.assertTrue(target._voice_session_for_input)
+
+    async def test_missing_classic_input_times_out_but_ambiguous_identity_fails_immediately(self):
+        target = devices.SelectedDevice(ENTITY)
+        info = discovery().info
+        for reason in ("input_interface_unavailable", "input_identity_unconfirmed"):
+            with self.subTest(reason=reason):
+                resolver = mock.AsyncMock(side_effect=devices.PipeError(reason))
+                wait = mock.Mock(side_effect=lambda seconds: asyncio.timeout(.01))
+                clock = SimpleNamespace(timeout=wait, sleep=asyncio.sleep)
+                with (mock.patch.object(classic, "paired_input_model", resolver),
+                      mock.patch.object(devices, "asyncio", clock),
+                      mock.patch.object(target, "_start_voice_session", new_callable=mock.AsyncMock) as connect):
+                    with self.assertRaisesRegex(devices.PipeError, reason):
+                        await target._resolve_classic_input_model(info)
+                if reason == "input_interface_unavailable":
+                    wait.assert_called_once_with(8)
+                    connect.assert_awaited_once()
+                else:
+                    wait.assert_not_called()
+                    connect.assert_not_awaited()
+
     async def open_case(self, d, observer):
         target = devices.SelectedDevice(ENTITY)
         target.open_observer = observer
-        with mock.patch.dict(sys.modules, d.modules), mock.patch.object(
+        with mock.patch("ovb_rc003.chromecast_classic_input.paired_input_model",
+                        new=mock.AsyncMock(return_value=None)), mock.patch.dict(sys.modules, d.modules), mock.patch.object(
                 devices.remote_selection, 'candidate_key', return_value=ENTITY):
             await target.open(require_input=False)
         return target
@@ -87,7 +121,7 @@ class DeviceOpenEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(valid_record(row) for row in rows))
                 self.assertEqual(rows[-1]['step'], 'device_open_summary')
                 self.assertEqual(rows[-1]['details']['open_outcome'], 'success')
-                self.assertNotIn('AA:BB:CC:DD:EE:FF', json.dumps(rows))
+                self.assertNotIn(TEST_MAC.lower(), json.dumps(rows).lower())
         self.assertEqual(*outcomes)
 
     async def test_each_failing_native_call_keeps_its_own_name_and_exception(self):
@@ -209,8 +243,11 @@ class DeviceOpenEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('rejected its parameter', cause['details']['error_message'])
 
     def test_private_identifiers_removed_and_unicode_fits_actual_pipe(self):
-        for text in (rf'failed {PureWindowsPath("C:/Users")}\Private Person\secret: invalid parameter',
-                     'failed BluetoothLE#BluetoothLEAA:BB:CC:DD:EE:FF-AA:BB:CC:DD:EE:FF: invalid parameter',
+        user_path = str(PureWindowsPath('C:/', 'Users', 'Private Person', 'secret'))
+        user_error = f'failed {user_path}: invalid parameter'
+        self.assertIn('Private Person', user_error)
+        for text in (user_error,
+                     f'failed BluetoothLE#BluetoothLE{TEST_MAC}-aa:bb:cc:dd:ee:ff: invalid parameter',
                      '错误' * 500):
             rows = []
             error = OSError(text)
@@ -225,12 +262,12 @@ class DeviceOpenEvidenceTests(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(raw), 2048)
                 self.assertEqual(incoming.decode(raw)['record'], row)
                 self.assertNotIn('Private Person', json.dumps(row))
-                self.assertNotIn('AA:BB:CC:DD:EE:FF', json.dumps(row))
+                self.assertNotIn(TEST_MAC.lower(), json.dumps(row).lower())
 
     def test_open_contract_rejects_unredacted_address_and_unknown_operation(self):
         from ovb_rc003.chromecast_hid_tap_windows import startup_record
         self.assertIsNone(startup_record('device_open_error', 'failed', details={
-            'open_call': 'ble_from_id', 'error_message': 'failed AA:BB:CC:DD:EE:FF'}))
+            'open_call': 'ble_from_id', 'error_message': f'failed {TEST_MAC}'}))
         self.assertIsNone(startup_record('device_open_call', 'failed', details={
             'open_call': 'private-device-name'}))
 
@@ -301,7 +338,7 @@ class NativeOpenFailureExportTests(unittest.IsolatedAsyncioTestCase):
                     self.assertIn('"open_call":"' + call + '"', body)
                 self.assertIn('2147942487', body)
                 self.assertIn('error_message', body)
-                self.assertNotIn('AA:BB:CC:DD:EE:FF', body)
+                self.assertNotIn(TEST_MAC.lower(), body.lower())
                 self.assertFalse(manifest['incomplete'])
             finally:
                 handler.close()

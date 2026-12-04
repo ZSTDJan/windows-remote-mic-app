@@ -2,18 +2,35 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import threading
 import time
 import unittest
+import uuid
 from unittest import mock
 
 from ovb_rc003 import chromecast_hid_tap_windows as tap
 from ovb_rc003.chromecast_observation import valid_record
 
 
-DATA = b'Microsoft C/C++ MSF 7.00' + bytes(100_000)
+PDB_KEY = 'A' * 32 + '1'
+
+
+def pdb_data(guid='A' * 32, pdb_age=2, dbi_age=1):
+    block = 512
+    data = bytearray(block * 196)
+    data[:32] = b'Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0'
+    struct.pack_into('<6I', data, 32, block, 1, 196, 28, 0, 3)
+    struct.pack_into('<I', data, 3 * block, 4)
+    struct.pack_into('<7I', data, 4 * block, 4, 0, 28, 0xffffffff, 12, 5, 6)
+    struct.pack_into('<III16s', data, 5 * block, 20000404, 0, pdb_age, uuid.UUID(hex=guid).bytes_le)
+    struct.pack_into('<III', data, 6 * block, 0xffffffff, 19990903, dbi_age)
+    return bytes(data)
+
+
+DATA = pdb_data()
 
 
 class PdbDownloadTests(unittest.TestCase):
@@ -27,16 +44,30 @@ class PdbDownloadTests(unittest.TestCase):
         token = tap._startup_cancel.set(self.cancel)
         self.addCleanup(tap._startup_cancel.reset, token)
         for patcher in (
-            mock.patch.object(tap, '_pdb_identity', return_value=('Driver.pdb', 'A' * 32 + '1')),
+            mock.patch.object(tap, '_pdb_identity', return_value=('Driver.pdb', PDB_KEY)),
             mock.patch.object(tap, '_symbol_cache', return_value=self.root / 'cache'),
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
-        self.target = self.root / 'cache' / 'Driver.pdb' / ('A' * 32 + '1') / 'Driver.pdb'
+        self.target = self.root / 'cache' / 'Driver.pdb' / PDB_KEY / 'Driver.pdb'
 
     def assert_clean(self):
         self.assertFalse(self.target.exists())
         self.assertEqual(list(self.root.rglob('*.tmp')), [])
+
+    def test_build_identity_uses_dbi_age_and_rejects_invalid_stream_directory(self):
+        invalid_map = bytearray(DATA)
+        struct.pack_into('<I', invalid_map, 3 * 512, len(DATA) // 512)
+        for blob, matches in (
+            (DATA, True),
+            (pdb_data(dbi_age=0), True),
+            (pdb_data(guid='B' * 32), False),
+            (pdb_data(dbi_age=2), False),
+            (pdb_data(pdb_age=0), False),
+            (DATA[:-1], False),
+            (bytes(invalid_map), False),
+        ):
+            self.assertEqual(tap._pdb_matches(blob, PDB_KEY), matches)
 
     def test_transient_failures_retry_but_not_beyond_five(self):
         for success in (True, False):

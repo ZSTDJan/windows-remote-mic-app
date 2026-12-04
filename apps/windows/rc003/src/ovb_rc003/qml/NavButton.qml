@@ -25,7 +25,6 @@ AbstractButton {
         IconGlyph {
             tokens: root.tokens
             glyph: root.glyph
-            glyphSize: 16
             width: parent.width
             height: 19
             color: root.checked ? root.tokens.accent : root.tokens.disabledText

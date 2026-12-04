@@ -63,12 +63,20 @@ VOICE_RUNTIME_ACTIVE = "active"
 VOICE_RUNTIME_MIC_CONFIRMED = "mic_confirmed"
 VOICE_RUNTIME_RECEIVING_AUDIO = "receiving_audio"
 VOICE_RUNTIME_FINISHING = "finishing"
+VOICE_RUNTIME_BUSY_STATES = frozenset({
+    VOICE_RUNTIME_ACTIVE,
+    VOICE_RUNTIME_MIC_CONFIRMED,
+    VOICE_RUNTIME_RECEIVING_AUDIO,
+    VOICE_RUNTIME_FINISHING,
+})
 VOICE_RUNTIME_SUCCESS = "success"
 VOICE_RUNTIME_OUTPUT_OPEN_FAILED = "output_open_failed"
 VOICE_RUNTIME_HOST_START_FAILED = "host_start_failed"
+VOICE_RUNTIME_SHORTCUT_MISSING = "shortcut_missing"
 VOICE_RUNTIME_HOST_UNCONFIRMED = "host_unconfirmed"
 VOICE_RUNTIME_AUDIO_EMPTY = "audio_empty"
 VOICE_RUNTIME_HOST_STOP_FAILED = "host_stop_failed"
+VOICE_RUNTIME_DOUBAO_STOP_FOCUS = "doubao_stop_focus"
 
 
 class BridgeConnectionState(Enum):
@@ -106,6 +114,7 @@ class BridgeRuntimeStatus:
     voice_runtime_provider: str = ""
     voice_runtime_updated_at: Optional[float] = None
     battery_level: Optional[int] = None
+    complete_button_received: bool = False
 
 
 def current_runtime_identity(
@@ -245,6 +254,10 @@ def button_receiver_usable(
         return raw_input_state == "chromecast_ready"
     if profile != RC003_PROFILE:
         return False
+    if hid_tap_state == "system_keys":
+        return raw_input_state == "ready"
+    if raw_input_state == "quarbor":
+        return hid_tap_state == "ready"
     return (
         raw_input_state == "ready"
         and hid_tap_state in READY_HID_TAP_STATES
@@ -268,6 +281,7 @@ def publish_status(
     voice_runtime_provider: str = "",
     voice_runtime_updated_at: Optional[float] = None,
     battery_level: Optional[int] = None,
+    complete_button_received: bool = False,
     session_id: Optional[int] = None,
     now: Callable[[], float] = time.time,
 ) -> BridgeRuntimeStatus:
@@ -305,6 +319,7 @@ def publish_status(
         voice_runtime_provider=str(voice_runtime_provider),
         voice_runtime_updated_at=voice_runtime_updated_at,
         battery_level=battery_level,
+        complete_button_received=complete_button_received is True,
     )
     path = status_path(config_root, session_id=session_id)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -328,6 +343,7 @@ def publish_status(
                     ),
                     "last_button_at": status.last_button_at,
                     "last_button_source": status.last_button_source,
+                    "complete_button_received": status.complete_button_received,
                     "voice_active": status.voice_active,
                     "voice_runtime_state": status.voice_runtime_state,
                     "voice_runtime_provider": status.voice_runtime_provider,
@@ -454,6 +470,7 @@ def _read_status_file(path: Path) -> Optional[BridgeRuntimeStatus]:
             else float(voice_runtime_updated_at)
         ),
         battery_level=battery_level,
+        complete_button_received=payload.get("complete_button_received") is True,
     )
 
 

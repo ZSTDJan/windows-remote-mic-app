@@ -14,6 +14,7 @@ themselves - so this test does not hand-maintain a second exclusion list
 that could silently drift out of sync with the actual .gitignore.
 """
 
+import os
 import re
 import subprocess
 import unittest
@@ -37,6 +38,7 @@ def _public_tree_files():
         result = subprocess.run(
             ["git", "ls-files", "--cached", "--others", "--exclude-standard"],
             cwd=_REPO_ROOT,
+            env=dict(os.environ),
             capture_output=True,
             text=True,
             check=True,

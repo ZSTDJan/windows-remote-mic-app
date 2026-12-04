@@ -1,4 +1,4 @@
-"""Literal text mappings, persistence and paste failure boundaries."""
+"""Literal text mappings, persistence and Windows input failure boundaries."""
 import os
 import ctypes
 import sys
@@ -20,10 +20,10 @@ class TextMappingTests(unittest.TestCase):
         self.assertEqual(km.ButtonAction.from_dict(action.to_dict()), action)
         self.assertNotIn(TEXT, repr(action))
         self.assertFalse(km.action_allows_repeat(action))
-        self.assertEqual(settings_ui._action_to_display(action), "输入文字")
+        self.assertEqual(settings_ui._action_to_display(action), "预设文字")
         self.assertEqual(settings_ui._display_to_action("Ctrl+C").kind, km.ActionKind.KEY_COMBO)
         for trigger in km.ButtonTrigger:
-            parsed = settings_ui._validated_button_action("ok", trigger.value, "输入文字", text_content=TEXT)
+            parsed = settings_ui._validated_button_action("ok", trigger.value, "预设文字", text_content=TEXT)
             self.assertEqual(parsed.text, TEXT)
 
     def test_invalid_content_rejected_before_save(self):
@@ -47,18 +47,23 @@ class TextMappingTests(unittest.TestCase):
                 original = config.default_key_bindings(profile)
                 mapping = {button: settings_ui._action_to_display(km.ButtonAction.from_dict(raw))
                            for button, raw in original["bindings"].items()}
-                mapping["ok"] = "输入文字"
-                secondary = {"ok": {"double_click": "输入文字", "long_press": "输入文字"}}
-                content = {"ok": {trigger.value: TEXT + trigger.value for trigger in km.ButtonTrigger}}
+                mapping["ok"] = "预设文字"
+                secondary = {"ok": {"double_click": "预设文字", "long_press": "预设文字"}}
+                content = {"ok": {
+                    "single_click": TEXT, "double_click": "模拟键入😀", "long_press": TEXT,
+                }}
                 new_config, bindings = settings_ui.build_save_model(
                     button_display_map=mapping, secondary_display_map=secondary,
-                    text_content_map=content, hotkey_text="ralt", trigger_mode=km.VoiceTriggerMode.HOLD,
+                    text_content_map=content, text_input_mode_map={"ok": {"double_click": "typing"}},
+                    hotkey_text="ralt", trigger_mode=km.VoiceTriggerMode.HOLD,
                     endpoint_display_text="", base_config=settings, base_bindings=original,
                     selected_device_profile=profile, validate_voice_hotkeys=False)
                 config.save_settings_pair(config.config_path(root), new_config, config.key_bindings_path(root), bindings)
                 loaded = config.load_key_bindings(config.key_bindings_path(root))
                 for trigger in km.ButtonTrigger:
                     self.assertEqual(km.button_action_for(loaded, "ok", trigger).text, content["ok"][trigger.value])
+                self.assertEqual(loaded["bindings"]["ok"]["kind"], "text")
+                self.assertEqual(loaded["secondary_bindings"]["ok"]["double_click"]["kind"], "type_text")
                 snapshot = mapping_presets.snapshot(loaded, profile)
                 store = mapping_presets.PresetStore(root)
                 identity = store.create("文字", profile, snapshot)
@@ -68,6 +73,52 @@ class TextMappingTests(unittest.TestCase):
                 self.assertEqual(store.get(imported)["mapping"], snapshot)
                 self.assertEqual(mapping_presets.apply_to(original, store.get(imported), profile)["bindings"]["ok"]["text"],
                                  content["ok"]["single_click"])
+
+
+class TypingBoundaryTests(unittest.TestCase):
+    def test_unicode_packets_include_surrogates_and_no_clipboard_access(self):
+        sender = mock.Mock(side_effect=len)
+        with mock.patch.object(win32_input, "_write_clipboard_text") as clipboard:
+            win32_input.type_text("你好😀", _target_query=lambda: (1, 2),
+                                  _key_down_query=lambda vk: False, _sender=sender)
+        clipboard.assert_not_called()
+        expected_units = [0x4F60, 0x597D, 0xD83D, 0xDE00]
+        events = sender.call_args.args[0]
+        array, _ = win32_input._build_unicode_input_array(events)
+        self.assertEqual(
+            [(entry.union.ki.wVk, entry.union.ki.wScan, entry.union.ki.dwFlags) for entry in array],
+            [(0, unit, flags) for unit in expected_units for flags in (4, 6)],
+        )
+
+    def test_focus_change_and_control_characters_stop_before_submission(self):
+        sender = mock.Mock()
+        target = mock.Mock(side_effect=[(1, 2), (1, 3)])
+        with self.assertRaisesRegex(OSError, "target changed"):
+            win32_input.type_text("单行", _target_query=target,
+                                  _key_down_query=lambda vk: False, _sender=sender)
+        for value in ("a\nb", "a\tb", "a\u2028b"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "单行"):
+                win32_input.type_text(value, _sender=sender)
+        sender.assert_not_called()
+
+    def test_partial_submission_releases_only_the_pending_packet(self):
+        sender = mock.Mock(side_effect=[1, 1])
+        with self.assertRaisesRegex(OSError, "submitted 1 of 4"):
+            win32_input.type_text("你好", _target_query=lambda: (1, 2),
+                                  _key_down_query=lambda vk: False, _sender=sender)
+        self.assertEqual(sender.call_args_list[1].args[0], [(0x4F60, True)])
+
+    @unittest.skipUnless(sys.platform == "win32", "Win32 SendInput trace")
+    def test_trace_does_not_store_unicode_payload(self):
+        trace = mock.Mock()
+        user32 = mock.Mock()
+        user32.SendInput.return_value = 2
+        with mock.patch.object(win32_input.ctypes.windll, "user32", user32), \
+             mock.patch.object(win32_input, "_diagnostic_trace", trace), \
+             mock.patch.object(win32_input, "_require_live_input_allowed"):
+            win32_input._send_unicode_input([(0x4F60, False), (0x4F60, True)])
+        self.assertEqual(trace.record_send_input.call_args.kwargs["events"], [])
+        self.assertEqual(trace.record_send_input.call_args.kwargs["returned"], 2)
 
 
 class PasteBoundaryTests(unittest.TestCase):
@@ -211,6 +262,18 @@ class TextActionWiringTests(test_app_wiring._AppWiringTestCase):
             self.app._apply_button_action(km.ButtonAction(km.ActionKind.TEXT, text=TEXT))
         paste.assert_not_called()
 
+    def test_typing_dispatches_without_paste_and_is_not_repeatable(self):
+        action = km.ButtonAction(km.ActionKind.TYPE_TEXT, text="单行😀")
+        self.app._bindings["bindings"]["ok"] = action.to_dict()
+        with mock.patch.object(win32_input, "type_text") as typing, \
+             mock.patch.object(win32_input, "paste_text") as paste:
+            self.app._on_button_trigger("ok", km.ButtonTrigger.SINGLE_CLICK)
+            self.app._accept_input_events = False
+            self.app._apply_button_action(action)
+        typing.assert_called_once_with(action.text)
+        paste.assert_not_called()
+        self.assertFalse(self.app._is_button_repeatable("ok"))
+
 
 @unittest.skipUnless(test_qt_settings_app._HAS_PYSIDE6, test_qt_settings_app._SKIP_REASON)
 class TextControllerTests(unittest.TestCase):
@@ -225,7 +288,7 @@ class TextControllerTests(unittest.TestCase):
     def test_body_only_edit_persists_and_failure_keeps_draft(self):
         model, controller, row = self.model, self.controller, self.row
         model.setTextContentAt(row, "single_click", TEXT)
-        model.setActionTextAt(row, "输入文字")
+        model.setActionTextAt(row, "预设文字")
         self.assertTrue(controller._save_mapping())
         controller._load_bindings_into_model()
         self.assertEqual(model.textContentAt(row, "single_click"), TEXT)
@@ -242,8 +305,8 @@ class TextControllerTests(unittest.TestCase):
         self.assertEqual(model.textContentAt(row, "single_click"), "")
 
     def test_empty_text_error_and_voice_restriction(self):
-        self.assertIn("填写", self.controller.buttonActionValidationMessage("ok", "single_click", "输入文字", ""))
-        self.assertEqual(self.controller.buttonActionValidationMessage("ok", "single_click", "输入文字", "Ctrl+C"), "")
-        self.assertIn("输入文字", self.controller.primaryActionOptionsFor("ok"))
-        self.assertIn("输入文字", self.controller.secondaryActionOptionsFor("ok"))
-        self.assertIn("输入文字", self.controller.longPressActionOptionsFor("ok"))
+        self.assertIn("填写", self.controller.buttonActionValidationMessage("ok", "single_click", "预设文字", ""))
+        self.assertEqual(self.controller.buttonActionValidationMessage("ok", "single_click", "预设文字", "Ctrl+C"), "")
+        self.assertIn("预设文字", self.controller.primaryActionOptionsFor("ok"))
+        self.assertIn("预设文字", self.controller.secondaryActionOptionsFor("ok"))
+        self.assertIn("预设文字", self.controller.longPressActionOptionsFor("ok"))

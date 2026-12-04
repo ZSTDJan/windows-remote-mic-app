@@ -1,9 +1,11 @@
-"""Tests for the native Windows title-bar color adapter."""
+"""Tests for native Windows title-bar colors and display recovery."""
 
 from __future__ import annotations
 
 import ctypes
+from ctypes import wintypes
 import unittest
+from unittest import mock
 
 from ovb_rc003 import window_chrome_windows
 
@@ -96,6 +98,70 @@ class WindowChromeWindowsTests(unittest.TestCase):
             )
         )
         self.assertFalse(touched)
+
+
+class DisplayRecoveryTests(unittest.TestCase):
+    def test_normal_fractional_rounding_requires_no_recovery(self) -> None:
+        window = mock.Mock()
+        user = mock.Mock()
+        native = window_chrome_windows._DisplayGeometry(
+            (1074, 823), 144, (716, 549), 1.5, (716, 549)
+        )
+        window_chrome_windows._resync_display_geometry(
+            user, 4321, window, native, use_native_dpi=True
+        )
+        self.assertFalse(user.mock_calls)
+        window.update.assert_not_called()
+
+    def test_rounding_tolerance_grows_with_display_scale(self) -> None:
+        normal = window_chrome_windows._DisplayGeometry(
+            (2642, 1962), 384, (661, 491), 4.0, (661, 491)
+        )
+        self.assertFalse(normal.size_mismatch())
+        self.assertTrue(normal._replace(pixels=(2640, 1960)).size_mismatch())
+
+    def test_stale_native_dpi_and_size_are_restored_using_the_current_rectangle(self) -> None:
+        stale = window_chrome_windows._DisplayGeometry(
+            (1080, 840), 144, (720, 560), 1.0, (720, 560)
+        )
+        restored = window_chrome_windows._DisplayGeometry(
+            (1080, 840), 144, (720, 560), 1.5, (720, 560)
+        )
+        user = mock.Mock()
+        window = mock.Mock()
+        sent = []
+
+        def get_frame(_hwnd, output):
+            output._obj.left, output._obj.top = 10, 20
+            output._obj.right, output._obj.bottom = 1110, 910
+            return True
+
+        def send(_hwnd, message, wparam, lparam):
+            data = lparam
+            if message == 0x02e0:
+                rect = wintypes.RECT.from_address(lparam)
+                data = rect.left, rect.top, rect.right, rect.bottom
+            sent.append((message, wparam, data))
+
+        user.GetWindowRect.side_effect = get_frame
+        user.SendMessageW.side_effect = send
+        user.IsZoomed.return_value = True
+        with mock.patch.object(window_chrome_windows, "_display_geometry", side_effect=(stale, restored)):
+            window_chrome_windows._resync_display_geometry(
+                user, 4321, window, stale, use_native_dpi=True
+            )
+        self.assertEqual(sent, [
+            (0x02e0, 144 | (144 << 16), (10, 20, 1110, 910)),
+            (0x0005, 2, 1080 | (840 << 16)),
+        ])
+        window.update.assert_called_once_with()
+
+    def test_matching_native_size_can_have_stale_qml_layout(self) -> None:
+        native = window_chrome_windows._DisplayGeometry(
+            (1080, 840), 144, (1080, 840), 1.0, (720, 560)
+        )
+        self.assertFalse(native.size_mismatch())
+        self.assertTrue(native.layout_mismatch())
 
 
 if __name__ == "__main__":

@@ -183,6 +183,20 @@ class InjectedScriptTests(unittest.TestCase):
         self.assertEqual([row["value"] for row in result["messages"] if row["kind"] == "report"],
                          ["0600000000000000", "0600000000000000", "0000000000000000"])
 
+    def test_private_short_reports_deliver_known_keys_and_release(self):
+        for offset in (8, 24):
+            with self.subTest(offset=offset):
+                cases = [
+                    dict(length=len(value), bytes=value, addressOffset=offset)
+                    for value in ([3], [0], [1, 7], [1, 0], [255], [1, 255], [1, 3, 0])
+                ]
+                result = self.run_script(cases, address_offset=offset)
+                self.assertEqual([row["value"] for row in result["messages"] if row["kind"] == "report"],
+                                 ["0300000000000000", "0000000000000000",
+                                  "0700000000000000", "0000000000000000"])
+                self.assertEqual(result["messages"][-1]["counts"]["code_rejected"], 2)
+                self.assertEqual(result["messages"][-1]["counts"]["length_rejected"], 1)
+
     def test_zero_and_each_filter_decision_are_distinguishable_without_payloads(self):
         result = self.run_script([
             {"otherAddress": True}, {"nullBuffer": True}, {"length": 3},

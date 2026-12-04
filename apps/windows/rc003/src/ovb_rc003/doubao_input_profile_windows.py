@@ -52,14 +52,22 @@ def _user32():
     return user
 
 
-def current_target() -> InputTarget:
+class ProfileConfirmationTimeout(TimeoutError):
+    """The original target stayed selected but TSF did not confirm its profile."""
+
+
+def current_target(*, allow_unfocused=False) -> InputTarget:
     user = _user32()
     hwnd = user.GetForegroundWindow()
     pid, focus_pid = wintypes.DWORD(), wintypes.DWORD()
     tid = user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     info = _GuiThreadInfo()
     info.size = ctypes.sizeof(info)
-    if not hwnd or not tid or not user.GetGUIThreadInfo(tid, ctypes.byref(info)) or not info.focus:
+    if not hwnd or not tid or not pid.value or not user.GetGUIThreadInfo(tid, ctypes.byref(info)):
+        raise OSError("Doubao input target is unavailable")
+    if not info.focus:
+        if allow_unfocused and user.GetForegroundWindow() == hwnd:
+            return InputTarget(int(hwnd), pid.value, tid, 0, 0, 0)
         raise OSError("Doubao input target is unavailable")
     focus_tid = user.GetWindowThreadProcessId(info.focus, ctypes.byref(focus_pid))
     if not focus_tid or not focus_pid.value or user.GetForegroundWindow() != hwnd:
@@ -70,7 +78,7 @@ def current_target() -> InputTarget:
 
 def target_is_current(target: InputTarget) -> bool:
     try:
-        return current_target() == target
+        return current_target(allow_unfocused=True) == target
     except OSError:
         return False
 
@@ -182,6 +190,7 @@ def activate_for_target(target, *, cancelled, trace, expected=None):
     The caller still uses the existing capture confirmation for that decision.
     """
     expected = expected or current_target()
+    context_target = (expected.focus_thread_id or expected.thread_id, expected.focus_hwnd or expected.hwnd)
     deadline = time.monotonic() + _SWITCH_TIMEOUT_SECONDS
     requested = False
     confirmed_since = None
@@ -189,10 +198,12 @@ def activate_for_target(target, *, cancelled, trace, expected=None):
     last_context = None
 
     def check():
-        if cancelled() or time.monotonic() >= deadline:
-            raise TimeoutError("Doubao targeted input switch cancelled or timed out")
+        if cancelled():
+            raise TimeoutError("Doubao targeted input switch cancelled")
         if not target_is_current(expected):
             raise OSError("Doubao input target changed during preparation")
+        if time.monotonic() >= deadline:
+            raise ProfileConfirmationTimeout("Doubao targeted input switch timed out")
 
     with _ActiveContextProxy() as proxy:
         while True:
@@ -200,7 +211,7 @@ def activate_for_target(target, *, cancelled, trace, expected=None):
             proxy.pump(.005)
             check()
             context_tid, context_hwnd = proxy.context()
-            if (context_tid, context_hwnd) != (expected.focus_thread_id, expected.focus_hwnd):
+            if (context_tid, context_hwnd) != context_target:
                 confirmed_since = None
                 if last_context != (context_tid, context_hwnd):
                     trace("input_profile_target_wait", provider="doubao",
@@ -235,7 +246,7 @@ def activate_for_target(target, *, cancelled, trace, expected=None):
             if not requested:
                 # Recheck the proxy after message pumping. It owns the target TID;
                 # no keyboard emulation, global flags or per-version memory offsets.
-                if proxy.context() != (expected.focus_thread_id, expected.focus_hwnd):
+                if proxy.context() != context_target:
                     continue
                 check()
                 proxy.activate(target)

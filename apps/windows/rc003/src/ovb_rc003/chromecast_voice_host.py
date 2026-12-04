@@ -8,6 +8,7 @@ from __future__ import annotations
 from collections import deque
 import hashlib
 import queue
+import sys
 import threading
 import time
 import uuid
@@ -19,7 +20,8 @@ from .voice_shortcut_session import (
     VoiceShortcutSession, _VOICE_HOTKEY_BACKEND_MARKED, _VOICE_HOTKEY_BACKEND_CHATTERFLY,
 )
 
-from .atvv_session import ATVVSession
+from .chromecast_voice_audio import ChromecastAudioSession, FRAMED_8K_ERRORS
+from .atvv_session import ATVVProtocolError
 from .chromecast_voice import parse_start_epoch
 from .chromecast_host_activity import (
     CaptureWatch,
@@ -27,19 +29,36 @@ from .chromecast_host_activity import (
     read_sogou_capture,
 )
 from .chromecast_wetype_toggle import ToggleShortcut
-from . import chromecast_doubao_handsfree
+if not getattr(sys, "frozen", False):
+    from . import chromecast_doubao_handsfree
+from . import doubao_voice_keyboard
 from . import chromecast_wetype_finish
 from . import config
 from . import hotkey
+from .audio_playback import SOURCE_SAMPLE_RATE_HZ
+from .audio_playback_worker import DEFAULT_FLUSH_TIMEOUT_SECONDS
 from . import sogou_submit_windows
 from . import voice_playback_session_windows as playback_sessions
+from . import wetype_control_windows
 from . import bridge_runtime_status as status, voice_controller, key_detection_bridge, win32_input, voice_program_manager
 
 
-# ATVV decodes mono 16 kHz PCM. Five seconds of startup audio occupy at most
-# 50 worker slots; live audio uses the same 100 ms blocks to preserve headroom.
 _OUTPUT_BLOCK_SAMPLES = 1600
-_MAX_STARTUP_SAMPLES = 80000
+_LONG_BACKLOG_BLOCK_SAMPLES = 3200
+_HOST_START_TIMEOUT_SECONDS = 9
+_MAX_STARTUP_SAMPLES = SOURCE_SAMPLE_RATE_HZ * _HOST_START_TIMEOUT_SECONDS
+_DOUBAO_START_WAIT_SECONDS = 2.0
+_DOUBAO_SERVICE_RECHECK_SECONDS = .1
+
+
+@dataclass
+class _DoubaoStartup:
+    target: doubao_voice_keyboard.focus.InputTarget
+    trigger: str
+    input_epoch: int | None
+    deadline: float
+    activation: wetype_control_windows._StaOperation | None
+    next_service_check: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -75,6 +94,7 @@ class VoiceHost:
         self.thread = None
         self._cleanup_lock = threading.Lock()
         self.attempt = 0
+        self._release_failure_reported_attempt = None
         self.state = "idle"
         self.confirmed = False
         self.ready_sent = False
@@ -85,6 +105,7 @@ class VoiceHost:
         self.pending_pcm = deque()
         self.pending_samples = 0
         self._output_pcm = []
+        self._output_block_samples = _OUTPUT_BLOCK_SAMPLES
         self._playback_cleanup_pending = False
         self.start_at = 0.0
         self.failure_result = None
@@ -105,6 +126,9 @@ class VoiceHost:
         self._hold_tokens = None
         self._doubao_physicalizer_generation = None
         self._doubao_handsfree = False
+        self._doubao_keyboard = False
+        self._doubao_startup: _DoubaoStartup | None = None
+        self._doubao_keyboard_finish_result = None
         self._doubao_finish_attempted = False
         self._settings_claimed = False
         self._cancelled_attempts = set()
@@ -193,7 +217,15 @@ class VoiceHost:
 
     def reply(self, result):
         if self.client and self.attempt:
-            self.client.voice_host(self.attempt, result)
+            if result == "release_failed":
+                if self.attempt == self._release_failure_reported_attempt:
+                    return
+                if self.client.voice_host(self.attempt, result):
+                    self._release_failure_reported_attempt = self.attempt
+            else:
+                # A final release may be requested again after the receiver
+                # entered STOP, even if the host had already closed.
+                self.client.voice_host(self.attempt, result)
 
     def _attempt_cancelled(self, attempt):
         with self._input_lock:
@@ -232,10 +264,13 @@ class VoiceHost:
             self._hold_tokens = None
             self._doubao_physicalizer_generation = None
             self._doubao_handsfree = False
+            self._doubao_keyboard = False
+            self._doubao_keyboard_finish_result = None
             self._doubao_finish_attempted = False
             self.pending_pcm.clear()
             self.pending_samples = 0
             self._output_pcm.clear()
+            self._output_block_samples = _OUTPUT_BLOCK_SAMPLES
             self._playback_cleanup_pending = False
             self.provider = voice_program_manager.normalize_voice_program_settings(
                 services.settings().get("voice_program")
@@ -258,7 +293,8 @@ class VoiceHost:
         if callable(observe_audio):
             observe_audio(self._diagnostic_operation_id)
         self._observe('start', run=run or 'unknown', mode=trigger,
-                      backend=services.configured_backend(), startup_budget_ms=9000)
+                      backend=services.configured_backend(),
+                      startup_budget_ms=_HOST_START_TIMEOUT_SECONDS * 1000)
         # The running service also owns the mapping page's detection request.
         # Claim before output/hotkey preparation; suppress this whole attempt.
         if key_detection_bridge.publish_next_button(services.config_root, "mic"):
@@ -277,7 +313,7 @@ class VoiceHost:
         if issue:
             self._fail_voice(issue)
             return
-        self.decoder = ATVVSession(gain_db=services.settings().get("gain_db", 10.0))
+        self.decoder = ChromecastAudioSession(gain_db=services.settings().get("gain_db", 10.0))
         # Do not call a generic shortcut return value 'host ready'. Other host
         # proof adapters can be added without changing the recording policy.
         if (self.provider not in (
@@ -294,6 +330,16 @@ class VoiceHost:
         with services.shortcut.lock:
             if services.shortcut.pending_tokens and not services.shortcut.release_pending():
                 self._fail_voice("previous voice shortcut cleanup is still pending")
+                return
+            if self.provider == voice_program_manager.VOICE_PROGRAM_DOUBAO_IME and doubao_voice_keyboard.installed_service():
+                if trigger == "hold" and not config.voice_hotkey_for_provider(services.settings(), self.provider):
+                    self._fail_voice("请先刷新或手动录入按住型语音快捷键。")
+                    return
+                self._start_doubao_keyboard(trigger, input_epoch)
+                return
+            if (self.provider == voice_program_manager.VOICE_PROGRAM_DOUBAO_IME
+                    and getattr(sys, "frozen", False)):
+                self._fail_voice("当前豆包版本未适配内置虚拟键盘。")
                 return
             if self.provider == "sogou":
                 self._start_sogou(input_epoch)
@@ -411,6 +457,107 @@ class VoiceHost:
             "Chromecast Chatterfly attempt=%s transport=ipc host_state=waiting_window",
             self.attempt,
         )
+
+    def _start_doubao_keyboard(self, trigger, input_epoch):
+        pid = doubao_voice_keyboard.service_pid()
+        if pid is not None:
+            self._dispatch_doubao_keyboard(pid, trigger, input_epoch)
+            return
+        try:
+            target = doubao_voice_keyboard.focus.current_target(allow_unfocused=True)
+            activation = wetype_control_windows.begin_doubao_voice_activation(target)
+        except (OSError, RuntimeError) as exc:
+            self._observe('doubao_profile_prepare', failure=True, outcome='start_failed',
+                          error_type=type(exc).__name__)
+            self._fail_voice("未能为原输入框准备豆包输入法。")
+            return
+        self._doubao_startup = _DoubaoStartup(
+            target, trigger, input_epoch, self.start_at + _DOUBAO_START_WAIT_SECONDS, activation,
+        )
+        self._observe('doubao_profile_prepare', outcome='waiting')
+
+    def _cancel_doubao_startup(self):
+        startup, self._doubao_startup = self._doubao_startup, None
+        if startup is not None and startup.activation is not None:
+            startup.activation.cancel()
+
+    def _poll_doubao_startup(self, now):
+        startup = self._doubao_startup
+        if startup is None or self.stopping.is_set():
+            return
+        if not doubao_voice_keyboard.focus.target_is_current(startup.target):
+            self._cancel_doubao_startup()
+            self._observe('doubao_profile_prepare', outcome='target_changed')
+            self._fail_voice("原输入框已切换，本次未发送豆包快捷键。")
+            return
+        if now >= startup.deadline:
+            self._cancel_doubao_startup()
+            self._observe('doubao_profile_prepare', failure=True, outcome='not_ready')
+            self._fail_voice("豆包语音服务尚未就绪。")
+            return
+        if startup.activation is not None:
+            if not startup.activation.settled.is_set():
+                return
+            try:
+                startup.activation.result(0)
+            except doubao_voice_keyboard.focus.ProfileConfirmationTimeout:
+                # The service may already be starting in this window even if
+                # TSF never acknowledged the switch. Keep the original deadline.
+                self._observe('doubao_profile_prepare', outcome='profile_unconfirmed')
+            except (OSError, RuntimeError) as exc:
+                self._cancel_doubao_startup()
+                self._observe('doubao_profile_prepare', failure=True, outcome='activation_failed',
+                              error_type=type(exc).__name__)
+                self._fail_voice("未能为原输入框准备豆包输入法。")
+                return
+            else:
+                if startup.activation.input_target != startup.target:
+                    self._cancel_doubao_startup()
+                    self._observe('doubao_profile_prepare', outcome='target_changed')
+                    self._fail_voice("原输入框已切换，本次未发送豆包快捷键。")
+                    return
+            startup.activation = None
+        if now < startup.next_service_check:
+            return
+        startup.next_service_check = now + _DOUBAO_SERVICE_RECHECK_SECONDS
+        pid = doubao_voice_keyboard.service_pid()
+        if pid is not None:
+            self._doubao_startup = None
+            with self.services.shortcut.lock:
+                self._dispatch_doubao_keyboard(pid, startup.trigger, startup.input_epoch, startup=startup)
+
+    def _dispatch_doubao_keyboard(self, pid, trigger, input_epoch, *, startup=None):
+        services = self.services
+        self.capture_watch = CaptureWatch(lambda: doubao_voice_keyboard.activity.read_doubao_capture_for_pid(pid),
+                                          fast_start=True)
+        self.capture_watch.begin()
+        if self.capture_watch.baseline != set():
+            self._fail_voice("豆包正在录音，或无法读取话筒状态。")
+            return
+        if not services.audio.open():
+            self._fail_voice("音频输出打开失败", status.VOICE_RUNTIME_OUTPUT_OPEN_FAILED)
+            return
+        services.audio.stats.reset()
+        services.begin_diagnostic(provider_shortcut_mode=trigger, effective_hotkey_tokens=(),
+                                  effective_backend="doubao_virtual_keyboard")
+        self.diagnostic_started = True
+        if (self.stopping.is_set() or self.input_lost.is_set() or self._attempt_cancelled(self.attempt)
+                or (input_epoch is not None and input_epoch != self.input_epoch)):
+            return
+        if startup is not None:
+            # The receiver also checks the input field it captured at the physical press.
+            if not doubao_voice_keyboard.focus.target_is_current(startup.target):
+                self._fail_voice("原输入框已切换，本次未发送豆包快捷键。")
+                return
+            if time.monotonic() - self.start_at >= _HOST_START_TIMEOUT_SECONDS:
+                self._fail_voice("豆包语音服务准备超时。")
+                return
+            self._observe('doubao_profile_prepare', outcome='host_ready')
+        if not self.client.voice_host(self.attempt, "voice_keyboard_start"):
+            self._fail_voice("豆包快捷键请求未送达遥控器接收程序。")
+            return
+        self._doubao_keyboard = True
+        self.engaged = True
 
     def _start_doubao_handsfree(self, input_epoch):
         services = self.services
@@ -569,6 +716,9 @@ class VoiceHost:
 
     def _start_toggle(self, input_epoch):
         services = self.services
+        from . import wetype_catalog
+        self._wetype_finish_binding = chromecast_wetype_finish.TargetBinding(
+            wetype_catalog.snapshot_for(services.config_root))
         shortcut = config.voice_hotkey_for_provider(services.settings(), "wetype", trigger="toggle")
         if not shortcut:
             self._fail_voice("请先刷新或手动录入微信“启动语音输入”的开关快捷键。")
@@ -668,6 +818,9 @@ class VoiceHost:
             self.reply("stop")
 
     def _release_host_shortcut(self):
+        if self._doubao_keyboard:
+            # The receiver releases its device after the audio tail has drained.
+            return True
         if self._toggle is not None:
             return self._toggle.cleanup()  # UP-only, never an automatic toggle.
         services = self.services
@@ -693,6 +846,7 @@ class VoiceHost:
                 and not services.shortcut.control_flag("cleanup_pending", backend))
 
     def _stop_host(self, reason="", received_at=None):
+        self._cancel_doubao_startup()
         # Preserve only this attempt's bound capture before normal cleanup clears
         # its watcher. No other stop reason or cleanup retry may submit the host.
         finish_deadline = ((time.monotonic() if received_at is None else received_at)
@@ -740,6 +894,7 @@ class VoiceHost:
             self.reply("released")
             return True
         output_healthy = self._doubao_physicalizer_healthy()
+        was_confirmed = self.confirmed
         self.state, self.confirmed = "stopping", False
         self._toggle_playback_guard = None
         self.pending_pcm.clear()
@@ -776,9 +931,23 @@ class VoiceHost:
                 audio_released = self._finish_playback("Chromecast keyboard tracking lost")
                 released = True
             else:
-                audio_released = self._finish_playback("Chromecast voice end")
+                allow_startup_drain = (received_at is not None and was_confirmed and output_healthy
+                                       and self.failure_result is None and not self.stopping.is_set()
+                                       and not self.input_lost.is_set())
+                audio_released = self._finish_playback("Chromecast voice end",
+                                                       allow_startup_drain=allow_startup_drain)
                 released = self._release_host_shortcut()
             released = released and audio_released
+            if released and self._doubao_keyboard:
+                # This reply only confirms that the host drained the audio.
+                # The receiver still has to finish the owned keyboard session.
+                if self.failure_result is None:
+                    result = status.VOICE_RUNTIME_NOT_TESTED
+                    if was_confirmed:
+                        result = (status.VOICE_RUNTIME_SUCCESS if services.audio.stats.frames
+                                  else status.VOICE_RUNTIME_AUDIO_EMPTY)
+                    self._doubao_keyboard_finish_result = result
+                self.reply("released")
             services.set_active(False)
             if released and (self._toggle is not None or self.provider in {
                     "sogou", voice_program_manager.VOICE_PROGRAM_CHATTERFLY,
@@ -787,17 +956,20 @@ class VoiceHost:
                 # a provider recognized audio merely because a shortcut was delivered.
                 services.set_result(status.VOICE_RUNTIME_NOT_TESTED)
             if released and self.engaged:
-                if self.failure_result is None and self._toggle is None and self.provider in {
+                if self.failure_result is not None:
+                    services.set_result(self.failure_result)
+                elif self._doubao_keyboard_finish_result is not None:
+                    services.set_result(status.VOICE_RUNTIME_FINISHING, provider=self.provider)
+                elif self._toggle is None and self.provider in {
                     "wetype",
                     voice_program_manager.VOICE_PROGRAM_DOUBAO_IME,
                 }:
                     services.shortcut.record_audio_result(services.audio.stats.frames)
-                elif self.failure_result is not None:
-                    services.set_result(self.failure_result)
             if released:
-                self._settings_claimed = False
                 self._doubao_physicalizer_generation = None
-                services.apply_pending_settings()
+                if self._doubao_keyboard_finish_result is None:
+                    self._settings_claimed = False
+                    services.apply_pending_settings()
             elif not released:
                 services.set_result(
                     status.VOICE_RUNTIME_FINISHING
@@ -860,9 +1032,12 @@ class VoiceHost:
                 services.logger.info(
                     "Chromecast recording attempt=%s phase=cleanup_finished elapsed_ms=%.1f",
                     self.attempt, (time.monotonic() - self._tracking_loss_at) * 1000)
-        if (released or self.provider != voice_program_manager.VOICE_PROGRAM_CHATTERFLY
-                or not services.shortcut.chatterfly_control.completion_pending):
-            self.reply("released" if released else "release_failed")
+        if released:
+            if not self._doubao_keyboard:
+                self.reply("released")
+        elif (self.provider != voice_program_manager.VOICE_PROGRAM_CHATTERFLY
+              or not services.shortcut.chatterfly_control.completion_pending):
+            self.reply("release_failed")
         self._observe('stop_done', reason=reason or 'cleanup', released=released,
                       failure=not released)
         return released
@@ -871,6 +1046,13 @@ class VoiceHost:
         kind, attempt = event["event"], event["attempt"]
         if kind == "available":
             self.services.logger.info("Chromecast voice control availability=%s", event["data"])
+            if (event["data"] == "ready" and self.closed and not self.stopping.is_set()
+                    and self.services.settings().get("voice_program", {}).get("provider") == "doubao_ime"
+                    and doubao_voice_keyboard.installed_service() is not None):
+                # The first WASAPI open can outlast a complete physical hold.
+                # This opens only the selected playback endpoint. No shortcut
+                # or microphone request is made until the user's gesture.
+                self.services.audio.open()
             return
         if kind == "host_start":
             self._start_host(attempt, event.get("_input_epoch"))
@@ -883,6 +1065,14 @@ class VoiceHost:
                                operation_id=getattr(self, '_diagnostic_operation_id', None),
                                attempt=attempt, current_attempt=self.attempt, reason='stale_attempt', kind=kind)
             return
+        if kind == "voice_keyboard_error":
+            self.failure_result = {
+                "stop": status.VOICE_RUNTIME_HOST_STOP_FAILED,
+                "stop_focus": status.VOICE_RUNTIME_DOUBAO_STOP_FOCUS,
+            }.get(event["data"], status.VOICE_RUNTIME_HOST_START_FAILED)
+            self.services.set_result(self.failure_result)
+            self.services.logger.warning("内置虚拟键盘操作失败 phase=%s", event["data"])
+            return
         if kind == "host_stop":
             with self._input_lock:
                 self._cancelled_attempts.add(attempt)
@@ -893,9 +1083,19 @@ class VoiceHost:
             self.services.logger.info("Chromecast recording attempt=%s state=%s", attempt, event["data"])
             self._observe('receiver_state', receiver_state=event['data'],
                           failure=event['data'] == 'blocked')
+            if event["data"] == "blocked" and self.failure_result != status.VOICE_RUNTIME_DOUBAO_STOP_FOCUS:
+                self.failure_result = status.VOICE_RUNTIME_HOST_STOP_FAILED
+                self.services.set_result(self.failure_result)
             if event["data"] == "idle" and self.closed:
                 self.state = "idle"
                 self.decoder = None
+                if self._doubao_keyboard_finish_result is not None:
+                    self._settle_doubao_keyboard(self._doubao_keyboard_finish_result)
+                elif self.failure_result in (
+                    status.VOICE_RUNTIME_DOUBAO_STOP_FOCUS, status.VOICE_RUNTIME_HOST_STOP_FAILED,
+                ):
+                    self.failure_result = None
+                    self.services.set_result(status.VOICE_RUNTIME_NOT_TESTED)
             elif (not self._attempt_cancelled(attempt)
                   and event["data"] == "recording" and self.confirmed):
                 self.state = "recording"
@@ -933,9 +1133,10 @@ class VoiceHost:
                 or not self._doubao_physicalizer_healthy()):
             return
         self._output_pcm.extend(samples)
-        while len(self._output_pcm) >= _OUTPUT_BLOCK_SAMPLES:
-            block = self._output_pcm[:_OUTPUT_BLOCK_SAMPLES]
-            del self._output_pcm[:_OUTPUT_BLOCK_SAMPLES]
+        block_samples = self._output_block_samples
+        while len(self._output_pcm) >= block_samples:
+            block = self._output_pcm[:block_samples]
+            del self._output_pcm[:block_samples]
             if not self._submit_output(block):
                 self._stop_host()
                 return
@@ -949,9 +1150,21 @@ class VoiceHost:
         self.reply("stop")
         return False
 
-    def _finish_playback(self, reason):
+    def _finish_playback(self, reason, *, allow_startup_drain=False):
         if not self._playback_cleanup_pending:
-            flush = self.services.audio.flush(reason)
+            audio = self.services.audio
+            budget = DEFAULT_FLUSH_TIMEOUT_SECONDS
+            if (allow_startup_drain and self._output_block_samples == _LONG_BACKLOG_BLOCK_SAMPLES
+                    and audio.writer is not None):
+                counts = audio.writer.diagnostic_counts()
+                remaining = (counts["queued_samples"] - counts["written_samples"]) / SOURCE_SAMPLE_RATE_HZ
+                # The sink writes at playback speed. Allow the confirmed
+                # startup backlog to drain on normal release, within a fixed cap.
+                budget = max(budget, min(_HOST_START_TIMEOUT_SECONDS + 1, remaining + 1))
+            if budget > DEFAULT_FLUSH_TIMEOUT_SECONDS:
+                flush = audio.flush(reason, timeout=budget)
+            else:
+                flush = audio.flush(reason)
             if flush.error is None:
                 return flush.completed
             # A failed recording remains failed, but a historical write error
@@ -1012,6 +1225,7 @@ class VoiceHost:
             self.input_lost.clear()
             return
         now = time.monotonic()
+        self._poll_doubao_startup(now)
         if self.engaged and not self.closed and self.capture_watch is not None:
             ended = self.capture_watch.poll(now)
             current = self.capture_watch.status
@@ -1089,7 +1303,7 @@ class VoiceHost:
             return
         # A late hold-observer callback must not extend the receiver's ready
         # deadline either. Both WeType modes use this same protocol limit.
-        if self.provider == "wetype" and decision_now - self.start_at >= 9:
+        if self.provider == "wetype" and decision_now - self.start_at >= _HOST_START_TIMEOUT_SECONDS:
             confirmed = False
         elif self.provider in {
             "sogou",
@@ -1105,7 +1319,7 @@ class VoiceHost:
                 self._stop_host()
                 return
             self.confirmed = self.ready_sent = True
-            if wetype_toggle or self.provider == voice_program_manager.VOICE_PROGRAM_CHATTERFLY:
+            if wetype_toggle or self._doubao_keyboard or self.provider == voice_program_manager.VOICE_PROGRAM_CHATTERFLY:
                 services.set_active(True)
                 services.set_result(status.VOICE_RUNTIME_ACTIVE)
                 services.logger.info(
@@ -1113,10 +1327,14 @@ class VoiceHost:
                     self.attempt,
                 )
             self.reply("ready")
+            if self.pending_samples > DEFAULT_FLUSH_TIMEOUT_SECONDS * SOURCE_SAMPLE_RATE_HZ:
+                # 9 seconds occupy at most 45 of the writer's 64 slots. Keep
+                # that headroom during live audio while the backlog drains.
+                self._output_block_samples = _LONG_BACKLOG_BLOCK_SAMPLES
             while self.pending_pcm and self.confirmed:
                 self._output(self.pending_pcm.popleft())
             self.pending_samples = 0
-        elif confirmed is False or decision_now - self.start_at >= 9:
+        elif confirmed is False or decision_now - self.start_at >= _HOST_START_TIMEOUT_SECONDS:
             self.ready_sent = True
             label = {
                 "sogou": "Sogou",
@@ -1147,16 +1365,44 @@ class VoiceHost:
                 except queue.Empty:
                     event = None
                 if event is not None:
-                    self._handle(event)
+                    try:
+                        self._handle(event)
+                    except ATVVProtocolError as error:
+                        # A rejected frame cancels this recording. Keep the
+                        # owner alive to finish asynchronous host cleanup and
+                        # consume the receiver's idle acknowledgement. Never
+                        # continue decoding or replay the failed recording.
+                        reason = str(error)
+                        if reason not in FRAMED_8K_ERRORS:
+                            raise  # Preserve the legacy protocol failure path.
+                        self.services.logger.error(
+                            "Chromecast voice processing rejected: attempt=%s reason=%s",
+                            self.attempt, reason)
+                        with self._input_lock:
+                            self._cancelled_attempts.add(self.attempt)
+                        self._fail_voice(reason, status.VOICE_RUNTIME_HOST_STOP_FAILED, command="stop")
+                        self._stop_host()
                 self._poll_host()
                 if self.state == "stopping" and not self.closed:
                     self._stop_host()
-        except Exception:
-            self.services.logger.exception("Chromecast voice processing failed: attempt=%s", self.attempt)
+        except Exception as error:
+            # Persistent logging strips traceback/exception text for privacy;
+            # keep a fixed location and the exception type explicitly.
+            self.services.logger.error("Chromecast voice processing failed: attempt=%s error_type=%s",
+                                       self.attempt, type(error).__name__, exc_info=True)
             self.reply("stop")
         finally:
             self.reply("stop")
             self._close_resources()
+
+    def _settle_doubao_keyboard(self, result):
+        services = self.services
+        with services.shortcut.lock:
+            self._doubao_keyboard_finish_result = None
+            self.failure_result = None
+            self._settings_claimed = False
+            services.set_result(result, provider=self.provider)
+            services.apply_pending_settings()
 
     def _close_resources(self):
         with self._cleanup_lock:
@@ -1165,3 +1411,7 @@ class VoiceHost:
             # release; never tie their ownership to an earlier session error.
             audio_closed = self._retire_playback()
             self.closed = session_closed and audio_closed
+            if self._doubao_keyboard_finish_result is not None:
+                self._settle_doubao_keyboard(
+                    self.failure_result or status.VOICE_RUNTIME_HOST_STOP_FAILED
+                )

@@ -14,8 +14,8 @@ from tests.test_chromecast_host_activity import session
 
 
 class EtwRecoveryTests(unittest.TestCase):
-    def start_capture(self, *, query_guid=True, stop_result=0):
-        capture = etw.Capture('random-generation')
+    def start_capture(self, *, query_guid=True, stop_result=0, enable_result=0, acl_write_probe=None):
+        capture = etw.Capture('random-generation', acl_write_probe=acl_write_probe)
         api = mock.Mock()
         rows = []
         capture.observe = rows.append
@@ -36,7 +36,10 @@ class EtwRecoveryTests(unittest.TestCase):
             return stop_result
         api.StartTraceW.side_effect = start
         api.ControlTraceW.side_effect = control
-        api.EnableTraceEx2.return_value = 0
+        if isinstance(enable_result, list):
+            api.EnableTraceEx2.side_effect = enable_result
+        else:
+            api.EnableTraceEx2.return_value = enable_result
         api.OpenTraceW.return_value = 22
         api.CloseTrace.return_value = 0
         with mock.patch.object(etw.C, 'WinDLL', return_value=api), \
@@ -54,11 +57,45 @@ class EtwRecoveryTests(unittest.TestCase):
         capture, api, rows, error = self.start_capture()
         self.assertIsNone(error)
         self.assertEqual(api.StartTraceW.call_count, 2)
-        self.assertEqual([r['operation'] for r in rows], ['start', 'recover_query', 'recover_stop', 'restart'])
+        self.assertEqual([r['operation'] for r in rows], ['start', 'recover_query', 'recover_stop', 'restart', 'enable'])
+        self.assertEqual(api.EnableTraceEx2.call_args.args[6], 2000)
+        self.assertEqual(rows[-1]['result'], 0)
         self.assertTrue(all(observation.valid_record(row) for row in rows))
         guard = capture._guard
         capture.stop()
         guard.__exit__.assert_called_once()
+
+    def test_provider_enable_timeout_closes_trace_before_opening_the_consumer(self):
+        capture, api, rows, error = self.start_capture(enable_result=1460)
+        self.assertEqual(error, 'capture_enable_failed')
+        api.OpenTraceW.assert_not_called()
+        self.assertEqual([(r['operation'], r['result']) for r in rows[-2:]], [('enable', 1460), ('stop', 0)])
+        self.assertTrue(all(observation.valid_record(row) for row in rows))
+        self.assertEqual(capture.session, 0)
+        self.assertIsNone(capture._guard)
+
+    def test_optional_acl_write_session_keeps_hci_enabled_and_is_reduced_once(self):
+        capture, api, rows, error = self.start_capture(acl_write_probe=b'probe')
+        self.assertIsNone(error)
+        self.assertEqual(api.EnableTraceEx2.call_args.args[4], 0xc000000000000000)
+        capture.finish_source_probe()
+        capture.finish_source_probe()
+        self.assertEqual(api.EnableTraceEx2.call_count, 2)
+        self.assertEqual(api.EnableTraceEx2.call_args.args[4], 0x8000000000000000)
+        self.assertEqual([row['operation'] for row in rows[-2:]], ['enable_acl_write', 'restore_hci_raw'])
+        self.assertTrue(all(observation.valid_record(row) for row in rows))
+        capture.stop()
+
+    def test_optional_enable_failure_leaves_original_capture_available(self):
+        capture, api, rows, error = self.start_capture(acl_write_probe=b'probe', enable_result=[50, 0])
+        self.assertIsNone(error)
+        self.assertEqual([call.args[4] for call in api.EnableTraceEx2.call_args_list],
+                         [0xc000000000000000, 0x8000000000000000])
+        self.assertEqual([(row['operation'], row['result']) for row in rows[-2:]],
+                         [('enable_acl_write', 50), ('enable', 0)])
+        capture.finish_source_probe()
+        self.assertEqual(api.EnableTraceEx2.call_count, 2)
+        capture.stop()
 
     def test_foreign_guid_and_failed_recovery_never_start_second_session(self):
         for kwargs, expected in ((dict(query_guid=False), 'capture_recovery_unconfirmed'),
@@ -307,6 +344,33 @@ class DelayedBindingTests(unittest.TestCase):
         self.assertEqual(self.binding.target.hwnd, 99)
         self.assertIsNone(self.poll(200))
         self.assertEqual(self._windows.call_count, 2)
+
+    def test_delayed_title_only_accepts_the_same_window(self):
+        for hwnd in (99, 100):
+            with self.subTest(hwnd=hwnd):
+                self.binding = finish.TargetBinding()
+                self._windows.side_effect = [finish._VoiceWindowTitlePending(99), (hwnd,)]
+                self.assertEqual(self.poll(10), "voice_window_title_pending")
+                self.assertIsNone(self.binding.target)
+                self.assertEqual(self.poll(10.25), "bound" if hwnd == 99 else "window_changed")
+                self.assertEqual(self.binding.target is not None, hwnd == 99)
+
+    def test_snapshot_adds_only_strict_builds_and_an_old_recording_keeps_its_rules(self):
+        catalog = finish.wetype_catalog
+        old, newer = "1" * 64, "2" * 64
+        active = catalog.Catalog(2, frozenset({old, newer}))
+        withdrawn = catalog.Catalog(3, frozenset({newer}), frozenset({old}))
+        recording = finish.TargetBinding(active)
+        self.digest.return_value.hexdigest.return_value = old
+        self.assertEqual(recording.poll(self.target.identity, 'tracking', 10), 'bound')
+        self.assertTrue(recording.target.require_voice_title)
+        self.assertEqual(finish.TargetBinding(withdrawn).poll(self.target.identity, 'tracking', 11),
+                         'version_unverified')
+        self.assertIsNotNone(recording.target)
+        for builtin, strict in finish._VERIFIED.items():
+            self.digest.return_value.hexdigest.return_value = builtin
+            target, state = finish.bind(self.target.identity, catalog=active)
+            self.assertEqual((state, target.require_voice_title), ('bound', strict))
 
     def test_window_wait_expires_and_never_adopts_a_late_window(self):
         self._windows.return_value = ()

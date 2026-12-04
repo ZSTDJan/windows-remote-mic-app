@@ -45,6 +45,7 @@ controller._set_bridge_connected(True)
 controller._set_bridge_connection_state("connected")
 device_page = find(window, "deviceScroll").parent()
 voice_page = find(window, "voiceScroll").parent()
+button_receiver_row = find(window, "buttonReceiverRow")
 root_path = m.config.config_root()
 
 def input_state(hid_state):
@@ -61,12 +62,11 @@ def input_state(hid_state):
         time.sleep(0.01)
     assert not diagnostics.isRefreshing
     assert not controller._runtime_status_requires_restart(status)
+    assert button_receiver_row.property("descriptionText") == "检查收键是否完整。漏键可重启电脑或导出日志反馈。"
 
 input_state(frida_compat.HidTapState.RESTART_REQUIRED.value)
 assert device_page.buttonReceiverStateCode() == "restart_computer"
 assert device_page.buttonReceiverStateText() == "请重启电脑一次"
-assert "旧按键组件未释放" in find(window, "buttonReceiverRow").property("descriptionText")
-assert "重启后重新打开程序" in find(window, "buttonReceiverRow").property("descriptionText")
 assert not device_page.bridgeNeedsRestartAction()
 
 # A stale restart-service recommendation must not hide the required host reload.
@@ -79,11 +79,10 @@ for state in ("authorization_cancelled", "authorization_failed"):
     input_state(state)
     controller._set_bridge_restart_recommended(True)
     assert device_page.buttonReceiverStateCode() == "source_" + state
-    assert "重新授权" in find(window, "buttonReceiverRow").property("descriptionText")
     assert not device_page.bridgeNeedsRestartAction()
     assert device_page.bridgeActionVisible()
     assert device_page.bridgeActionText() == "重新授权"
-    assert device_page.bridgeStateText() == "等待按键授权"
+    assert device_page.bridgeStateText() == "遥控器已连接"
     status = bridge_runtime_status.read_status(root_path)
     controller._update_bridge_restart_recommendation(status, schedule_recovery=True)
     assert not controller.bridgeRestartRecommended
@@ -96,7 +95,8 @@ for state in ("authorization_cancelled", "authorization_failed"):
 controller._set_bridge_restart_recommended(False)
 input_state(frida_compat.HidTapState.RESTART_REQUIRED.value)
 
-# Ordinary-permission upgrades must replace the installed helper first.
+# Xiaomi basic mode does not prompt to install or repair the legacy HID helper;
+# only a pending legacy helper cleanup surfaces the cleanup prompt/action.
 controller._hid_helper_frozen_distribution = True
 controller._hid_helper_process_elevated = False
 controller._hid_helper_portable_distribution = False
@@ -105,18 +105,27 @@ controller._hid_helper_state = hid_elevation_windows.HidHelperState(
     False, "protected_helper_outdated"
 )
 controller.hidHelperStateChanged.emit()
-assert controller.hidHelperRepairVisible
-assert device_page.buttonReceiverStateCode() == "permission"
-controller._hid_helper_portable_distribution = True
+assert not controller.hidHelperCleanupPending
+assert not find(window, "repairHidHelperButton").property("visible")
+assert device_page.buttonReceiverStateCode() == "restart_computer"
+controller._hid_helper_state = hid_elevation_windows.HidHelperState(
+    True, "helper_cleanup_pending"
+)
 controller.hidHelperStateChanged.emit()
-assert device_page.buttonReceiverStateCode() == "disabled"
+assert controller.hidHelperCleanupPending
+assert controller.hidHelperRepairVisible
+assert device_page.buttonReceiverStateCode() == "cleanup"
+controller._hid_helper_can_self_elevate = False
+controller.hidHelperStateChanged.emit()
+assert device_page.buttonReceiverStateCode() == "account"
+controller._hid_helper_can_self_elevate = True
 controller._hid_helper_state = hid_elevation_windows.HidHelperState(True, "ready")
 controller.hidHelperStateChanged.emit()
 assert device_page.buttonReceiverStateCode() == "restart_computer"
 
 # An unresolved source stays explicit without offering service/computer restart.
 input_state(frida_compat.HidTapState.SHARED_HOST.value)
-assert device_page.buttonReceiverStateText() == "按键来源待区分"
+assert device_page.buttonReceiverStateText() == "按键来源无法确认"
 assert not device_page.bridgeNeedsRestartAction()
 
 # After a compatible component has loaded, first input and normal operation
@@ -124,10 +133,9 @@ assert not device_page.bridgeNeedsRestartAction()
 input_state(frida_compat.HidTapState.UNAVAILABLE.value)
 assert device_page.buttonReceiverStateCode() == "component_unavailable"
 assert device_page.buttonReceiverStateText() == "按键组件不完整"
-assert "缺失或校验失败" in find(window, "buttonReceiverRow").property("descriptionText")
 assert not device_page.bridgeNeedsRestartAction()
 assert not device_page.bridgeActionVisible()
-assert device_page.bridgeStateText() == "已连接"
+assert device_page.bridgeStateText() == "遥控器已连接"
 controller._set_bridge_restart_recommended(True)
 assert not device_page.bridgeNeedsRestartAction()
 assert not device_page.bridgeActionVisible()
@@ -137,13 +145,13 @@ controller._set_bridge_restart_recommended(False)
 input_state(frida_compat.HidTapState.UNHEALTHY.value)
 assert device_page.buttonReceiverStateCode() == "original_only"
 assert device_page.bridgeNeedsRestartAction()
-assert device_page.bridgeActionVisible()
-assert device_page.bridgeActionText() == "重启服务"
+assert not device_page.bridgeActionVisible()
+assert device_page.buttonRecoveryAvailable()
 
 input_state(frida_compat.HidTapState.ATTACHED_WAITING_IO.value)
-assert device_page.buttonReceiverStateText() == "正常"
+assert device_page.buttonReceiverStateText() == ""
 input_state(frida_compat.HidTapState.READY.value)
-assert device_page.buttonReceiverStateText() == "正常"
+assert device_page.buttonReceiverStateText() == ""
 
 # Chromecast does not consume the Xiaomi component or its stale failure state.
 controller._config["remote_selection"]["devices"][0]["profile"] = "chromecast-remote"
@@ -155,7 +163,7 @@ bridge_runtime_status.publish_status(
     hid_tap_state=frida_compat.HidTapState.UNAVAILABLE.value,
 )
 controller._set_bridge_input_states(bridge_runtime_status.read_status(root_path))
-assert device_page.buttonReceiverStateText() == "正常"
+assert device_page.buttonReceiverStateText() == ""
 assert not device_page.bridgeNeedsRestartAction()
 controller._config["remote_selection"]["devices"][0]["profile"] = "xiaomi-rc003"
 controller.remoteSelectionChanged.emit()

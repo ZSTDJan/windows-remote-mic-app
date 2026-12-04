@@ -4,9 +4,37 @@ is ever made, mirroring tests/test_logging_setup_location.py's
 dependency-injection pattern for logging_setup.open_log_location().
 """
 
+import sys
 import unittest
+from unittest import mock
 
 from ovb_rc003 import shell_targets
+
+
+class DesktopShellPrivilegeTests(unittest.TestCase):
+    def test_normal_process_keeps_its_existing_launcher(self):
+        with mock.patch.object(shell_targets.os, "name", "nt"), mock.patch.object(
+            shell_targets.hid_elevation_windows, "query_process_elevated", return_value=False
+        ):
+            self.assertFalse(shell_targets.open_through_desktop_shell("test.exe"))
+
+    def test_elevated_process_uses_the_current_desktop_shell(self):
+        com = mock.Mock()
+        finder = com.client.CreateObject.return_value.Windows.return_value.FindWindowSW
+        application = finder.return_value.Document.Application
+        with (
+            mock.patch.dict(sys.modules, {"comtypes": com, "comtypes.client": com.client}),
+            mock.patch.object(shell_targets.os, "name", "nt"),
+            mock.patch.object(shell_targets.hid_elevation_windows, "query_process_elevated", return_value=True),
+        ):
+            self.assertTrue(shell_targets.open_through_desktop_shell("test.exe", arguments="--settings"))
+            finder.assert_called_once_with(0, None, 8, 0, 1)
+            self.assertEqual(len(application.mock_calls), 1)
+            self.assertEqual(application.mock_calls[0].args, ("test.exe", "--settings", "", "open", 1))
+            finder.return_value = None
+            with self.assertRaises(OSError):
+                shell_targets.open_through_desktop_shell("test.exe")
+        self.assertEqual(com.CoUninitialize.call_count, 2)
 
 
 class OpenExternalTargetTests(unittest.TestCase):

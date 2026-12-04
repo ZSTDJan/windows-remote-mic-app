@@ -10,12 +10,13 @@ echo.
 pause
 exit /b %REMOTE_MIC_REPORT_EXIT%
 # POWERSHELL_PAYLOAD
-# One-shot, read-only diagnostics for the .102/.103 paired-device-list failure.
-# Authoritative source: this file. Send this single CMD, no Python/install/admin.
-# Private files belong to this run and are removed after the final TXT is saved.
+# One-shot diagnostics; script companions are packaged by package_device_read_diagnostics.py.
+# No client code/configuration changes. Capture only disposable scan processes.
+# Raw dumps are private and are included in the final ZIP, never auto-uploaded.
 $ErrorActionPreference = 'Stop'
 $env:PSModulePath = Join-Path $PSHOME 'Modules'
-$script:ReportVersion = 2
+$script:ReportVersion = 3
+$script:ReportTools = Join-Path ([IO.Path]::GetDirectoryName($env:REMOTE_MIC_REPORT_SELF)) '诊断组件'
 
 function Safe-Error($Exception) {
     $rows = @()
@@ -168,6 +169,39 @@ public static class RemoteMicReportChild {
   public bool errorDialog,exitConfirmed; public string dialogBody="";
   public List<string> loadedModules=new List<string>(); public int moduleQueryError;
   public List<Progress> progress=new List<Progress>();
+  public List<string> observerErrors=new List<string>();
+  public uint mainThreadId;
+ }
+ public static IntPtr CaptureJob=IntPtr.Zero;
+ public static IntPtr NewCaptureJob() {
+  IntPtr job=CreateJobObjectW(IntPtr.Zero,IntPtr.Zero);JobLimits limits=new JobLimits();limits.basic.flags=0x2000;
+  if(job==IntPtr.Zero)return IntPtr.Zero;
+  if(!SetInformationJobObject(job,9,ref limits,Marshal.SizeOf(limits))){CloseHandle(job);return IntPtr.Zero;}
+  return job;
+ }
+ public static void CloseCaptureJob(IntPtr job){if(job!=IntPtr.Zero)CloseHandle(job);}
+ public sealed class Worker : IDisposable {
+  IntPtr process,job;
+  public Worker(IntPtr p,IntPtr j){process=p;job=j;}
+  public bool HasExited {get{return WaitForSingleObject(process,0)==0;}}
+  public bool WaitForExit(int milliseconds){uint result=WaitForSingleObject(process,(uint)milliseconds);if(result==0xffffffff)throw new System.ComponentModel.Win32Exception();return result==0;}
+  public void Kill(){if(process!=IntPtr.Zero && !HasExited){TerminateProcess(process,91);WaitForSingleObject(process,3000);}}
+  public void Dispose(){Kill();if(job!=IntPtr.Zero){CloseHandle(job);job=IntPtr.Zero;}if(process!=IntPtr.Zero){CloseHandle(process);process=IntPtr.Zero;}}
+ }
+ public static Worker StartWorker(string exe,string arguments,string cwd) {
+  IntPtr job=NewCaptureJob();PI child=new PI();
+  if(job==IntPtr.Zero)throw new System.ComponentModel.Win32Exception();
+  try {
+   SI startup=new SI();startup.cb=Marshal.SizeOf(startup);startup.flags=1;
+   if(!CreateProcessW(exe,new StringBuilder("\""+exe+"\" "+arguments),IntPtr.Zero,IntPtr.Zero,false,0x08000004,IntPtr.Zero,cwd,ref startup,out child))throw new System.ComponentModel.Win32Exception();
+   if(!AssignProcessToJobObject(job,child.process))throw new System.ComponentModel.Win32Exception();
+   if(ResumeThread(child.thread)==0xffffffff)throw new System.ComponentModel.Win32Exception();
+   CloseHandle(child.thread);child.thread=IntPtr.Zero;
+   Worker worker=new Worker(child.process,job);child.process=IntPtr.Zero;job=IntPtr.Zero;return worker;
+  } finally {
+   if(child.process!=IntPtr.Zero){TerminateProcess(child.process,91);WaitForSingleObject(child.process,3000);CloseHandle(child.process);}
+   if(child.thread!=IntPtr.Zero)CloseHandle(child.thread);if(job!=IntPtr.Zero)CloseHandle(job);
+  }
  }
  public class Progress { public long elapsedMs; public string diagnostic,stage; }
  public class LiveContext {
@@ -217,17 +251,23 @@ public static class RemoteMicReportChild {
   return p;
  }
  public static Result Run(string exe,string output,string diagnostic) {
+  return Run(exe,output,diagnostic,12000,true,null);
+ }
+ public static Result Run(string exe,string output,string diagnostic,int timeoutMs,bool privateDesktop,Action<uint,long> observer) {
   Result result=new Result(); PI process=new PI(); IntPtr desktop=IntPtr.Zero,job=IntPtr.Zero;
   Stopwatch watch=Stopwatch.StartNew();
   try {
    string name="RemoteMicReport_"+Guid.NewGuid().ToString("N");
-   desktop=CreateDesktopW(name,IntPtr.Zero,IntPtr.Zero,0,0x10000000,IntPtr.Zero);
-   if(desktop==IntPtr.Zero) { result.state="desktop_failed"; result.winerror=Marshal.GetLastWin32Error(); return result; }
+   if(privateDesktop) {
+    desktop=CreateDesktopW(name,IntPtr.Zero,IntPtr.Zero,0,0x10000000,IntPtr.Zero);
+    if(desktop==IntPtr.Zero) { result.state="desktop_failed"; result.winerror=Marshal.GetLastWin32Error(); return result; }
+   }
    job=CreateJobObjectW(IntPtr.Zero,IntPtr.Zero); JobLimits limits=new JobLimits(); limits.basic.flags=0x2000;
    if(job==IntPtr.Zero || !SetInformationJobObject(job,9,ref limits,Marshal.SizeOf(limits))) {
     result.state="cleanup_guard_failed"; result.winerror=Marshal.GetLastWin32Error(); return result;
    }
-   SI startup=new SI(); startup.cb=Marshal.SizeOf(startup); startup.desktop="winsta0\\"+name; startup.flags=1;
+   CaptureJob=job;
+   SI startup=new SI(); startup.cb=Marshal.SizeOf(startup); startup.desktop=privateDesktop?"winsta0\\"+name:null; startup.flags=1;
    string args="\""+exe+"\" --list-remote-devices \""+output+"\" \""+diagnostic+"\"";
    if(!CreateProcessW(exe,new StringBuilder(args),IntPtr.Zero,IntPtr.Zero,false,0x08000004,IntPtr.Zero,Path.GetDirectoryName(exe),ref startup,out process)) {
     result.state="start_failed"; result.winerror=Marshal.GetLastWin32Error(); return result;
@@ -236,14 +276,19 @@ public static class RemoteMicReportChild {
     result.state="cleanup_guard_failed"; result.winerror=Marshal.GetLastWin32Error(); return result;
    }
    if(ResumeThread(process.thread)==0xffffffff) { result.state="resume_failed"; result.winerror=Marshal.GetLastWin32Error(); return result; }
-   CloseHandle(process.thread); process.thread=IntPtr.Zero; result.pid=process.pid;
-   long[] samples={1000,4000,8000,10000}; int sample=0;
-   while(WaitForSingleObject(process.process,150)==258 && watch.ElapsedMilliseconds<12000) {
+   CloseHandle(process.thread); process.thread=IntPtr.Zero; result.pid=process.pid; result.mainThreadId=process.tid;
+   long[] samples={1000,4000,8000,10000,16000,24000,28000}; int sample=0;
+   long[] observations={2000,6000,12000,24000};int observation=0;
+   while(WaitForSingleObject(process.process,150)==258 && watch.ElapsedMilliseconds<timeoutMs) {
     if(sample<samples.Length && watch.ElapsedMilliseconds>=samples[sample]) {
      result.progress.Add(ReadProgress(diagnostic,watch.ElapsedMilliseconds)); sample++;
     }
+    if(observer!=null && observation<observations.Length && watch.ElapsedMilliseconds>=observations[observation]) {
+     observation++;
+     try {observer(process.pid,watch.ElapsedMilliseconds);}catch(Exception e){result.observerErrors.Add(e.GetType().Name);}
+    }
     if(result.errorDialog) continue;
-    EnumDesktopWindows(desktop,delegate(IntPtr window,IntPtr data) {
+    EnumWindow inspect=delegate(IntPtr window,IntPtr data) {
      uint pid; GetWindowThreadProcessId(window,out pid); if(pid!=process.pid) return true;
      StringBuilder title=new StringBuilder(256); GetWindowTextW(window,title,title.Capacity);
      if(title.ToString().IndexOf("Unhandled exception",StringComparison.OrdinalIgnoreCase)<0 && title.ToString().IndexOf("Error",StringComparison.OrdinalIgnoreCase)<0 && title.ToString().IndexOf("错误",StringComparison.OrdinalIgnoreCase)<0) return true;
@@ -254,7 +299,8 @@ public static class RemoteMicReportChild {
       SendMessageTimeoutW(child,13,(UIntPtr)2048,text,2,50,out copied);
       body.AppendLine(text.ToString()); return true;
      },IntPtr.Zero); result.dialogBody=body.ToString(); return false;
-    },IntPtr.Zero);
+    };
+    if(privateDesktop)EnumDesktopWindows(desktop,inspect,IntPtr.Zero);else EnumWindows(inspect,IntPtr.Zero);
    }
    uint code; GetExitCodeProcess(process.process,out code);
    if(WaitForSingleObject(process.process,0)==258) {
@@ -275,6 +321,7 @@ public static class RemoteMicReportChild {
     CloseHandle(process.process);
    }
    if(process.thread!=IntPtr.Zero) CloseHandle(process.thread);
+   CaptureJob=IntPtr.Zero;
    if(job!=IntPtr.Zero) CloseHandle(job);
    if(desktop!=IntPtr.Zero) CloseDesktop(desktop);
   }
@@ -315,15 +362,46 @@ function Run-Application {
                 sha256=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash }
         }
     }
-    $r.phase='native_launcher'; Save-Step $r
+    $r.phase='live_scan_watch'; Save-Step $r
     Initialize-ReportNative
+    . (Join-Path $script:ReportTools 'device_read_capture.ps1')
+    Initialize-HangCapture
+    $r.dependencies=Read-ScanDependencies $runtime
+    Save-Step $r
+    [IO.File]::WriteAllText((Join-Path $env:REMOTE_MIC_REPORT_WORK 'live-watch.ready'),'ready')
+    $r.live_capture=Watch-LiveScan $exe $r
+    $r.phase='native_launcher'; Save-Step $r
     $output=Join-Path $env:REMOTE_MIC_REPORT_WORK 'application-rows.private.json'
     $diagnostic=Join-Path $env:REMOTE_MIC_REPORT_WORK 'application-diagnostic.private.json'
-    $capture=[RemoteMicReportChild]::Run($exe,$output,$diagnostic)
+    $script:HangSamples=@()
+    $observer=[Action[uint32,long]]{
+        param($scanPid,$elapsed)
+        $script:HangSamples+=Capture-ScanSample $scanPid $exe 'owned_private' $elapsed $true ([RemoteMicReportChild]::CaptureJob)
+        $r.capture_samples=$script:HangSamples; Save-Step $r
+    }
+    $capture=[RemoteMicReportChild]::Run($exe,$output,$diagnostic,30000,$true,$observer)
     $r.child=[ordered]@{ state=$capture.state; winerror=$capture.winerror; pid=$capture.pid;
         exit_code=$capture.exitCode; elapsed_ms=$capture.elapsedMs; exit_confirmed=$capture.exitConfirmed;
         error_dialog=$capture.errorDialog; loaded_modules=$capture.loadedModules; module_query_error=$capture.moduleQueryError;
-        progress=@($capture.progress) }
+        progress=@($capture.progress); observer_errors=@($capture.observerErrors) }
+    $r.capture_samples=$script:HangSamples
+    # The original GUI's child is preferred evidence. Compare a second owned
+    # scan on the normal desktop only if the private-desktop scan stalled.
+    if ($capture.state -eq 'timeout') {
+        $r.phase='normal_desktop_comparison'; Save-Step $r
+        $normalObserver=[Action[uint32,long]]{
+            param($scanPid,$elapsed)
+            $script:HangSamples+=Capture-ScanSample $scanPid $exe 'owned_normal' $elapsed $true ([RemoteMicReportChild]::CaptureJob)
+            $r.capture_samples=$script:HangSamples; Save-Step $r
+        }
+        $normal=[RemoteMicReportChild]::Run($exe,($output+'.normal'),($diagnostic+'.normal'),30000,$false,$normalObserver)
+        $r.normal_desktop=[ordered]@{state=$normal.state;pid=$normal.pid;exit_code=$normal.exitCode;
+            elapsed_ms=$normal.elapsedMs;exit_confirmed=$normal.exitConfirmed;winerror=$normal.winerror;
+            progress=@($normal.progress);observer_errors=@($normal.observerErrors)}
+        $r.capture_samples=$script:HangSamples
+    }
+    $r.phase='related_system_evidence'; Save-Step $r
+    $r.environment=Read-CaptureEnvironment $exe
     # Raw dialog text stays in memory; only fixed type/code/source markers leave.
     $r.dialog=[ordered]@{ error_types=@([regex]::Matches($capture.dialogBody,'(?m)^[ \t]*([A-Za-z_][A-Za-z_0-9]{0,79}(?:Error|Exception))\s*:') |
         ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique);
@@ -599,8 +677,26 @@ if ($env:REMOTE_MIC_REPORT_MODE) {
     return
 }
 
-Write-Host '无线麦设备读取诊断：请保持无线麦的报错界面，正在生成报告，通常需要 30～90 秒。'
-Write-Host '只读检查，不更改蓝牙、驱动或软件设置，也不会自动上传。'
+$isAdmin=([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin) {
+    Write-Host '需要管理员权限：请关闭本窗口，右键此 CMD，选择“以管理员身份运行”。' -ForegroundColor Yellow
+    Write-Host '尚未开始采集，没有修改任何设置。'
+    exit 2
+}
+foreach($name in @('device_read_capture.ps1','device_read_capture.cs','device_read_capture_tools.json','py-spy.exe')) {
+    if(-not (Test-Path -LiteralPath (Join-Path $script:ReportTools $name) -PathType Leaf)) {
+        Write-Host '诊断组件不完整。请完整解压诊断工具 ZIP，保留 CMD 旁的“诊断组件”文件夹。' -ForegroundColor Red
+        exit 3
+    }
+}
+$toolManifest=Get-Content -LiteralPath (Join-Path $script:ReportTools 'device_read_capture_tools.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+if ((Get-FileHash -LiteralPath (Join-Path $script:ReportTools 'py-spy.exe') -Algorithm SHA256).Hash -ine $toolManifest.binary_sha256) {
+    Write-Host '诊断组件校验失败，请重新完整解压诊断工具。' -ForegroundColor Red
+    exit 3
+}
+Write-Host '请保持出问题的无线麦和“选择设备”窗口打开，预计需要 1～3 分钟。'
+Write-Host '工具不更改蓝牙、驱动或软件设置，不会自动上传。'
+Write-Host '故障快照可能含用户路径和内存内容，生成的 ZIP 请只私下发给开发者。' -ForegroundColor Yellow
 $self=$env:REMOTE_MIC_REPORT_SELF
 $work=Join-Path ([IO.Path]::GetTempPath()) ('RemoteMicDeviceReport_'+[guid]::NewGuid().ToString('N'))
 [IO.Directory]::CreateDirectory($work) | Out-Null
@@ -608,22 +704,32 @@ $worker=Join-Path $work 'worker.ps1'
 $body=[IO.File]::ReadAllText($self,[Text.Encoding]::UTF8)
 $marker=[regex]::Match($body,'(?m)^# POWERSHELL_PAYLOAD\r?$')
 [IO.File]::WriteAllText($worker,$body.Substring($marker.Index+$marker.Length),(New-Object Text.UTF8Encoding($true)))
-$report=[ordered]@{ schema='remote_mic_device_read_report_2'; collected_at=[DateTimeOffset]::Now.ToString('o');
+$report=[ordered]@{ schema='remote_mic_device_read_report_3'; collected_at=[DateTimeOffset]::Now.ToString('o');
     script_sha256=(Get-FileHash -LiteralPath $self -Algorithm SHA256).Hash; sections=[ordered]@{} }
+$exported=$false
 try {
+    Initialize-ReportNative
     foreach ($step in @('system','context','winrt','application')) {
         Write-Host ('正在检查：'+(@{system='系统和蓝牙驱动';context='主程序现场、同期日志和系统错误';winrt='Windows 独立读取配对设备';application='无线麦现有程序的设备读取'})[$step])
         $start=New-Object Diagnostics.ProcessStartInfo
         $start.FileName=Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
         $start.Arguments='-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "'+$worker+'"'
-        $start.UseShellExecute=$false; $start.CreateNoWindow=$true; $start.WindowStyle='Hidden'
-        $start.EnvironmentVariables['REMOTE_MIC_REPORT_WORK']=$work
-        $start.EnvironmentVariables['REMOTE_MIC_REPORT_MODE']=$step
-        $process=$null
+        $process=$null;$previousWork=$env:REMOTE_MIC_REPORT_WORK;$previousMode=$env:REMOTE_MIC_REPORT_MODE
         try {
-            $process=[Diagnostics.Process]::Start($start)
-            $limit=if ($step -eq 'application') {23000} elseif ($step -eq 'context') {25000} else {15000}
-            $finished=$process.WaitForExit($limit)
+            $env:REMOTE_MIC_REPORT_WORK=$work;$env:REMOTE_MIC_REPORT_MODE=$step
+            $process=[RemoteMicReportChild]::StartWorker($start.FileName,$start.Arguments,$work)
+            $env:REMOTE_MIC_REPORT_WORK=$previousWork;$env:REMOTE_MIC_REPORT_MODE=$previousMode
+            $limit=if ($step -eq 'application') {150000} elseif ($step -eq 'context') {25000} else {15000}
+            if($step -eq 'application') {
+                $timer=[Diagnostics.Stopwatch]::StartNew();$announced=$false;$finished=$false
+                while($timer.ElapsedMilliseconds -lt $limit) {
+                    if(-not $announced -and (Test-Path -LiteralPath (Join-Path $work 'live-watch.ready'))) {
+                        Write-Host '现在请在无线麦“选择设备”窗口点一次“刷新”，随后等待工具完成。' -ForegroundColor Cyan
+                        $announced=$true
+                    }
+                    if($process.WaitForExit(200)){$finished=$true;break}
+                }
+            } else {$finished=$process.WaitForExit($limit)}
             if (-not $finished) { $process.Kill(); [void]$process.WaitForExit(3000) }
             $path=Join-Path $work ($step+'.json')
             if (Test-Path -LiteralPath $path) { $value=Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json }
@@ -635,17 +741,36 @@ try {
             $report.sections[$step]=$value
         } catch { $report.sections[$step]=[pscustomobject]@{ state='collector_failed'; errors=@(Safe-Error $_.Exception) } }
         finally {
+            $env:REMOTE_MIC_REPORT_WORK=$previousWork;$env:REMOTE_MIC_REPORT_MODE=$previousMode
             if ($null -ne $process) {
                 try { if (-not $process.HasExited) { $process.Kill(); [void]$process.WaitForExit(3000) } } catch { }
                 $process.Dispose()
             }
         }
     }
+    # Take a fresh bounded log sample after the user's refresh, not just before it.
+    try { $report.sections.context | Add-Member -NotePropertyName logs_after_capture -NotePropertyValue (Read-RecentScanLog) -Force } catch {}
+    $artifactRows=@();$artifactManifest=Join-Path $work 'capture-manifest.jsonl'
+    if(Test-Path -LiteralPath $artifactManifest) {
+        foreach($line in [IO.File]::ReadAllLines($artifactManifest)) {
+            try {
+                $row=$line | ConvertFrom-Json
+                if($row.file -cnotmatch '^(?:original_gui_child|owned_private|owned_normal)-\d{2,4}-(?:heap\.dmp|threads\.dmp|stack\.json|native\.json|stack-error\.txt)$'){throw 'Invalid artifact name'}
+                $file=Get-Item -LiteralPath (Join-Path (Join-Path $work 'capture') $row.file)
+                if($file.Length -ne $row.bytes -or (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $row.sha256){throw 'Invalid artifact checksum'}
+                $artifactRows+=$row
+            } catch {$report.capture_manifest_incomplete=$true}
+        }
+    }
+    $report.capture_artifacts=$artifactRows
+    $report.capture_state=if(@($artifactRows | Where-Object kind -eq 'stack').Count){'stacks_captured'}elseif(@($artifactRows | Where-Object kind -eq 'minidump').Count){'dump_only'}else{'no_stalled_process_captured'}
+    $report.privacy='Private diagnostic ZIP: scan-process stacks/dumps can include user paths and process memory. No automatic upload.'
     $desktop=[Environment]::GetFolderPath('Desktop')
-    $destination=Join-Path $desktop ('无线麦设备读取报告-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6)+'.txt')
+    $destination=Join-Path $desktop ('无线麦设备读取诊断-'+[DateTime]::Now.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,6)+'.zip')
+    $export=Join-Path $work 'export';[IO.Directory]::CreateDirectory($export) | Out-Null
     $labels=@{success='成功';failed='失败';timeout='超时';skipped='未检测';collector_failed='采集失败';no_result='没有返回记录';invalid_result='返回结果格式异常';running='采集未完成'}
     $native=$report.sections.winrt; $app=$report.sections.application
-    $text=@('无线麦设备读取诊断报告','请把本 TXT 文件原样发送给开发者。',
+    $text=@('无线麦设备读取诊断报告','请把本报告所在的完整 ZIP 私下发送给开发者，不要上传公开平台。',
         '本报告只检查设备列表读取，不代表按键和语音已验证。',
         ('Windows 独立读取：'+$labels[[string]$native.state]),('无线麦程序读取：'+$labels[[string]$app.state]))
     $live=$report.sections.context
@@ -654,16 +779,54 @@ try {
     if ($app.reason -in @('application_not_found','multiple_applications')) {
         $text+='程序项未完成：请仅打开要检查的 .102/.103，或将脚本放在其 EXE 旁重新双击。'
     }
-    $text+=@('','以下为详细诊断数据（不包含账号名、电脑名、蓝牙地址、设备原始 ID 或文件路径）：',
-        ($report | ConvertTo-Json -Depth 16))
-    [IO.File]::WriteAllText($destination,($text -join "`r`n"),(New-Object Text.UTF8Encoding($true)))
-    Write-Host ''; Write-Host '报告已生成，请发送桌面上的这个 TXT 文件：' -ForegroundColor Green
+    $captureLabel=@{stacks_captured='已取得调用位置';dump_only='仅取得故障快照';no_stalled_process_captured='未抓到卡住现场'}
+    $text+=('卡住现场采集：'+$captureLabel[$report.capture_state])
+    $text+=('已保留现场文件：'+$artifactRows.Count+' 个')
+    if($report.capture_state -eq 'no_stalled_process_captured'){$text+='本次没有抓到卡住时的调用位置。请仍发送此 ZIP，不能把它当作完整卡住现场。'}
+    if($app.watchdog_timeout -or $report.capture_manifest_incomplete){$text+='有采集未完成，已保留此前有效证据。'}
+    $text+=@('','隐私说明：报告摘要过滤设备原始身份；capture 内的调用栈和内存快照可能含路径与内存内容。',
+        '没有读取其它软件的内存，没有自动上传，没有更改配置、驱动或配对。')
+    [IO.File]::WriteAllText((Join-Path $export '报告说明.txt'),($text -join "`r`n"),(New-Object Text.UTF8Encoding($true)))
+    [IO.File]::WriteAllText((Join-Path $export 'report.json'),($report | ConvertTo-Json -Depth 24),(New-Object Text.UTF8Encoding($true)))
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    # Explicit entries avoid framework-dependent backslash directory entries and
+    # avoid copying potentially large dumps a second time before compression.
+    $archive=[IO.Compression.ZipFile]::Open(($destination+'.partial'),[IO.Compression.ZipArchiveMode]::Create)
+    try {
+        foreach($name in @('报告说明.txt','report.json')) {
+            $null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path $export $name),$name,[IO.Compression.CompressionLevel]::Optimal)
+        }
+        foreach($row in $artifactRows) {
+            $null=[IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,(Join-Path (Join-Path $work 'capture') $row.file),('capture/'+$row.file),[IO.Compression.CompressionLevel]::Optimal)
+        }
+    } finally {$archive.Dispose()}
+    $check=[IO.Compression.ZipFile]::OpenRead($destination+'.partial')
+    try {
+        if($check.Entries.Count -ne (2+$artifactRows.Count)){throw 'Diagnostic ZIP entry count mismatch'}
+        foreach($row in $artifactRows) {
+            $entry=$check.GetEntry('capture/'+$row.file)
+            if($null -eq $entry -or $entry.Length -ne $row.bytes){throw 'Diagnostic ZIP artifact missing or truncated'}
+            $stream=$entry.Open();$hasher=[Security.Cryptography.SHA256]::Create()
+            try {$hash=[BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-','')}finally{$hasher.Dispose();$stream.Dispose()}
+            if($hash -ine $row.sha256){throw 'Diagnostic ZIP artifact checksum mismatch'}
+        }
+    } finally {$check.Dispose()}
+    Move-Item -LiteralPath ($destination+'.partial') -Destination $destination
+    $exported=$true
+    Write-Host ''; Write-Host '诊断包已生成，请私下发送桌面上的这个 ZIP：' -ForegroundColor Green
     Write-Host $destination
 } finally {
-    # Only direct files of this run, never enumerate or recursively delete a computed parent.
+    # Clean only this run's verified temporary directory after a verified export.
     $expected=[IO.Path]::GetFullPath((Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetFileName($work))))
-    if ([IO.Path]::GetFullPath($work) -eq $expected -and [IO.Path]::GetFileName($work) -match '^RemoteMicDeviceReport_[a-f0-9]{32}$') {
-        Get-ChildItem -LiteralPath $work -File | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue }
-        Remove-Item -LiteralPath $work -ErrorAction SilentlyContinue
+    if ($exported -and [IO.Path]::GetFullPath($work) -eq $expected -and [IO.Path]::GetFileName($work) -match '^RemoteMicDeviceReport_[a-f0-9]{32}$') {
+        # The directory was created by this run; refuse recursive cleanup if a
+        # reparse point appeared. Never traverse a junction or a user directory.
+        $rootInfo=Get-Item -LiteralPath $work -Force
+        if(-not ($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            $reparse=@(Get-ChildItem -LiteralPath $work -Recurse -Force | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint })
+            if($reparse.Count -eq 0){Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue}
+        }
     }
+    if(-not $exported){Write-Host '诊断包未完整生成，已保留现场文件，无需先重复测试。目录：' -ForegroundColor Yellow;Write-Host $work}
 }

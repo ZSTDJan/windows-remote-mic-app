@@ -264,13 +264,11 @@ class ProductIdentityTests(unittest.TestCase):
             "InstallFilesCompleted := True;", commit
         )
         cleanup_call = installer.index("DeleteObsoleteShortcuts;", files_completed)
-        helper_install = installer.index(
-            "HidHelperInstallSucceeded := RunApplicationMaintenance(", cleanup_call
-        )
+        release_barriers = installer.index("ReleaseLegacyRuntimeBarriers;", cleanup_call)
         self.assertLess(validation, commit)
         self.assertLess(commit, files_completed)
         self.assertLess(files_completed, cleanup_call)
-        self.assertLess(cleanup_call, helper_install)
+        self.assertLess(cleanup_call, release_barriers)
         self.assertIn('#define AppExeName "RemoteMicRC003.exe"', installer)
         self.assertIn("DefaultDirName={localappdata}\\RemoteMic\\{#AppFolder}", installer)
         self.assertIn("'RemoteMicRC003'", installer)

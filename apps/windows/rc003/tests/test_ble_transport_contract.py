@@ -987,14 +987,14 @@ class NotificationProcessingTests(unittest.TestCase):
         finally:
             _run(session.close())
 
-    def test_malformed_control_payload_calls_on_error_not_raise(self):
+    def test_short_control_does_not_interrupt_negotiated_audio(self):
         env = FakeWinRTEnvironment()
-        errors = []
+        errors, frames = [], []
 
         async def scenario():
             winrt = env.build_winrt_modules()
             session = RC003BleSession(
-                on_pcm_frame=lambda samples: None,
+                on_pcm_frame=frames.append,
                 on_error=errors.append,
                 winrt=winrt,
                 loop=asyncio.get_event_loop(),
@@ -1007,10 +1007,23 @@ class NotificationProcessingTests(unittest.TestCase):
 
         session = _run(scenario())
         try:
-            # Empty control payload: handle_control() raises ATVVProtocolError.
-            env.control_characteristic.fire(b"")
-            self.assertTrue(_wait_until(lambda: len(errors) > 0))
-            self.assertIsInstance(errors[0], atvv_session.ATVVProtocolError)
+            with self.assertLogs("ovb_rc003.ble_transport_winrt", "WARNING") as log:
+                env.control_characteristic.fire(b"")
+                env.control_characteristic.fire(bytes((proto.OPCODE_CAPS,)))
+                self.assertTrue(_wait_until(lambda: len(errors) == 1))
+                self.assertIsInstance(errors[0], atvv_session.ATVVProtocolError)
+                env.control_characteristic.fire(_caps_payload(frame_size=2))
+                env.control_characteristic.fire(bytes((proto.OPCODE_AUDIO_START,)))
+                self.assertTrue(_wait_until(lambda: session.session.mic_open))
+                env.control_characteristic.fire(b"")
+                env.control_characteristic.fire(bytes((proto.OPCODE_CAPS,)))
+                env.audio_characteristic.fire(b"\x00\x00")
+                self.assertTrue(_wait_until(lambda: bool(frames) and len(log.records) == 3))
+            self.assertEqual(len(errors), 1)
+            self.assertTrue(session.session.mic_open)
+            env.control_characteristic.fire(_caps_payload(codec_bit=0x01))
+            self.assertTrue(_wait_until(lambda: len(errors) == 2))
+            self.assertIsInstance(errors[-1], atvv_session.UnsupportedSampleRateError)
         finally:
             _run(session.close())
 

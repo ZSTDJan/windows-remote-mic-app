@@ -95,6 +95,13 @@ class ChannelTests(unittest.TestCase):
         self.assertEqual(decoded["capture_extracted_length"], 11)
         self.assertLess(len(encoded), 2048)
         self.assertNotIn(b"feedface", encoded)
+        oversized_l2cap = parsed | dict(
+            l2cap_header_parsed=True, l2cap_declared_length=65535, l2cap_cid=4,
+            att_header_parsed=True, att_opcode=0x1B, att_attribute=0x2B, att_missing_length=65532,
+        )
+        decoded = parsed_receiver.decode(parsed_sender.encode("diagnostic", **oversized_l2cap))
+        self.assertEqual(decoded["l2cap_declared_length"], 65535)
+        self.assertEqual(decoded["att_missing_length"], 65532)
         for change in ({"raw": "secret"}, {"reason": "arbitrary text"}, {"stage": "path"},
                        {"length": 65536}, {"report_code": 256}, {"event_kind": True}, {"tail_nonzero": 1},
                        {"acl_issue": "raw_packet"}, {"acl_flags": 65536}, {"acl_handle": 4096},

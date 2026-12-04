@@ -29,6 +29,24 @@ assert combo.property("currentIndex") == -1, (combo.property("currentIndex"), co
 assert combo.property("displayText") == "请选择语音程序"
 assert not find(window, "voiceHotkeyRow").property("visible")
 assert not find(window, "voiceProgramAutoStartRow").property("visible")
+
+def assert_update_notice():
+    title = find(window, "voiceProgramSectionTitle")
+    notice = find(window, "voiceProgramUpdateNotice")
+    assert notice.property("visible") and not notice.property("truncated")
+    assert notice.property("text") == "建议关闭输入法自动更新，以免更新后，确认兼容后再手动更新。"
+    assert notice.property("font").underline()
+    assert notice.property("color") == notice.property("tokens").property("textSecondary")
+    title_bounds, notice_bounds = geometry(title), geometry(notice)
+    section_bounds = geometry(find(window, "voiceProgramSection"))
+    assert title_bounds["right"] < notice_bounds["x"], (title_bounds, notice_bounds)
+    assert notice_bounds["right"] <= section_bounds["right"] + 1, notice_bounds
+    title_baseline = title_bounds["y"] + title.property("baselineOffset")
+    notice_baseline = notice_bounds["y"] + notice.property("baselineOffset")
+    assert abs(title_baseline - notice_baseline) <= 1, (title_baseline, notice_baseline)
+
+assert find(window, "doubaoUpdateNotice") is None
+assert_update_notice()
 assert QMetaObject.invokeMethod(combo, "activated", Q_ARG(int, 4))
 assert controller.selectedVoiceProgramIndex == 0
 
@@ -38,12 +56,7 @@ def choose(index, provider):
     render(window, app)
     assert controller._voice_program_settings["provider"] == provider
     assert combo.property("currentIndex") == index
-    update_notice = find(window, "doubaoUpdateNotice")
-    assert update_notice.property("visible") == (provider == "doubao_ime")
-    if provider == "doubao_ime":
-        assert update_notice.property("height") > 0 and not update_notice.property("truncated")
-        bounds = geometry(update_notice)
-        assert bounds["right"] <= window.property("width") + 1, bounds
+    assert_update_notice()
 
 choose(0, "sogou")
 switch = find(window, "voiceProgramAutoStartSwitch")

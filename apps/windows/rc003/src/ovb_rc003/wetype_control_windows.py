@@ -522,7 +522,8 @@ def _activate_doubao_for_voice_start(
     _trace("input_profile_activation_started", provider="doubao",
            provider_name="Doubao", route="active_context_proxy")
     try:
-        expected = directed.current_target()
+        operation = getattr(_STA_REQUEST_LOCAL, "operation", None)
+        expected = getattr(operation, "expected_input_target", None) or directed.current_target()
         if _sta_cancelled():
             raise TimeoutError("Doubao input profile request was cancelled")
         with _InputProfileManager() as manager:
@@ -531,7 +532,6 @@ def _activate_doubao_for_voice_start(
                 target, cancelled=_sta_cancelled, trace=_trace, expected=expected)
         if _sta_cancelled():
             raise TimeoutError("Doubao input profile request was cancelled")
-        operation = getattr(_STA_REQUEST_LOCAL, "operation", None)
         if operation is not None:
             operation.input_target = input_target
         _trace("input_profile_activation_finished", provider="doubao",
@@ -564,6 +564,7 @@ class _StaOperation:
         self.selection_provider = ""
         self.deadline: Optional[float] = None
         self.input_target = None
+        self.expected_input_target = None
 
     def cancel(self) -> None:
         self.cancel_event.set()
@@ -630,11 +631,17 @@ def begin_input_profile_selection(provider: str, *, cancel_event=None) -> _StaOp
                                 selection_provider=provider)
 
 
+def begin_doubao_voice_activation(target) -> _StaOperation:
+    """Prepare Doubao for this gesture's input field, without sending a key."""
+    return _start_sta_operation(_activate_doubao_for_voice_start, expected_input_target=target)
+
+
 def _start_sta_operation(
     callback: Callable[[], _T],
     *,
     cancel_event: Optional[threading.Event] = None,
     selection_provider: str = "",
+    expected_input_target=None,
 ) -> _StaOperation:
     global _selection_operation
     with _STA_DISPATCH_LOCK:
@@ -650,6 +657,7 @@ def _start_sta_operation(
             _trace("input_profile_sta", phase="rejected", reason="operation_in_progress")
             raise OSError("an input profile STA operation is still in progress")
         operation = _StaOperation(cancel_event)
+        operation.expected_input_target = expected_input_target
         if selection_provider:
             operation.selection_provider = selection_provider
             operation.deadline = time.monotonic() + _STA_RESULT_TIMEOUT_SECONDS
@@ -1537,6 +1545,18 @@ class DoubaoVoiceControl(WeTypeVoiceControl):
             keys=list(session_keys),
         )
         self._logger.info("Doubao configured voice shortcut pressed")
+        return True
+
+    def release_prepared(self, prepared: PreparedDoubaoVoiceStart) -> bool:
+        """Release settled profile preparation without cancelling its caller."""
+        if not prepared.settled:
+            return False
+        with self._state_lock:
+            if self._starting_generation != prepared.generation:
+                return False
+            self._starting_generation = None
+            if self._pending_prepared is prepared:
+                self._pending_prepared = None
         return True
 
     def cancel_prepared(self, prepared: PreparedDoubaoVoiceStart) -> None:

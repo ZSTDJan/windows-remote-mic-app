@@ -14,6 +14,7 @@ import time
 
 from .chromecast_host_activity import read_wetype_capture
 from .chromecast_pipe_windows import inspect_peer, _bind
+from . import wetype_catalog
 
 # Exact build -> whether its reused summary-window class requires a title check.
 _VERIFIED = {
@@ -22,6 +23,10 @@ _VERIFIED = {
     "30c235d59ca403c0fdad6c1cae57001d450fc71c5bbcf2e48d59d4d0a82dbffe": True,  # 3.0.0.38
     "df84ba7a6fe51156360ff739a944b83e090baecfa38b368c65a5616bf75d7898": True,  # 3.0.2.36
     "50e9b3818ea2cfcacab558b1f39f4d22f9ce61f7b182b8cd1d56b3bedff93d96": True,  # 3.0.2.39
+    "9b3b39493eca671b5362cab8e77d763099049989908e568cd63b847d8bd5b2d8": True,  # 3.0.3.6
+    "6ea7ad4374eccf399c54545dda1a8b96715d6f2a72d137c8852e27c9df922a69": True,  # 3.0.3.8
+    "ca6a28ad11f1918f72e4eaf2e2b8224a3f55686a08bad6962c6206d31a51210a": True,  # 3.0.3.11
+    "99067a1f5b3ee6893b323b34e32b5fddf527e02ce0819a8e1ccefbfcff4fae94": True,  # 3.0.4.12
 }
 STOP_WINDOW_SECONDS = 1.0
 BIND_WINDOW_SECONDS = 1.0
@@ -58,9 +63,16 @@ def _api():
     return u, callback
 
 
+class _VoiceWindowTitlePending(OSError):
+    def __init__(self, hwnd):
+        super().__init__("voice window title pending")
+        self.hwnd = hwnd
+
+
 def _windows(pid, *, require_voice_title=False):
     u, callback = _api()
     found = []
+    pending = []
     class_unavailable = False
 
     @callback
@@ -78,7 +90,11 @@ def _windows(pid, *, require_voice_title=False):
             if name.value == _VOICE_WINDOW_CLASS:
                 if require_voice_title:
                     title = C.create_unicode_buffer(256)
+                    C.set_last_error(0)
                     length = u.GetWindowTextW(hwnd, title, len(title))
+                    if length == 0 and C.get_last_error() == 0:
+                        pending.append(int(hwnd))
+                        return True
                     if length <= 0 or length >= len(title) - 1:
                         class_unavailable = True
                         return False
@@ -89,6 +105,10 @@ def _windows(pid, *, require_voice_title=False):
 
     if not u.EnumWindows(visit, 0) or class_unavailable:
         raise OSError("window enumeration failed")
+    if pending:
+        if len(pending) == 1 and not found:
+            raise _VoiceWindowTitlePending(pending[0])
+        raise OSError("voice window ambiguous")
     return tuple(found)
 
 
@@ -101,7 +121,7 @@ def _stamp(path):
     return s.st_size, s.st_mtime_ns
 
 
-def bind(identity, *, expected_peer=None, expected_stamp=None):
+def bind(identity, *, expected_peer=None, expected_stamp=None, catalog=wetype_catalog.EMPTY):
     """Verify one target; a delayed window must retain the original owner."""
     if identity is None:
         return None, "capture_unbound"
@@ -117,13 +137,14 @@ def bind(identity, *, expected_peer=None, expected_stamp=None):
             return None, "process_changed"
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        if digest not in _VERIFIED or _stamp(path) != before:
+        if (digest in catalog.withdrawn or (digest not in _VERIFIED and digest not in catalog.active)
+                or _stamp(path) != before):
             return None, "version_unverified"
         # Check capture continuity even when the window is missing, so a gap
         # cannot be mistaken for a reason to keep retrying.
         if _active() != {identity}:
             return None, "capture_mismatch"
-        require_voice_title = _VERIFIED[digest]
+        require_voice_title = _VERIFIED.get(digest, True)
         windows = _windows(peer.pid, require_voice_title=require_voice_title)
         if not windows:
             return None, "voice_window_missing"
@@ -134,6 +155,13 @@ def bind(identity, *, expected_peer=None, expected_stamp=None):
         if inspect_peer(peer.pid) != peer:
             return None, "process_changed"
         return Target(identity, peer, windows[0], before, require_voice_title), "bound"
+    except _VoiceWindowTitlePending as pending:
+        try:
+            if inspect_peer(peer.pid) == peer and _active() == {identity}:
+                return Target(identity, peer, pending.hwnd, before, True), "voice_window_title_pending"
+        except Exception:
+            pass
+        return None, "capture_mismatch"
     except Exception:
         return None, "unavailable"
 
@@ -141,11 +169,13 @@ def bind(identity, *, expected_peer=None, expected_stamp=None):
 class TargetBinding:
     """Non-blocking window discovery for one uninterrupted capture only."""
 
-    def __init__(self):
+    def __init__(self, catalog=wetype_catalog.EMPTY):
+        self.catalog = catalog
         self.target = None
         self.identity = None
         self.peer = None
         self.image_stamp = None
+        self.pending_window = None
         self.deadline = None
         self.next_poll = 0.0
         self.done = False
@@ -172,10 +202,15 @@ class TargetBinding:
         if now < self.next_poll:
             return None
         self.next_poll = now + BIND_POLL_SECONDS
-        self.target, outcome = bind(
-            identity, expected_peer=self.peer, expected_stamp=self.image_stamp)
-        # Ambiguity, unknown identity/version and read failures are terminal.
-        # Only a not-yet-visible window permits another bounded read.
+        candidate, outcome = bind(
+            identity, expected_peer=self.peer, expected_stamp=self.image_stamp, catalog=self.catalog)
+        if self.pending_window is not None and (candidate is None or candidate.hwnd != self.pending_window):
+            self.done = True
+            return "window_changed"
+        if outcome == "voice_window_title_pending":
+            self.pending_window = candidate.hwnd
+            return outcome
+        self.target = candidate
         self.done = outcome != "voice_window_missing"
         return outcome
 

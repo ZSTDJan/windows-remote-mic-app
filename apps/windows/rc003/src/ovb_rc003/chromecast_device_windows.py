@@ -13,7 +13,8 @@ from . import raw_input_windows, remote_selection
 from .chromecast_pipe_windows import PipeError
 from .receiver_startup_errors import DeviceOpenLog
 from .chromecast_cleanup import PendingCleanup, finish_cleanup
-from .chromecast_voice import GET_CAPABILITIES
+from .atvv_protocol import GET_CAPABILITIES_V10
+from .chromecast_voice import GET_CAPABILITIES, valid_physical_stream_id
 
 # Observed model/revision contract, NOT a default for arbitrary Chromecast
 # firmware. Both PnP identity and the live nonce proof must succeed each run.
@@ -94,6 +95,9 @@ def input_handle(entity, *, enumerate_paths=None, resolve=None):
 class SelectedDevice:
     def __init__(self, entity):
         self.entity = entity
+        self.google_tv_input = False
+        self.classic_input_model = None
+        self.voice_codec = 2
         self.changed = threading.Event()
         self.enumerated = threading.Event()
         self.ids = set()
@@ -102,6 +106,7 @@ class SelectedDevice:
         self.tokens = []
         self.voice_service = self.voice_tx = None
         self.voice_session = None
+        self._voice_session_for_input = False
         self._voice_services = []
         self._voice_cleanup_failed = False
         self._voice_cleanup_pending = None
@@ -228,6 +233,50 @@ class SelectedDevice:
         finally:
             self.input_pending = False
 
+    async def _resolve_google_tv_input(self):
+        from . import google_tv_remote
+        # Match the existing startup ownership: the worker keeps servicing
+        # stop/selection/parent checks and owns the 20-second deadline. A paired
+        # sleeping device may expose its collections only after waking.
+        try:
+            while True:
+                if self.changed.is_set():
+                    raise PipeError("radio_ambiguous")
+                try:
+                    return google_tv_remote.selected_paths(self.entity)
+                except (OSError, ValueError) as error:
+                    if not (isinstance(error, ValueError)
+                            and str(error) == "google_tv_input_unavailable"):
+                        raise PipeError("input_identity_unconfirmed") from error
+                    self.input_pending = True
+                    await asyncio.sleep(.25)
+        finally:
+            self.input_pending = False
+
+    async def _resolve_classic_input_model(self, info):
+        from .chromecast_classic_input import paired_input_model
+
+        try:
+            return await paired_input_model(info)
+        except PipeError as error:
+            if str(error) != "input_interface_unavailable":
+                raise
+        # Fresh pairing can appear before Windows exposes this device's HID node.
+        self._voice_session_for_input = True
+        await self._start_voice_session()
+        try:
+            async with asyncio.timeout(8):
+                while not self.changed.is_set():
+                    try:
+                        return await paired_input_model(info)
+                    except PipeError as error:
+                        if str(error) != "input_interface_unavailable":
+                            raise
+                    await asyncio.sleep(.25)
+        except TimeoutError:
+            raise PipeError("input_interface_unavailable") from None
+        raise PipeError("radio_ambiguous")
+
     async def open(self, *, require_input=True):
         journal = DeviceOpenLog(self.open_observer)
         with journal.operation("open", summary=True):
@@ -273,15 +322,32 @@ class SelectedDevice:
                     except remote_selection.SelectionError:
                         continue
                 facts["selected_count"] = len(selected)
+            if self.changed.is_set():
+                raise PipeError("radio_ambiguous")
+            if len(selected) > 1:
+                with journal.operation("paired_endpoint_select", selected_count=len(selected)):
+                    selected = [await _paired_endpoint_on_radio(selected, radio_id, BluetoothAdapter.from_id_async)]
                 if self.changed.is_set():
                     raise PipeError("radio_ambiguous")
-                if len(selected) > 1:
-                    selected = [await _paired_endpoint_on_radio(selected, radio_id, BluetoothAdapter.from_id_async)]
-                    if self.changed.is_set():
-                        raise PipeError("radio_ambiguous")
-            if len(selected) != 1 or journal.call("selected_name_read", lambda: selected[0].name).strip().casefold() != "chromecast remote":
+            if len(selected) != 1:
+                raise PipeError("source_unconfirmed")
+            from . import google_tv_remote
+            name = journal.call("selected_name_read", lambda: selected[0].name).strip().casefold()
+            google_tv = name == google_tv_remote.BLUETOOTH_NAME.casefold()
+            wait_for_input = False
+            if google_tv:
+                try:
+                    google_tv_remote.selected_paths(self.entity)
+                except (OSError, ValueError) as error:
+                    if not (isinstance(error, ValueError)
+                            and str(error) == "google_tv_input_unavailable"):
+                        raise PipeError("input_identity_unconfirmed") from error
+                    wait_for_input = True
+            elif name != "chromecast remote":
                 raise PipeError("source_unconfirmed")
             if require_input:
+                if google_tv:
+                    raise PipeError("unsupported_layout")  # No guessed raw ATT handle for this model.
                 with journal.operation("input_resolve"):
                     self.attribute = await self._resolve_input()
             with journal.operation("ble_from_id"):
@@ -289,8 +355,51 @@ class SelectedDevice:
             with journal.operation("ble_validate", returned_none=int(self.device is None)):
                 if self.device is None or journal.call("ble_id_read", lambda: self.device.device_id) != journal.call("paired_id_read", lambda: selected[0].id):
                     raise PipeError("source_unconfirmed")
+            if wait_for_input:
+                # A missing HID collection cannot be the prerequisite for requesting
+                # its Bluetooth connection. This only maintains the already selected
+                # paired container: no subscriptions/commands/input until the exact
+                # verified collections appear. The worker owns timeout/cancellation.
+                self._voice_session_for_input = True
+                await self._start_voice_session()
+                await self._resolve_google_tv_input()
             if self.changed.is_set():
                 raise PipeError("radio_ambiguous")
+            if google_tv:
+                self.google_tv_input = True
+                self.voice_codec = 1
+            elif not require_input:
+                with journal.operation("input_resolve"):
+                    self.classic_input_model = await self._resolve_classic_input_model(selected[0])
+
+    async def reopen_classic_connection(self):
+        from winrt.windows.devices.bluetooth import BluetoothLEDevice
+        if (self.classic_input_model is None or self.changed.is_set() or self._voice_open
+                or self._voice_services or self._voice_tokens or self.cleanup_pending):
+            raise PipeError("source_unconfirmed")
+        endpoint = self.device.device_id
+        async def release():
+            # WinRT Close and MaintainConnection setters are synchronous. An
+            # offline peer may keep them blocked beyond the control heartbeat.
+            session = self.voice_session
+            if session is not None:
+                await asyncio.to_thread(setattr, session, "maintain_connection", False)
+                await asyncio.to_thread(session.close)
+                self.voice_session = None
+                self._voice_session_for_input = False
+            await asyncio.to_thread(self.device.close)
+            self.device = None
+        closing = asyncio.create_task(release())
+        try:
+            await asyncio.shield(closing)
+        except asyncio.CancelledError:
+            await closing  # never release a second time while the close is pending
+            raise
+        self.device = await BluetoothLEDevice.from_id_async(endpoint)
+        if self.device is None or self.device.device_id != endpoint or self.changed.is_set():
+            raise PipeError("source_unconfirmed")
+        self._voice_session_for_input = True
+        await self._start_voice_session()
 
     async def probe(self, marker):
         from winrt.windows.devices.bluetooth import BluetoothCacheMode
@@ -310,6 +419,8 @@ class SelectedDevice:
     def _voice_link(self, step, *, outcome="success", started=None, error=None):
         # Read-only status snapshots. Never request permissions or log device IDs.
         def read(call, maximum):
+            if step == "closed":
+                return -1  # Owners are released or quarantined during shutdown.
             try:
                 value = int(call())
                 return value if 0 <= value <= maximum else -1
@@ -320,7 +431,7 @@ class SelectedDevice:
             duration_ms=0 if started is None else max(0, min(2147483647,
                 round((time.monotonic() - started) * 1000))),
             hresult=(code & 0xffffffff) if type(code) is int else -1,
-            connected=self._connection_status(),
+            connected=read(self._connection_status, 1),
             device_access=read(lambda: self.device.device_access_information.current_status, 3),
             service_access=read(lambda: self.voice_service.device_access_information.current_status, 3),
             sharing=read(lambda: self.voice_service.sharing_mode, 1),
@@ -440,16 +551,20 @@ class SelectedDevice:
                     pass  # Cached diagnostic cleanup must not mask the live error.
 
     async def open_voice(self, *, direct=False, source_ready=None):
-        from .chromecast_voice import VOICE_OPEN_MAX_ATTEMPTS
-        self._cleanup_attempt = min(VOICE_OPEN_MAX_ATTEMPTS, self._cleanup_attempt + 1)
-        self.voice_queries = []
+        self._cleanup_attempt += 1
+        input_session = (direct and self._voice_session_for_input
+                         and self.voice_session is not None)
+        if not input_session:
+            self.voice_queries = []
         self.voice_retryable = False
         self.voice_evidence = dict(step="service", status=-1, tx=-1, audio=-1, control=-1,
             tx_handle=-1, audio_handle=-1, control_handle=-1, service_count=-1, characteristic_count=-1, mtu=-1)
         try:
-            if self._voice_cleanup_failed or self.voice_session is not None or self._voice_services:
+            if (self._voice_cleanup_failed or (self.voice_session is not None and not input_session)
+                    or self._voice_services):
                 raise PipeError("cleanup_failed")
-            if direct:
+            self._voice_session_for_input = False
+            if direct and not input_session:
                 await self._start_voice_session()
             if source_ready is not None:
                 # MaintainConnection can start the Windows connection on its own.
@@ -536,20 +651,25 @@ class SelectedDevice:
             from winrt.windows.devices.bluetooth.genericattributeprofile import (
                 GattClientCharacteristicConfigurationDescriptorValue as CccdValue,
             )
+            # A callback already executing during unsubscribe can finish after reopen.
+            # Each subscription generation writes only to its own queue.
+            self._voice_events = queue.Queue(maxsize=512)
+            self._voice_overflow = threading.Event()
             self._voice_open = True
             for characteristic, attribute, kind in ((audio, handles[1], "audio"), (control, handles[2], "control")):
                 self.voice_evidence["step"] = kind + "_subscription"
                 self.voice_evidence["status"] = -1
-                def notify(_sender, args, attribute=attribute):
-                    if not self._voice_open:
+                def notify(_sender, args, attribute=attribute, events=self._voice_events,
+                           overflow=self._voice_overflow):
+                    if not self._voice_open or events is not self._voice_events:
                         return
                     try:
                         value = bytes(args.characteristic_value)
                         if len(value) > 512:
                             raise ValueError("oversized voice notification")
-                        self._voice_events.put_nowait((attribute, value, time.monotonic()))
+                        events.put_nowait((attribute, value, time.monotonic()))
                     except Exception:
-                        self._voice_overflow.set()
+                        overflow.set()
 
                 token = characteristic.add_value_changed(notify)
                 self._voice_tokens.append((characteristic, token))
@@ -581,7 +701,20 @@ class SelectedDevice:
                 break
         return events
 
-    async def close_voice(self):
+    def _can_retire_disconnected_voice(self):
+        # On either verified transport, both native owners must independently
+        # report a closed connection. Unknown/stale-active state uses normal
+        # remote unsubscribe. This does not prove a microphone has stopped;
+        # that separate proof is required from the recording owner below.
+        supported = (self.google_tv_input and self.voice_codec == 1) or self.classic_input_model is not None
+        if not supported or self._voice_cleanup_failed:
+            return False
+        try:
+            return self._connection_status() == 0 and int(self.voice_session.session_status) == 0
+        except Exception:
+            return False
+
+    async def close_voice(self, *, disconnected_idle=False):
         if self.cleanup_pending:
             raise PipeError("cleanup_failed")
         self._cleanup_begin()
@@ -596,7 +729,16 @@ class SelectedDevice:
             except Exception:
                 failed = True
         try:
-            if subscribed:
+            if subscribed and disconnected_idle is True and self._can_retire_disconnected_voice():
+                # The link is gone and the caller has confirmed no active or
+                # possible microphone stream. Remove callbacks and close local
+                # services/session instead of waiting for an absent peer to
+                # acknowledge CCCD writes. This is NOT a successful remote
+                # unsubscribe; the fresh receiver must discover/subscribe again.
+                for characteristic in subscribed:
+                    self._cleanup_emit("subscription_retire", "done",
+                                       handle=self._cleanup_handle(characteristic))
+            elif subscribed:
                 with self._cleanup_operation("subscription_api"):
                     from winrt.windows.devices.bluetooth.genericattributeprofile import (
                         GattClientCharacteristicConfigurationDescriptorValue as CccdValue,
@@ -639,6 +781,13 @@ class SelectedDevice:
         # cancellation/result must not turn it into a reusable native session.
         return self._voice_cleanup_pending is not None
 
+    def can_retry_voice_reopen(self, error):
+        """Retry a transient link failure only after its native owners were released."""
+        return (not self.cleanup_pending and not self._voice_cleanup_failed
+                and self.voice_session is None and not self._voice_services
+                and (self.voice_retryable or isinstance(error, (ConnectionError, TimeoutError))
+                     or self.voice_evidence.get("status") == 1))  # GattCommunicationStatus.Unreachable
+
     def _release_voice_resources(self):
         if self.cleanup_pending:
             return False
@@ -672,6 +821,8 @@ class SelectedDevice:
                 ok = False
             else:
                 self.voice_session = None
+        if self.voice_session is None:
+            self._voice_session_for_input = False
         while not self._voice_events.empty():
             try:
                 self._voice_events.get_nowait()
@@ -686,9 +837,10 @@ class SelectedDevice:
         if (self.changed.is_set() or self.voice_tx is None
                 or self.device.connection_status != BluetoothConnectionStatus.CONNECTED
                 or not isinstance(command, bytes)
-                or not (command == GET_CAPABILITIES or (len(command) == 2
-                    and command[0] in (12, 13, 14) and command[1] <= 128
-                    and (command[0] != 12 or command[1] == 0)))):
+                or not (command == (GET_CAPABILITIES_V10 if self.voice_codec == 1 else GET_CAPABILITIES) or (len(command) == 2
+                    and command[0] in (12, 13, 14)
+                    and (command[1] == 0 or (command[0] != 12
+                         and valid_physical_stream_id(command[1], codec=self.voice_codec)))))):
             raise PipeError("invalid_voice_command")
         writer = DataWriter()
         try:

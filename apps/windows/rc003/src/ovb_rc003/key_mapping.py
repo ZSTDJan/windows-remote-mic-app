@@ -41,6 +41,7 @@ class ActionKind(str, Enum):
     KEY_COMBO = "key_combo"
     QUICKER_URI = "quicker_uri"
     TEXT = "text"
+    TYPE_TEXT = "type_text"
     OPEN_PROGRAM = "open_program"
     ESCAPE = "escape"
     RETURN = "return"
@@ -87,6 +88,9 @@ class ActionKind(str, Enum):
     OPEN_CHROME = "open_chrome"
     OPEN_EDGE = "open_edge"
     OPEN_ZED = "open_zed"
+
+
+TEXT_INPUT_MODES = {ActionKind.TEXT: "paste", ActionKind.TYPE_TEXT: "typing"}
 
 
 MOUSE_HOLD_BUTTONS = {
@@ -241,8 +245,8 @@ MAX_QUICKER_URI_LENGTH = 2048
 MAX_TEXT_LENGTH = 10000
 
 
-def validate_preset_text(text: str) -> str:
-    """Validate literal clipboard content without trimming or parsing commands."""
+def validate_preset_text(text: str, *, typing: bool = False) -> str:
+    """Validate literal preset text for the chosen input mode."""
     if not isinstance(text, str) or not text:
         raise ValueError("请填写预设文字。")
     if len(text) > MAX_TEXT_LENGTH:
@@ -253,6 +257,11 @@ def validate_preset_text(text: str) -> str:
         text.encode("utf-16-le")
     except UnicodeEncodeError as exc:
         raise ValueError("预设文字包含无效字符。") from exc
+    if typing and any(
+        ord(char) < 32 or 0x7F <= ord(char) <= 0x9F or char in "\u2028\u2029"
+        for char in text
+    ):
+        raise ValueError("模拟键入只支持单行文字。换行或制表符请选择剪贴板粘贴。")
     return text
 
 
@@ -366,8 +375,8 @@ class ButtonAction:
         data = {"kind": self.kind.value, "keys": list(self.keys)}
         if self.kind == ActionKind.QUICKER_URI:
             data["uri"] = normalize_quicker_uri(self.uri)
-        if self.kind == ActionKind.TEXT:
-            data["text"] = validate_preset_text(self.text)
+        if self.kind in TEXT_INPUT_MODES:
+            data["text"] = validate_preset_text(self.text, typing=self.kind == ActionKind.TYPE_TEXT)
         if self.kind == ActionKind.OPEN_PROGRAM:
             data["program_path"] = normalize_program_path(self.program_path)
         return data
@@ -398,8 +407,8 @@ class ButtonAction:
         text = data.get("text", "")
         if not isinstance(text, str):
             raise ValueError("button action text must be a string")
-        if kind == ActionKind.TEXT:
-            text = validate_preset_text(text)
+        if kind in TEXT_INPUT_MODES:
+            text = validate_preset_text(text, typing=kind == ActionKind.TYPE_TEXT)
         elif text:
             raise ValueError("non-text action must not contain text")
         program_path = data.get("program_path", "")

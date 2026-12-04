@@ -50,13 +50,16 @@ available; only starting the listener does, with a clear error.
 from __future__ import annotations
 
 import ctypes
+import struct
 import sys
 import threading
 import time
 import uuid
+import weakref
 from ctypes import wintypes
 from dataclasses import dataclass, replace
-from typing import Callable, FrozenSet, List, Mapping, Optional, Tuple
+from pathlib import Path
+from typing import Callable, FrozenSet, List, Mapping, Optional, Sequence, Tuple
 
 from . import hid_identity, key_mapping
 
@@ -72,6 +75,15 @@ class RAWINPUTDEVICELIST(ctypes.Structure):
     _fields_ = [
         ("hDevice", wintypes.HANDLE),
         ("dwType", wintypes.DWORD),
+    ]
+
+
+class RAWINPUTDEVICE(ctypes.Structure):
+    _fields_ = [
+        ("usUsagePage", wintypes.USHORT),
+        ("usUsage", wintypes.USHORT),
+        ("dwFlags", wintypes.DWORD),
+        ("hwndTarget", wintypes.HWND),
     ]
 
 
@@ -118,6 +130,8 @@ _WM_DESTROY = 0x0002
 _WM_CLOSE = 0x0010
 _WM_INPUT_DEVICE_CHANGE = 0x00FE
 _WM_INPUT = 0x00FF
+_WM_REFRESH_BUTTON_OBSERVATION = 0x8001
+_WM_BUTTON_OBSERVATION_COMMAND = 0x8002
 _WM_KEYDOWN = 0x0100
 _WM_KEYUP = 0x0101
 _WM_SYSKEYDOWN = 0x0104
@@ -125,9 +139,41 @@ _WM_SYSKEYUP = 0x0105
 _HWND_MESSAGE = -3
 _RIDEV_INPUTSINK = 0x00000100
 _RIDEV_DEVNOTIFY = 0x00002000
+_RIDEV_REMOVE = 0x00000001
 _GIDC_REMOVAL = 2
 _DEFAULT_START_TIMEOUT_SECONDS = 5.0
 _STOP_JOIN_TIMEOUT_SECONDS = 2.0
+_OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS = 0.5
+_observation_listeners = weakref.WeakSet()
+_observation_listeners_lock = threading.Lock()
+
+
+def snapshot_button_observations(directory):
+    """Flush only live observations belonging to the log directory being exported."""
+    directory = directory.resolve()
+    with _observation_listeners_lock:
+        listeners = tuple(_observation_listeners)
+    selected = []
+    for listener in listeners:
+        observer = listener._button_observer
+        handlers = getattr(getattr(observer, "logger", None), "handlers", ())
+        if not isinstance(handlers, (list, tuple)):
+            continue
+        if any(isinstance(name := getattr(handler, "baseFilename", None), (str, Path))
+               and Path(name).parent.resolve() == directory for handler in handlers):
+            selected.append(listener)
+    captured = sum(listener.report_button_observation("export", wait=True) for listener in selected)
+    return dict(state="inactive" if not selected else "captured" if captured == len(selected) else "incomplete",
+                listeners=len(selected), captured=captured)
+
+
+def _register_raw_input(user32, rows):
+    devices = (RAWINPUTDEVICE * len(rows))(*(RAWINPUTDEVICE(*row) for row in rows))
+    user32.RegisterRawInputDevices.argtypes = (
+        ctypes.POINTER(RAWINPUTDEVICE), wintypes.UINT, wintypes.UINT,
+    )
+    user32.RegisterRawInputDevices.restype = wintypes.BOOL
+    return bool(user32.RegisterRawInputDevices(devices, len(devices), ctypes.sizeof(RAWINPUTDEVICE)))
 
 
 class RawInputUnavailableError(Exception):
@@ -143,7 +189,8 @@ def _require_windows() -> None:
         )
 
 
-def enumerate_matching_device_paths(*, matches=None, diagnostic: dict | None = None) -> List[str]:
+def enumerate_matching_device_paths(*, matches=None, diagnostic: dict | None = None,
+                                    on_collection=None) -> List[str]:
     """Return every currently attached Raw-Input-visible device path whose
     matches the supplied predicate; the default remains RC003 VID/PID matching.
 
@@ -215,6 +262,17 @@ def enumerate_matching_device_paths(*, matches=None, diagnostic: dict | None = N
             _record_enumeration_error(diagnostic, **name_details)
         if path and matches(path):
             paths.append(path)
+            if on_collection is not None:
+                kind = device_list[index].dwType
+                usage = (1, 6) if kind == 1 else None
+                if kind == 2:
+                    # RID_DEVICE_INFO: cbSize, dwType, then the HID union.
+                    info = ctypes.create_string_buffer(32)
+                    struct.pack_into("<I", info, 0, len(info))
+                    size = wintypes.UINT(len(info))
+                    if user32.GetRawInputDeviceInfoW(device_handle, 0x2000000B, info, ctypes.byref(size)) != 0xFFFFFFFF:
+                        usage = struct.unpack_from("<HH", info, 20)
+                on_collection(path, usage)
     if diagnostic is not None:
         diagnostic.update(reason="partial_name_read" if diagnostic["name_failures"] else "enumerated",
                           matching_paths=len(paths))
@@ -291,12 +349,12 @@ _PHYSICAL_KEY_TRACKER_ACTIVE = False
 _PHYSICAL_KEY_TRACKER_HEALTHY = False
 # A low-level hook may delay the Windows async state by up to one second.
 # Reconcile only an older hold; ordinary key transitions remain protected.
-_STALE_LWIN_OWNER_GRACE_SECONDS = 2.0
-_VK_LWIN = 0x5B
+_STALE_KEY_OWNER_GRACE_SECONDS = 2.0
 
 
 @dataclass(frozen=True)
-class StaleLWinOwnerSnapshot:
+class StaleKeyOwnerSnapshot:
+    vk_code: int
     device_handle: int
     tracker_epoch: int
     key_revision: int
@@ -442,60 +500,60 @@ def remove_physical_keyboard_device(device_handle: int) -> None:
                 _PHYSICAL_KEY_OWNER_HISTORY.pop(vk_code, None)
 
 
-def snapshot_stale_lwin_owner() -> Optional[StaleLWinOwnerSnapshot]:
-    """Find one old Raw owner; the caller must verify independent key state."""
+def snapshot_stale_key_owners(vk_codes: Sequence[int]) -> tuple[StaleKeyOwnerSnapshot, ...]:
+    """Find old, unambiguous Raw owners for independent key-state checks."""
 
+    variants = dict.fromkeys(
+        variant
+        for vk in vk_codes
+        for variant in _GENERIC_KEY_VARIANTS.get(vk, (vk,))
+    )
     with _PHYSICAL_KEY_STATE_LOCK:
         if not (_PHYSICAL_KEY_TRACKER_ACTIVE and _PHYSICAL_KEY_TRACKER_HEALTHY):
-            return None
-        owners = tuple(
-            handle
-            for handle, keys in _PHYSICAL_KEYS_BY_DEVICE.items()
-            if _VK_LWIN in keys
-        )
-        if len(owners) != 1 or _PHYSICAL_KEY_OWNER_HISTORY.get(_VK_LWIN) != {
-            owners[0]
-        }:
-            return None
-        age = time.monotonic() - _PHYSICAL_KEY_LAST_EDGE_AT.get(_VK_LWIN, 0.0)
-        if age <= _STALE_LWIN_OWNER_GRACE_SECONDS:
-            return None
-        return StaleLWinOwnerSnapshot(
-            device_handle=owners[0],
-            tracker_epoch=_PHYSICAL_KEY_TRACKER_EPOCH,
-            key_revision=_PHYSICAL_KEY_REVISIONS.get(_VK_LWIN, 0),
-            age_ms=max(0, int(age * 1000)),
-        )
+            return ()
+        now = time.monotonic()
+        snapshots = []
+        for vk in variants:
+            history = _PHYSICAL_KEY_OWNER_HISTORY.get(vk)
+            if not history or len(history) != 1:
+                continue
+            handle = next(iter(history))
+            if vk not in _PHYSICAL_KEYS_BY_DEVICE.get(handle, ()):
+                continue
+            age = now - _PHYSICAL_KEY_LAST_EDGE_AT.get(vk, now)
+            if age <= _STALE_KEY_OWNER_GRACE_SECONDS:
+                continue
+            snapshots.append(StaleKeyOwnerSnapshot(
+                vk_code=vk,
+                device_handle=handle,
+                tracker_epoch=_PHYSICAL_KEY_TRACKER_EPOCH,
+                key_revision=_PHYSICAL_KEY_REVISIONS.get(vk, 0),
+                age_ms=int(age * 1000),
+            ))
+        return tuple(snapshots)
 
 
-def clear_stale_lwin_owner_if_unchanged(snapshot: StaleLWinOwnerSnapshot) -> bool:
-    """Drop only the verified Raw LWin owner after an external UP observation."""
+def clear_stale_key_owner_if_unchanged(snapshot: StaleKeyOwnerSnapshot) -> bool:
+    """Drop only the verified Raw owner after an external UP observation."""
 
+    vk = snapshot.vk_code
     with _PHYSICAL_KEY_STATE_LOCK:
         if not (
             _PHYSICAL_KEY_TRACKER_ACTIVE
             and _PHYSICAL_KEY_TRACKER_HEALTHY
             and _PHYSICAL_KEY_TRACKER_EPOCH == snapshot.tracker_epoch
-            and _PHYSICAL_KEY_REVISIONS.get(_VK_LWIN, 0) == snapshot.key_revision
-            and _PHYSICAL_KEY_OWNER_HISTORY.get(_VK_LWIN)
-            == {snapshot.device_handle}
-            and tuple(
-                handle
-                for handle, keys in _PHYSICAL_KEYS_BY_DEVICE.items()
-                if _VK_LWIN in keys
-            )
-            == (snapshot.device_handle,)
-            and time.monotonic() - _PHYSICAL_KEY_LAST_EDGE_AT.get(_VK_LWIN, 0.0)
-            > _STALE_LWIN_OWNER_GRACE_SECONDS
+            and _PHYSICAL_KEY_REVISIONS.get(vk, 0) == snapshot.key_revision
+            and _PHYSICAL_KEY_OWNER_HISTORY.get(vk) == {snapshot.device_handle}
+            and vk in _PHYSICAL_KEYS_BY_DEVICE.get(snapshot.device_handle, ())
         ):
             return False
         keys = _PHYSICAL_KEYS_BY_DEVICE[snapshot.device_handle]
-        keys.remove(_VK_LWIN)
+        keys.remove(vk)
         if not keys:
             _PHYSICAL_KEYS_BY_DEVICE.pop(snapshot.device_handle)
-        _PHYSICAL_KEY_OWNER_HISTORY.pop(_VK_LWIN, None)
-        _PHYSICAL_KEY_REVISIONS[_VK_LWIN] = snapshot.key_revision + 1
-        _PHYSICAL_KEY_LAST_EDGE_AT[_VK_LWIN] = time.monotonic()
+        _PHYSICAL_KEY_OWNER_HISTORY.pop(vk, None)
+        _PHYSICAL_KEY_REVISIONS[vk] = snapshot.key_revision + 1
+        _PHYSICAL_KEY_LAST_EDGE_AT[vk] = time.monotonic()
         return True
 
 
@@ -695,6 +753,97 @@ class RawInputButtonListener:
         self._normalized_device_path: Optional[str] = None
         self._class_name: Optional[str] = None
         self._raw_input_header_healthy = True
+        self._button_observer = None
+        self._observed_usages = set()
+        self._observation_commands = {}
+        self._observation_command_lock = threading.Lock()
+        self._observation_command_serial = 0
+        self._message_time = None
+        self._observation_boundary_time = None
+
+    def set_button_observer(self, observer) -> None:
+        self._button_observer = observer
+        with _observation_listeners_lock:
+            if observer is None:
+                _observation_listeners.discard(self)
+            else:
+                _observation_listeners.add(self)
+
+    def start_button_observation(self, run) -> None:
+        self._queue_button_observation("start", run=run)
+
+    def report_button_observation(self, stage, run=None, *, end_connection=False, wait=False) -> bool:
+        return self._queue_button_observation("snapshot", stage=stage, run=run,
+                                              end_connection=end_connection, wait=wait)
+
+    def _apply_button_observation(self, kind, options):
+        observer = self._button_observer
+        if observer is not None:
+            if kind == "start":
+                if options["run"] != observer.receiver_run:
+                    self._observation_boundary_time = self._message_time
+                observer.start_connection(options["run"])
+            else:
+                observer.snapshot(**options)
+
+    def _queue_button_observation(self, kind, *, wait=False, **options):
+        if self._button_observer is None:
+            return True
+        if self._thread is None or threading.current_thread() is self._thread or not self.is_running:
+            self._apply_button_observation(kind, options)
+            return True
+        done = threading.Event()
+        with self._observation_command_lock:
+            self._observation_command_serial += 1
+            token = self._observation_command_serial
+            self._observation_commands[token] = (kind, options, done)
+            posted = self._hwnd is not None and self._post_window_message(_WM_BUTTON_OBSERVATION_COMMAND, token)
+            if not posted:
+                self._observation_commands.clear()
+        if not posted:
+            # A failed boundary must not leave the old connection feeding a new receiver.
+            if kind == "start" or options.get("end_connection"):
+                self._button_observer.start_connection(None)
+            self._button_observer.snapshot("observation_command_post_failed")
+            return False
+        return done.wait(_OBSERVATION_SNAPSHOT_TIMEOUT_SECONDS) if wait else True
+
+    def refresh_button_observation(self) -> None:
+        # An unregistered usage cannot generate a Raw Input arrival message.
+        # Recheck also when the receiver confirms a connection.
+        if (self._button_observer is not None and self._hwnd is not None
+                and not self._stop_event.is_set()
+                and not self._post_window_message(_WM_REFRESH_BUTTON_OBSERVATION)):
+            self.report_button_observation("observation_refresh_post_failed")
+
+    def _sync_button_observation(self, stage, user32) -> None:
+        observer = self._button_observer
+        if observer is None:
+            return
+        base_usages = set(self._base_usages())
+        collections, enumeration = observer.discover()
+        registration = "not_updated"
+        if collections is not None:
+            desired = {usage for usage in collections if usage is not None} - base_usages
+            if enumeration != "enumerated" or None in collections:
+                # A failed lookup cannot prove that an existing usage disappeared.
+                desired.update(self._observed_usages)
+            registration = "unchanged"
+            if desired != self._observed_usages:
+                rows = [(page, usage, _RIDEV_INPUTSINK | _RIDEV_DEVNOTIFY, self._hwnd)
+                        for page, usage in sorted(desired)]
+                rows.extend((page, usage, _RIDEV_REMOVE, None)
+                            for page, usage in sorted(self._observed_usages - desired))
+                if _register_raw_input(user32, rows):
+                    self._observed_usages = desired
+                    registration = "updated"
+                else:
+                    registration = "batch_failed"
+        observer.registered(stage, collections, enumeration, base_usages | self._observed_usages,
+                            registration=registration)
+
+    def _base_usages(self):
+        return RAW_INPUT_USAGE_PAGES if self._device_path is not None else RAW_INPUT_USAGE_PAGES[:1]
 
     def set_physical_bindings(
         self, physical_bindings: Optional[Mapping[str, str]]
@@ -840,34 +989,13 @@ class RawInputButtonListener:
         return True
 
     def _post_close_message(self) -> bool:
-        """Posts ``WM_CLOSE`` to ``self._hwnd`` via a fully-prototyped
-        ``PostMessageW`` call, shared by every stop()/failed-start path
-        (XRBM-019 P1 #1 - see XRBM-018's independent review round 2
-        finding #1: this was the one remaining Win32 window-handle call
-        with no explicit ctypes prototype anywhere in this module).
-        Microsoft declares ``PostMessageW(HWND, UINT, WPARAM, LPARAM) ->
-        BOOL``; without an explicit prototype, ctypes' documented contract
-        passes a bare Python integer as the platform default C ``int`` -
-        32-bit even on x64 Windows - which can truncate/mask a real
-        pointer-sized ``HWND`` before ``WM_CLOSE`` ever reaches the
-        listener window, silently defeating the ``WM_CLOSE`` ->
-        ``DestroyWindow`` -> ``WM_DESTROY`` -> ``PostQuitMessage`` chain
-        the message loop depends on to exit.
+        return self._post_window_message(_WM_CLOSE)
 
-        Returns whether the post actually succeeded - a real Win32 ``BOOL``
-        result, not just "no Python exception was raised". Returns ``True``
-        (trivially, nothing to fail) if there is no window to post to.
-        Callers must treat a ``False`` return as a genuine stop failure:
-        a message that never reached the window can never trigger the
-        chain above, so the listener thread has no path left to exit on
-        its own.
-        """
-
-        if self._hwnd is None:
+    def _post_window_message(self, message, wparam=0) -> bool:
+        """Post to the owner thread while preserving the full x64 window handle."""
+        hwnd = self._hwnd
+        if hwnd is None:
             return True
-        import ctypes
-        from ctypes import wintypes
-
         user32 = ctypes.windll.user32  # type: ignore[attr-defined]
         user32.PostMessageW.argtypes = (
             wintypes.HWND,
@@ -877,7 +1005,7 @@ class RawInputButtonListener:
         )
         user32.PostMessageW.restype = wintypes.BOOL
         try:
-            posted = user32.PostMessageW(self._hwnd, _WM_CLOSE, 0, 0)
+            posted = user32.PostMessageW(hwnd, message, wparam, 0)
         except Exception:
             return False
         return bool(posted)
@@ -982,10 +1110,18 @@ class RawInputButtonListener:
         ]
 
     def _handle_device_change(self, wparam, lparam) -> None:
-        if int(wparam) != _GIDC_REMOVAL:
-            return
         raw_handle = getattr(lparam, "value", lparam)
         device_handle = int(raw_handle or 0)
+        observer = self._button_observer
+        if observer is not None and device_handle:
+            try:
+                path = _get_device_name(ctypes.windll.user32, device_handle, 0x20000007)
+                if observer.matches_path(path) or (not path and int(wparam) == _GIDC_REMOVAL):
+                    self._sync_button_observation("device_change", ctypes.windll.user32)
+            except Exception:
+                observer.snapshot("device_change_failed")
+        if int(wparam) != _GIDC_REMOVAL:
+            return
         remove_physical_keyboard_device(device_handle)
         if not device_handle or device_handle not in self._selected_device_handles:
             return
@@ -1128,6 +1264,7 @@ class RawInputButtonListener:
         # once its window is gone, on every exit path).
         hinstance = None
         class_registered = False
+        observer = self._button_observer
         try:
             import ctypes
             from ctypes import wintypes
@@ -1255,34 +1392,9 @@ class RawInputButtonListener:
             if not self._hwnd:
                 raise RawInputUnavailableError("CreateWindowExW failed for the Raw Input listener window")
 
-            class RAWINPUTDEVICE(ctypes.Structure):
-                _fields_ = [
-                    ("usUsagePage", wintypes.USHORT),
-                    ("usUsage", wintypes.USHORT),
-                    ("dwFlags", wintypes.DWORD),
-                    ("hwndTarget", wintypes.HWND),
-                ]
-
-            user32.RegisterRawInputDevices.argtypes = (
-                ctypes.POINTER(RAWINPUTDEVICE),
-                wintypes.UINT,
-                wintypes.UINT,
-            )
-            user32.RegisterRawInputDevices.restype = wintypes.BOOL
-
-            usages = RAW_INPUT_USAGE_PAGES if self._device_path is not None else ((0x01, 0x06),)
-            devices = (RAWINPUTDEVICE * len(usages))()
-            for index, (usage_page, usage) in enumerate(usages):
-                devices[index] = RAWINPUTDEVICE(
-                    usUsagePage=usage_page,
-                    usUsage=usage,
-                    dwFlags=_RIDEV_INPUTSINK | _RIDEV_DEVNOTIFY,
-                    hwndTarget=self._hwnd,
-                )
-            registered = user32.RegisterRawInputDevices(
-                devices, len(devices), ctypes.sizeof(RAWINPUTDEVICE)
-            )
-            if not registered:
+            flags = _RIDEV_INPUTSINK | _RIDEV_DEVNOTIFY
+            rows = [(page, usage, flags, self._hwnd) for page, usage in self._base_usages()]
+            if not _register_raw_input(user32, rows):
                 raise RawInputUnavailableError("RegisterRawInputDevices failed")
 
             _set_physical_keyboard_tracker_active(True)
@@ -1314,7 +1426,11 @@ class RawInputButtonListener:
 
         self._ready_event.set()
 
-        import ctypes
+        if observer is not None:
+            try:
+                self._sync_button_observation("registered", user32)
+            except Exception:
+                observer.snapshot("observation_setup_failed")
 
         msg = wintypes.MSG()
         unexpected_exit = False
@@ -1329,7 +1445,11 @@ class RawInputButtonListener:
                         unexpected_exit = not self._stop_event.is_set()
                         break
                     user32.TranslateMessage(ctypes.byref(msg))
-                    user32.DispatchMessageW(ctypes.byref(msg))
+                    self._message_time = int(msg.time)
+                    try:
+                        user32.DispatchMessageW(ctypes.byref(msg))
+                    finally:
+                        self._message_time = None
                 except BaseException:  # noqa: BLE001 - thread must fail closed
                     unexpected_exit = not self._stop_event.is_set()
                     break
@@ -1351,6 +1471,22 @@ class RawInputButtonListener:
                     pass
 
             tracking_lost = _mark_physical_keyboard_tracker_unhealthy()
+            if observer is not None:
+                try:
+                    rows = [(page, usage, _RIDEV_REMOVE, None)
+                            for page, usage in sorted(self._observed_usages)]
+                    if rows and not _register_raw_input(user32, rows):
+                        observer.snapshot("observation_unregister_failed")
+                except Exception:
+                    observer.snapshot("observation_unregister_failed")
+                finally:
+                    self._observed_usages.clear()
+                if unexpected_exit:
+                    observer.registered("listener_unavailable", None, "not_run", set(), registration="not_updated")
+                self.report_button_observation("listener_exited" if unexpected_exit else "listener_stopped",
+                                               end_connection=True)
+            with self._observation_command_lock:
+                self._observation_commands.clear()
             if unexpected_exit:
                 if tracking_lost:
                     self._notify_physical_keyboard_tracking_lost(
@@ -1368,6 +1504,17 @@ class RawInputButtonListener:
     def _wndproc(self, hwnd, msg, wparam, lparam):
         import ctypes
 
+        if msg == _WM_BUTTON_OBSERVATION_COMMAND:
+            with self._observation_command_lock:
+                command = self._observation_commands.pop(int(wparam), None)
+            if command is not None:
+                kind, options, done = command
+                try:
+                    self._apply_button_observation(kind, options)
+                    done.set()
+                except Exception:
+                    self.report_button_observation("observation_command_failed")
+            return 0
         if msg == _WM_INPUT:
             try:
                 self._handle_raw_input(lparam)
@@ -1379,6 +1526,13 @@ class RawInputButtonListener:
                 self._handle_device_change(wparam, lparam)
             except Exception:
                 pass  # device loss must not terminate the message loop
+            return 0
+        if msg == _WM_REFRESH_BUTTON_OBSERVATION:
+            if not self._stop_event.is_set():
+                try:
+                    self._sync_button_observation("receiver_ready", ctypes.windll.user32)
+                except Exception:
+                    self.report_button_observation("observation_refresh_failed")
             return 0
         if msg == _WM_CLOSE:
             # DestroyWindow synchronously delivers WM_DESTROY to this same
@@ -1395,9 +1549,16 @@ class RawInputButtonListener:
             return 0
         return ctypes.windll.user32.DefWindowProcW(hwnd, msg, wparam, lparam)  # type: ignore[attr-defined]
 
+    def _is_selected_device_path(self, normalized_device_path: str) -> bool:
+        return (self._normalized_device_path is not None
+                and normalized_device_path == self._normalized_device_path)
+
     def _handle_raw_input(self, lparam, *, _user32=None) -> None:
         import ctypes
         from ctypes import wintypes
+
+        observer = self._button_observer
+        observed_run = observer.receiver_run if observer is not None else None
 
         RID_INPUT = 0x10000003
         RID_HEADER = 0x10000005
@@ -1469,18 +1630,46 @@ class RawInputButtonListener:
                 )
             return
         normalized_device_path = hid_identity.normalize_device_path(device_path)
-        selected_device = (self._normalized_device_path is not None
-                           and normalized_device_path == self._normalized_device_path)
+        selected_device = self._is_selected_device_path(normalized_device_path)
         rc003_device = hid_identity.device_path_matches_rc003(device_path)
         physical_keyboard = (
             packet_type == RIM_TYPEKEYBOARD
             and not selected_device
             and not rc003_device
         )
-        if not selected_device and not physical_keyboard:
+        observed_collection = 0
+        if observer is not None and packet_type in (RIM_TYPEKEYBOARD, RIM_TYPEHID):
+            try:
+                observed_collection = observer.collection(device_path)
+            except Exception:
+                observer.snapshot("collection_error")
+        if (observed_collection and self._message_time is not None
+                and self._observation_boundary_time is not None
+                and ctypes.c_int32(self._message_time - self._observation_boundary_time).value <= 0):
+            # Posted commands can precede older hardware input in GetMessage.
+            # Keep that timing ambiguity out of both key counts and fallback actions.
+            observer.record(observed_collection, "connection_boundary_packet", run=observed_run)
+            observed_collection = 0
+        if not selected_device and not physical_keyboard and not observed_collection:
             return
         if selected_device:
             self._selected_device_handles.add(device_handle)
+
+        stamp = time.monotonic()
+        if observed_collection and observer.on_private_report is not None and self._message_time is not None:
+            # Convert the Windows queue time into the clock used by the
+            # primary path, so a delayed raw press cannot repeat an old action.
+            age = max(0, ctypes.c_int32(ctypes.windll.kernel32.GetTickCount() - self._message_time).value)
+            stamp -= age / 1000
+
+        def rejected(reason):
+            if observed_collection:
+                observer.record(observed_collection, reason, run=observed_run)
+                observer.interrupt_private_report(observed_collection, observed_run, stamp)
+            if selected_device:
+                self._notify_input_corruption("raw_input_" + reason)
+            elif physical_keyboard:
+                self._reject_physical_keyboard_tracking("physical_keyboard_" + reason)
 
         size = wintypes.UINT(0)
         size_result = user32.GetRawInputData(
@@ -1491,12 +1680,10 @@ class RawInputButtonListener:
             header_size,
         )
         if size_result != 0 or size.value < header_size:
-            if selected_device:
-                self._notify_input_corruption("raw_input_size_unavailable")
-            else:
-                self._reject_physical_keyboard_tracking(
-                    "physical_keyboard_size_unavailable"
-                )
+            rejected("size_unavailable")
+            return
+        if observed_collection and not selected_device and not physical_keyboard and size.value > 4096:
+            rejected("packet_too_large")
             return
         buffer = ctypes.create_string_buffer(size.value)
         written = user32.GetRawInputData(
@@ -1507,23 +1694,13 @@ class RawInputButtonListener:
             header_size,
         )
         if written == UINT_ERROR or written != size.value:
-            if selected_device:
-                self._notify_input_corruption("raw_input_packet_truncated")
-            else:
-                self._reject_physical_keyboard_tracking(
-                    "physical_keyboard_packet_truncated"
-                )
+            rejected("packet_truncated")
             return
 
         try:
             header = RAWINPUTHEADER.from_buffer_copy(buffer, 0)
         except (TypeError, ValueError):
-            if selected_device:
-                self._notify_input_corruption("raw_input_header_invalid")
-            else:
-                self._reject_physical_keyboard_tracking(
-                    "physical_keyboard_header_invalid"
-                )
+            rejected("header_invalid")
             return
         packet_handle = getattr(header.hDevice, "value", header.hDevice)
         if (
@@ -1531,16 +1708,16 @@ class RawInputButtonListener:
             or int(header.dwSize) != int(size.value)
             or int(header.dwType) != packet_type
         ):
-            if selected_device:
-                self._notify_input_corruption("raw_input_header_mismatch")
-            else:
-                self._reject_physical_keyboard_tracking(
-                    "physical_keyboard_header_mismatch"
-                )
+            rejected("header_mismatch")
             return
 
         body = bytes(buffer.raw[header_size:])
 
+        if observed_collection:
+            try:
+                observer.input(observed_collection, packet_type, body, run=observed_run, stamp=stamp)
+            except Exception:
+                observer.snapshot("report_observation_failed")
         try:
             if header.dwType == RIM_TYPEKEYBOARD:
                 if selected_device:

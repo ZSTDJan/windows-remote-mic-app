@@ -56,7 +56,7 @@ class DefaultConfigPrivacyTests(unittest.TestCase):
         )
         self.assertEqual(defaults["gain_db"], 10.0)
         self.assertFalse(defaults["launch_bridge_on_app_start"])
-        self.assertFalse(defaults["diagnostic_trace_enabled"])
+        self.assertTrue(defaults["diagnostic_trace_enabled"])
         self.assertEqual(
             defaults["close_behavior"], config.CLOSE_BEHAVIOR_HIDE_TO_TRAY
         )
@@ -774,6 +774,23 @@ class RoundTripTests(unittest.TestCase):
 
             self.assertEqual(path.read_text(encoding="utf-8"), '{"old": true}\n')
             self.assertEqual(list(path.parent.glob(".config.json.*.tmp")), [])
+
+    def test_diagnostic_trace_defaults_only_for_a_missing_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = config.config_path(Path(tmp))
+            self.assertTrue(config.load_config(path)["diagnostic_trace_enabled"])
+            self.assertFalse(path.exists())
+            for stored, expected in (
+                ({}, False),
+                ({"gain_db": 4}, False),
+                ({"diagnostic_trace_enabled": False}, False),
+                ({"diagnostic_trace_enabled": True}, True),
+            ):
+                with self.subTest(stored=stored):
+                    original = json.dumps(stored).encode("utf-8")
+                    path.write_bytes(original)
+                    self.assertIs(config.load_config(path)["diagnostic_trace_enabled"], expected)
+                    self.assertEqual(path.read_bytes(), original)
 
     def test_save_and_load_round_trip(self):
         with tempfile.TemporaryDirectory() as tmp:

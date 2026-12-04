@@ -6,10 +6,13 @@ Rectangle {
 
     property var tokens
     property string titleText: ""
+    property string titleGlyph: ""
+    property Component titleIconComponent: null
     property int titleFontWeight: Font.Medium
     property string descriptionText: ""
     property string descriptionObjectName: ""
     property bool descriptionNeverElide: false
+    property bool wrapDescription: false
     property string stateText: ""
     property color stateColor: tokens.textSecondary
     property int titleWidth: 72
@@ -18,14 +21,35 @@ Rectangle {
     property int stateColumnWidth: 0
     property int actionColumnWidth: 0
     property bool showDivider: true
+    property bool alignTextBaseline: false
     property alias editorData: editorRow.data
     default property alias actionData: actionRow.data
 
     color: "transparent"
     Layout.fillWidth: true
-    implicitHeight: 42
+    implicitHeight: wrapDescription
+        ? Math.max(42, descriptionLabel.implicitHeight + rowLayout.anchors.topMargin
+            + rowLayout.anchors.bottomMargin)
+        : 42
+
+    function textBaselineShift(item: Item): real {
+        if (!alignTextBaseline || !item)
+            return 0
+        // Center the text band on a whole logical pixel using the title font.
+        const rowBaseline = Math.floor((height + titleMetrics.ascent - titleMetrics.descent) / 2)
+        let baseline = item.baselineOffset
+        for (let child = item; child && child !== root; child = child.parent)
+            baseline += child.y
+        return rowBaseline - baseline
+    }
+
+    FontMetrics {
+        id: titleMetrics
+        font: titleLabel.font
+    }
 
     RowLayout {
+        id: rowLayout
         anchors.fill: parent
         anchors.leftMargin: 10
         anchors.rightMargin: 10
@@ -44,8 +68,27 @@ Rectangle {
             Layout.maximumWidth: root.titleWidth
             Layout.alignment: Qt.AlignVCenter
             text: root.titleText
+            leftPadding: titleIcon.active ? titleIcon.width + root.tokens.spacingSmall : padding
             font.weight: root.titleFontWeight
             elide: Text.ElideRight
+            transform: Translate { y: root.textBaselineShift(titleLabel) }
+            Loader {
+                id: titleIcon
+                active: root.titleGlyph.length > 0 || root.titleIconComponent !== null
+                width: root.tokens.iconSize
+                height: root.tokens.iconSize
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                sourceComponent: root.titleIconComponent || glyphIcon
+            }
+            Component {
+                id: glyphIcon
+                IconGlyph {
+                    objectName: root.objectName + "_titleIcon"
+                    tokens: root.tokens
+                    glyph: root.titleGlyph
+                }
+            }
             HoverHandler { id: titleHover }
             CompactToolTip {
                 tokens: root.tokens
@@ -80,11 +123,13 @@ Rectangle {
             tokens: root.tokens
             kind: noteKind
             Layout.fillWidth: true
-            Layout.minimumWidth: root.descriptionNeverElide ? implicitWidth : 0
+            Layout.minimumWidth: root.descriptionNeverElide && !root.wrapDescription
+                ? implicitWidth : 0
             Layout.alignment: Qt.AlignVCenter
             text: root.descriptionText
-            wrapMode: Text.NoWrap
-            elide: root.descriptionNeverElide ? Text.ElideNone : Text.ElideRight
+            wrapMode: root.wrapDescription ? Text.Wrap : Text.NoWrap
+            elide: root.descriptionNeverElide || root.wrapDescription ? Text.ElideNone : Text.ElideRight
+            transform: Translate { y: root.textBaselineShift(descriptionLabel) }
             HoverHandler { id: descriptionHover }
             CompactToolTip {
                 tokens: root.tokens

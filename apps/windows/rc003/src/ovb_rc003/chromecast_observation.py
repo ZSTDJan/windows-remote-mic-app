@@ -8,7 +8,6 @@ from collections import deque
 import time
 
 from .chromecast_buttons import STOP_REASONS
-from .chromecast_voice import VOICE_OPEN_MAX_ATTEMPTS
 
 HID_CONSTRUCTOR_PROBE_BYTES = 69
 
@@ -22,7 +21,9 @@ RESULTS = frozenset({"unknown_control", "invalid_control", "unsupported_voice_st
     "invalid_stop", "accepted_stop", "device_open_failed", "accepted_sync",
     "detect_ignored", "detect_pressed", "detect_release", "not_available", "no_handler",
     "accepted_caps", "unsupported_caps", "unexpected_caps"})
-STAGES = frozenset({"run", "detect", "setup", "source_ready", "source_probe_scheduled",
+STAGES = frozenset({"run", "detect", "setup", "source_ready", "source_probe_scheduled", "waiting_classic_wake",
+    "checking_classic_link", "classic_link_ready",
+    "voice_stop_reopen_begin", "voice_stop_reopened", "voice_stop_reopen_failed",
     "hid_primary_start", "hid_primary_ready",
     "hid_fallback_start", "hid_fallback_ready", "voice_open_begin", "voice_wake_retry",
     "voice_ready", "voice_unavailable", "stop", "voice_caps_request", "voice_caps_ready",
@@ -40,7 +41,7 @@ HID_COUNTS = frozenset({"callbacks", "address_match", "address_mismatch", "buffe
     "copy_up", "copy_down", "copy_left", "copy_right", "copy_ok",
     "copy_known_other", "copy_other_usage", "copy_read_error", "copy_lengths_overflow"})
 HID_STEPS = frozenset({"none", "address", "length", "access", "data", "release", "send"})
-HID_STARTUP_STEPS = frozenset({"import_frida", "selected_host", "driver_layout", "script_prepare",
+HID_STARTUP_STEPS = frozenset({"raw_input", "import_frida", "selected_host", "driver_layout", "script_prepare",
     "attach", "gadget_fallback", "create_script", "load_script", "verify_source", "script_message",
     "startup_script_unload", "startup_session_detach", "cleanup_script_unload", "cleanup_session_detach",
     "cleanup_gadget_device_remove",
@@ -54,9 +55,15 @@ HID_STARTUP_STEPS = frozenset({"import_frida", "selected_host", "driver_layout",
     "attach_policy", "attach_modules_before", "attach_modules_after", "attach_asset_file",
     "attach_helper_scan", "attach_helper_manager", "attach_helper_service", "attach_failure_text", "attach_failure_environment",
     "device_open_call", "device_open_error", "device_open_summary"})
-HID_STARTUP_REASONS = frozenset({"none", "invalid_entity", "registry_read", "no_selected_host",
+HID_STARTUP_REASONS = frozenset({"none", "raw_key_sample", "raw_source_refresh_wait", "raw_device_refreshed", "raw_device_removed", "raw_hid_report_rejected",
+    "raw_input_queue_overflow", "raw_input_lost", "raw_button_conflict", "raw_input_listener_stopped",
+    "raw_source_query_failed", "raw_source_paths_changed", "raw_input_header_unavailable",
+    "selected_device_name_unavailable", "raw_input_size_unavailable", "raw_input_packet_truncated",
+    "raw_input_header_invalid", "raw_input_header_mismatch", "raw_input_handler_exception",
+    "keyboard_body_too_short", "raw_input_listener_exited",
+    "invalid_entity", "registry_read", "no_selected_host",
     "ambiguous_host", "debug_entries", "debug_signature", "pdb_name", "cache_root", "download_exit",
-    "download_size", "download_signature", "startup_cancelled", "symbol_initialize_failed", "symbol_load_failed",
+    "download_size", "download_signature", "download_identity", "startup_cancelled", "symbol_initialize_failed", "symbol_load_failed",
     "symbol_enumerate_failed", "symbol_missing_or_ambiguous", "unsupported_architecture",
     "nonexecutable_rva", "constructor_unrecognized", "module_missing", "module_path_mismatch",
     "hook_exception", "device_open_timeout", "startup_timeout", "ready_timeout", "records_dropped", "records_rejected",
@@ -69,7 +76,9 @@ HID_STARTUP_REASONS = frozenset({"none", "invalid_entity", "registry_read", "no_
     "gadget_inject_uncertain", "gadget_lock_unavailable", "gadget_cancelled",
     "gadget_cleanup_failed", "gadget_runtime_prepare_failed",
     "gadget_host_membership_unreadable", "gadget_rc003_host_conflict"})
-HID_DETAIL_NUMBERS = frozenset({"registry_nodes", "hardware_matches", "selected_matches", "invalid_address",
+HID_DETAIL_NUMBERS = frozenset({"reports", "keyboard_edges", "queue_age_ms", "source_check_ms",
+    "queue_size", "report_length", "report_id", "keyboard_reports", "keyboard_vkey", "keyboard_makecode",
+    "keyboard_flags", "sample_age_ms", "registry_nodes", "hardware_matches", "selected_matches", "invalid_address",
     "missing_container", "host_candidates", "invalid_pid", "size", "cache_size", "cache_present", "cache_valid",
     "return_code", "http_status", "download_attempt", "retry_scheduled", "callback_matches", "constructor_matches", "callback_rva", "constructor_rva",
     "address_offset", "machine", "known_layout", "debug_entries", "executable_sections", "dropped",
@@ -85,6 +94,9 @@ HID_DETAIL_NUMBERS = frozenset({"registry_nodes", "hardware_matches", "selected_
     "adapter_count", "pair_count", "selected_count", "radio_changed", "returned_none", "device_id_size"})
 
 HID_DETAIL_CHOICES = {
+    'registry_call': {'open_enumerator', 'count_services', 'enumerate_services', 'open_service',
+                      'count_instances', 'enumerate_instances', 'open_instance', 'read_container_id', 'parse_container_id',
+                      'open_host_diagnostic', 'read_host_pid'},
     'sample_phase': {'before', 'after'},
     'sample_outcome': {'finished', 'timeout', 'busy', 'failed'},
     'query_outcome': {'captured', 'partial', 'unavailable', 'failed'},
@@ -100,7 +112,10 @@ def _valid_hid_details(info):
     if not isinstance(info, dict) or len(info) > 12:
         return False
     for key, value in info.items():
-        if key in HID_DETAIL_NUMBERS:
+        if key == "raw_key_report":
+            if not _integer(value, 0x020000, 0x02FFFF):
+                return False
+        elif key in HID_DETAIL_NUMBERS:
             if not _integer(value, -1, 0xffffffff):
                 return False
         elif key in ("driver_sha256", "pdb_sha256", "error_sha256", "asset_ref", "agent_sha256", "temp_ref", "tmp_ref", "tmpdir_ref", "device_id_ref"):
@@ -158,7 +173,7 @@ HID_ERROR_TYPES = frozenset({"none", "other", "TapError", "GadgetAttachError", "
     "TransportError", "ProtocolError", "ServerNotRunningError", "ExecutableNotFoundError", "TimeoutExpired",
     "ExecutableNotSupportedError", "AddressInUseError", "OperationCancelledError", "TimedOutError"})
 
-CLEANUP_STEPS = frozenset({"callback_remove", "subscription_api", "subscription_disable", "service_close",
+CLEANUP_STEPS = frozenset({"callback_remove", "subscription_api", "subscription_disable", "subscription_retire", "service_close",
     "session_release", "session_close", "watcher_remove", "watcher_stop", "device_close", "summary"})
 CLEANUP_OUTCOMES = frozenset({"none", "success", "status_failed", "timeout", "cancelled",
     "os_error", "exception", "history_failed"})
@@ -176,16 +191,93 @@ def _valid_open_message(row):
     return device_open_message(text) == text
 
 
+def startup_record(step, state, *, started=None, error=None, script_line=-1, host_pid=-1,
+                   reason="none", details=None):
+    """Fixed metadata only; usable before a HID tap exists as well as in its thread."""
+    def error_type(value):
+        name = type(value).__name__ if value is not None else "none"
+        return name if name in HID_ERROR_TYPES else "other"
+
+    def code(value):
+        for name in ("winerror", "hresult", "errno"):
+            number = getattr(value, name, None)
+            if type(number) is int:
+                return number & 0xffffffff
+        return -1
+
+    try:
+        cause = getattr(error, "__cause__", None) or (None if getattr(error, '__suppress_context__', False)
+                                                     else getattr(error, '__context__', None))
+        row = dict(kind="hid_startup", elapsed_ms=0, step=step, state=state,
+            duration_ms=0 if started is None else min(2147483647, max(0, round((time.monotonic() - started) * 1000))),
+            error_type=error_type(error), cause_type=error_type(cause), native_code=code(error), cause_code=code(cause),
+            host_pid=host_pid if type(host_pid) is int else -1,
+            script_line=script_line if type(script_line) is int and 0 <= script_line <= 65535 else -1,
+            reason=getattr(error, "detail", reason), details=dict(details or {}))
+        return row if valid_record(row) else None
+    except Exception:
+        return None
+
+
 def valid_record(row):
     if not isinstance(row, dict):
         return False
     kind = row.get("kind")
+    if kind == "classic_link":
+        return (set(row) == {"kind", "elapsed_ms", "state", "connected", "session",
+                            "phase", "status", "outcome", "reopens"}
+                and _integer(row["elapsed_ms"]) and _integer(row["connected"], -1, 1)
+                and _integer(row["session"], -1, 1) and _integer(row["status"], -1, 3)
+                and _integer(row["reopens"], 0, 255)
+                and row["state"] in ("waiting", "checking", "probe", "reopening", "failed", "ready", "cancelled")
+                and row["phase"] in ("none", "session", "service", "characteristic",
+                                     "identity_value", "identity_mismatch", "reopen")
+                and row["outcome"] in ("none", "success", "unreachable", "timeout", "error",
+                                       "link_changed", "cleanup_pending", "retries_exhausted"))
+    if kind == "voice_round":
+        from .chromecast_voice import LIFECYCLE_REASONS
+        from .chromecast_voice_trace import COMPARISON_STATES, RECEIVER_ENDS, WINDOWS_ENDS, WINDOWS_STATES
+        common = {"kind", "layer", "outcome", "elapsed_ms", "started_ms", "ended_ms",
+                  "audio_packets", "audio_bytes"}
+        if not common <= row.keys() or not (
+                _integer(row["elapsed_ms"]) and _integer(row["started_ms"])
+                and _integer(row["ended_ms"], row["started_ms"])
+                and _integer(row["audio_packets"]) and _integer(row["audio_bytes"])
+                and isinstance(row["outcome"], str)):
+            return False
+        if row["layer"] == "windows":
+            return (set(row) == common | {"parse_errors", "disconnect_reason", "stop_code", "stream_mode"}
+                    and row["outcome"] in WINDOWS_ENDS and _integer(row["parse_errors"])
+                    and _integer(row["disconnect_reason"], -1, 255)
+                    and (row["disconnect_reason"] != -1) == (row["outcome"] == "disconnected")
+                    and type(row["stop_code"]) is int and row["stop_code"] in (-1, 0, 2)
+                    and (row["stop_code"] != -1) == (row["outcome"] == "device_stop")
+                    and row["stream_mode"] in ("physical", "software"))
+        if row["layer"] == "comparison":
+            fields = {"receiver_packets", "receiver_bytes", "application_ended_ms"}
+            return (set(row) == common | fields | {"attempt", "revision", "stream_mode",
+                                                  "windows_seen", "receiver_seen"}
+                    and row["outcome"] in COMPARISON_STATES and _integer(row["attempt"], 1)
+                    and _integer(row["revision"], 0, 1)
+                    and row["stream_mode"] in ("physical", "software", "unknown")
+                    and type(row["windows_seen"]) is bool and type(row["receiver_seen"]) is bool
+                    and (row["outcome"] != "matched_segment"
+                         or row["revision"] == 1 and row["windows_seen"] and row["receiver_seen"])
+                    and all(_integer(row[field]) for field in fields))
+        return (row["layer"] == "receiver"
+                and set(row) == common | {"attempt", "reason", "forwarded_frames",
+                                         "windows_state", "windows_error"}
+                and row["outcome"] in RECEIVER_ENDS and _integer(row["attempt"], 1)
+                and isinstance(row["reason"], str) and row["reason"] in LIFECYCLE_REASONS
+                and _integer(row["forwarded_frames"])
+                and isinstance(row["windows_state"], str) and row["windows_state"] in WINDOWS_STATES
+                and _integer(row["windows_error"], -1, 0xffffffff))
     if kind == 'voice_command':
         return (set(row) == {'kind', 'elapsed_ms', 'attempt', 'opcode', 'stream', 'state',
                             'duration_ms', 'error_type', 'error_family', 'native_code',
                             'status', 'protocol_error'}
                 and _integer(row['elapsed_ms']) and _integer(row['attempt'], 0)
-                and _integer(row['opcode'], 0, 255) and _integer(row['stream'], -1, 128)
+                and _integer(row['opcode'], 0, 255) and _integer(row['stream'], -1, 255)
                 and all(isinstance(row[k], str) for k in ('state', 'error_type', 'error_family'))
                 and row['state'] in {'begin', 'written', 'failed', 'native_pending',
                                      'cancel_requested', 'cancel_settled', 'caps_reply_timeout'}
@@ -201,7 +293,7 @@ def valid_record(row):
                             "first_outcome", "first_hresult", "first_status", "first_handle", "first_error_type"}
                 and all(isinstance(row[k], str) for k in
                     ("step", "state", "outcome", "error_type", "first_step", "first_outcome", "first_error_type"))
-                and _integer(row["elapsed_ms"]) and _integer(row["attempt"], 1, VOICE_OPEN_MAX_ATTEMPTS)
+                and _integer(row["elapsed_ms"]) and _integer(row["attempt"], 1)
                 and _integer(row["cycle"], 1, 65535) and row["step"] in CLEANUP_STEPS
                 and row["state"] in ("begin", "done") and row["outcome"] in CLEANUP_OUTCOMES
                 and _integer(row["duration_ms"]) and _integer(row["hresult"], -1, 0xffffffff)
@@ -231,7 +323,7 @@ def valid_record(row):
         return (set(row) == {"kind", "elapsed_ms", "attempt", "step", "outcome", "duration_ms", "hresult",
                             "connected", "device_access", "service_access", "sharing", "service_handle",
                             "session_status", "maintain", "can_maintain"}
-                and _integer(row["elapsed_ms"]) and _integer(row["attempt"], 1, VOICE_OPEN_MAX_ATTEMPTS)
+                and _integer(row["elapsed_ms"]) and _integer(row["attempt"], 1)
                 and row["step"] in ("session_create", "session_active", "characteristics", "ready", "failed", "closed")
                 and row["outcome"] in ("success", "status_failed", "timeout", "cancelled", "os_error", "exception")
                 and _integer(row["duration_ms"]) and _integer(row["hresult"], -1, 0xffffffff)
@@ -244,7 +336,7 @@ def valid_record(row):
         return (set(row) == {"kind", "elapsed_ms", "attempt", "step", "cache", "duration_ms",
                             "connected_before", "connected_after", "outcome", "status", "protocol_error", "hresult",
                             "item_count", "item_offset", "items"}
-                and _integer(row["elapsed_ms"]) and _integer(row["attempt"], 1, VOICE_OPEN_MAX_ATTEMPTS)
+                and _integer(row["elapsed_ms"]) and _integer(row["attempt"], 1)
                 and row["step"] in ("services", "characteristics", "audio_subscription", "control_subscription")
                 and row["cache"] in ("cached", "live") and _integer(row["duration_ms"])
                 and all(_integer(row[k], -1, 1) for k in ("connected_before", "connected_after"))
@@ -292,12 +384,23 @@ def valid_record(row):
                 and _integer(row["input_attribute"], -1, 65535)
                 and _integer(row["proof_handle"], -1, 4095)
                 and row["packet_relation"] in {"unknown", "same_handle", "other_handle"})
+    if kind == "keyboard_preparation":
+        return (set(row) == {"kind", "elapsed_ms", "state", "native_code"}
+                and _integer(row["elapsed_ms"])
+                and isinstance(row["state"], str)
+                and row["state"] in {"not_started", "in_use", "pending", "ready", "failed"}
+                and _integer(row["native_code"], -1, 0xffffffff)
+                and (row["state"] == "failed" or row["native_code"] == -1))
     if kind == "capture_flow":
         counts = row.get("counts")
-        return (set(row) == {"kind", "counts", "first_other_event", "first_other_version", "first_other_kind",
-                            "schema_step", "schema_property", "schema_code"}
+        write_probe = row.get("acl_write_probe")
+        return (set(row) - {"acl_write_probe"} == {"kind", "counts", "first_other_event", "first_other_version",
+                                                  "first_other_kind", "schema_step", "schema_property", "schema_code"}
                 and isinstance(counts, dict) and set(counts) == CAPTURE_COUNTS
                 and all(_integer(v) for v in counts.values())
+                and ("acl_write_probe" not in row or (
+                    isinstance(write_probe, dict) and set(write_probe) == {"events", "matched", "invalid"}
+                    and all(_integer(v) for v in write_probe.values())))
                 and _integer(row["first_other_event"], -1, 65535)
                 and _integer(row["first_other_version"], -1, 255)
                 and _integer(row["first_other_kind"], -1, 255)
@@ -306,7 +409,8 @@ def valid_record(row):
                 and _integer(row["schema_code"], -1, 0xffffffff))
     if kind == "capture":
         return (set(row) == {"kind", "operation", "result", "attempt", "owner_ref"}
-                and row["operation"] in {"owner_busy", "start", "restart", "recover_query", "recover_stop", "stop", "close_consumer"}
+                and row["operation"] in {"owner_busy", "start", "restart", "enable", "enable_acl_write",
+                                         "restore_hci_raw", "recover_query", "recover_stop", "stop", "close_consumer"}
                 and _integer(row["result"], 0, 0xffffffff) and _integer(row["attempt"], 1, 2)
                 and isinstance(row["owner_ref"], str) and len(row["owner_ref"]) == 32
                 and all(c in "0123456789abcdef" for c in row["owner_ref"]))
@@ -363,6 +467,17 @@ class Observation:
     def stage(self, name):
         self._send(dict(kind="stage", elapsed_ms=max(0, self._ms(self.clock())), stage=name))
 
+    def classic_link(self, **details):
+        row = dict(kind="classic_link", elapsed_ms=max(0, self._ms(self.clock())), **details)
+        if valid_record(row):
+            self._send(row)
+        else:
+            self.count("metadata_rejected")
+
+    def keyboard_preparation(self, state, native_code=-1):
+        self._send(dict(kind="keyboard_preparation", elapsed_ms=max(0, self._ms(self.clock())),
+                        state=state, native_code=native_code))
+
     def gatt(self, data):
         self._send(dict(kind="gatt", elapsed_ms=max(0, self._ms(self.clock())), **data))
 
@@ -393,6 +508,13 @@ class Observation:
             self._send(row)
         else:
             self.count('metadata_rejected')
+
+    def voice_round(self, data):
+        row = dict(data, kind="voice_round", elapsed_ms=max(0, self._ms(self.clock())))
+        if valid_record(row):
+            self._send(row)
+        else:
+            self.count("metadata_rejected")
 
     def voice_cleanup(self, data):
         row = dict(data, elapsed_ms=max(0, self._ms(self.clock())))

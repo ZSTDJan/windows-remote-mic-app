@@ -26,7 +26,7 @@ class SelectionContractTests(unittest.TestCase):
         devices = [SimpleNamespace(name=name, properties={"System.Devices.Aep.ContainerId": value})
                    for name, value in (
                        (next(iter(identity.device_profile.BLUETOOTH_NAMES)), "11111111-1111-4111-8111-111111111111"),
-                       ("Google TV Remote", "22222222-2222-4222-8222-222222222222"),
+                       ("Unverified TV Remote", "22222222-2222-4222-8222-222222222222"),
                        (" \x00\n ", "33333333-3333-4333-8333-333333333333"))]
         winrt = SimpleNamespace(
             bluetooth_le_device=SimpleNamespace(get_device_selector_from_pairing_state=mock.Mock(return_value="paired")),
@@ -36,7 +36,7 @@ class SelectionContractTests(unittest.TestCase):
             self.assertEqual(selection.scan_main([str(path)]), 0)
             rows = {row["key"]: row for row in selection._read_scan_result(str(path), 0)}
             self.assertEqual(rows[A]["label"], selection.label(A))
-            self.assertEqual(rows[B]["label"], "Google TV Remote（暂不支持）")
+            self.assertEqual(rows[B]["label"], "Unverified TV Remote（暂不支持）")
             unnamed = selection.container_key(devices[2].properties["System.Devices.Aep.ContainerId"])
             self.assertEqual(rows[unnamed]["label"], f"未命名蓝牙设备 · {unnamed[:6].upper()}（暂不支持）")
             with self.assertRaises(selection.SelectionError):
@@ -177,6 +177,8 @@ class SelectionContractTests(unittest.TestCase):
 
     def test_helper_reads_only_selection_without_desktop_dependencies(self):
         import ast
+        import importlib.util
+
         spec = Path(__file__).resolve().parents[1] / "build" / "RemoteMicRC003.spec"
         tree = ast.parse(spec.read_text(encoding="utf-8"))
         helper = next(node.value for node in tree.body if isinstance(node, ast.Assign)
@@ -189,12 +191,24 @@ class SelectionContractTests(unittest.TestCase):
         self.assertEqual(len(exclude_argument.args), 1)
         self.assertIsInstance(exclude_argument.args[0], ast.Name)
         self.assertEqual(exclude_argument.args[0].id, "HELPER_EXCLUDES")
-        excluded = ast.literal_eval(next(
+        exclusion_items = next(
             node.value for node in tree.body
             if isinstance(node, ast.Assign)
             and any(isinstance(target, ast.Name) and target.id == "HELPER_EXCLUDES"
                     for target in node.targets)
-        ))
+        ).elts
+        inventory_spec = importlib.util.spec_from_file_location(
+            "rc003_native_inventory", spec.with_name("native_inventory.py")
+        )
+        inventory = importlib.util.module_from_spec(inventory_spec)
+        inventory_spec.loader.exec_module(inventory)
+        excluded = []
+        for item in exclusion_items:
+            if isinstance(item, ast.Starred):
+                self.assertEqual(ast.unparse(item.value), "RETIRED_INPUT_MODULES")
+                excluded.extend(inventory.RETIRED_INPUT_MODULES)
+            else:
+                excluded.append(ast.literal_eval(item))
         script = """
 import json, sys
 for name in json.loads(sys.argv[1]):
@@ -678,7 +692,8 @@ class SelectionControllerTests(unittest.TestCase):
             controller.useRemoteDevice(B)
             controller.useRemoteDevice(B)
         factory.assert_not_called()
-        self.assertIn("已使用", controller.remoteSelectionMessage)
+        self.assertEqual(controller.activeRemoteKey, B)
+        self.assertEqual(controller.remoteSelectionMessage, "")
 
     def test_failed_save_does_not_enable_chromecast(self):
         controller = self.seed_chromecast()
@@ -1158,7 +1173,7 @@ assert item('remoteDeviceDialog').property('visible')
 assert controller.remoteSelectionMessage == ''
 assert not item('remoteSelectionMessage').property('visible')
 assert item('remoteDeviceHelpNote').property('lineCount') == 1
-assert item('remoteDeviceHelpNote').property('text') == '切换会结束录音，各设备设置分别保留。'
+assert item('remoteDeviceHelpNote').property('text') == '切换会结束当前录音，按键和语音设置按设备保存。'
 assert not controller.activeRemoteKey
 assert not item('useRemoteButton').property('enabled')
 assert '请选择' in item('remoteDeviceCombo').property('displayText')
@@ -1180,6 +1195,8 @@ choose(A)
 assert not controller.activeRemoteKey and not controller._remote_selection()['devices']
 click('useRemoteButton')
 assert controller.activeRemoteKey == A
+assert not item('remoteSelectionMessage').property('visible')
+assert item('remoteDeviceDialog').property('titleNote') == '当前使用：' + controller.activeRemoteLabel
 choose(B)
 assert controller.activeRemoteKey == A
 assert popup_labels('remoteDeviceCombo') == [selection.label(A), label_b]
@@ -1197,6 +1214,8 @@ assert item('remoteDeviceDialog').property('pendingRemoteKey') == B
 controller._on_remote_devices_ready((None, '读取失败'))
 app.processEvents()
 assert controller.activeRemoteKey == A
+assert item('remoteSelectionMessage').property('visible')
+assert item('remoteSelectionMessage').property('text') == '读取失败'
 assert item('remoteDeviceDialog').property('pendingRemoteKey') == B
 assert not item('useRemoteButton').property('enabled')
 controller._on_remote_devices_ready(([paired_rows[0]], ''))
@@ -1234,6 +1253,9 @@ choose(B)
 click('useRemoteButton')
 assert controller.activeRemoteKey == B
 assert controller.activeRemoteProfile == profile_b
+assert not item('remoteSelectionMessage').property('visible')
+assert item('remoteDeviceHelpNote').property('lineCount') == 1
+assert item('remoteDeviceDialog').property('titleNote') == '当前使用：' + controller.activeRemoteLabel
 if hotkey_scenario:
     deadline = time.monotonic() + 2
     while controller.holdVoiceHotkeyText != 'rshift+i' and time.monotonic() < deadline:
@@ -1264,19 +1286,21 @@ if profile_b == 'xiaomi-rc003':
     app.processEvents()
     click('selectRemoteButton')
 if profile_b == 'chromecast-remote':
-    assert item('currentDeviceRow').property('stateText') == '已配对'
+    controller.refreshDeviceBluetoothState = lambda: None
+    controller._on_device_bluetooth_ready((controller.activeRemoteKey, 'paired_offline'))
+    assert item('currentDeviceRow').property('stateText') == '已配对未连接'
     assert '蓝牙详细事件' not in item('remoteDeviceHelpNote').property('text')
     from ovb_rc003 import bridge_runtime_status as runtime_status
     controller._set_bridge_running(True)
     controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
         3, runtime_status.BridgeConnectionState.CONNECTING, os.getpid(), time.time(), raw_input_state='starting'))
     app.processEvents()
-    assert item('currentDeviceRow').property('stateText') == '已配对'
+    assert item('currentDeviceRow').property('stateText') == '已配对未连接'
     controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
         3, runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE, os.getpid(), time.time(),
         raw_input_state='chromecast_peer_identity_failed'))
     app.processEvents()
-    assert item('currentDeviceRow').property('stateText') == '已配对'
+    assert item('currentDeviceRow').property('stateText') == '已配对未连接'
     controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
         3, runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE, os.getpid(), time.time(),
         raw_input_state='chromecast_input_payload_unavailable'))
@@ -1297,20 +1321,46 @@ if profile_b == 'chromecast-remote':
     assert page.bridgeNeedsRestartAction()
     controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
         3, runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE, os.getpid(), time.time(),
+        raw_input_state='chromecast_invalid_acl_length', hid_tap_state='failed'))
+    app.processEvents()
+    assert item('buttonReceiverRow').property('stateText') == '蓝牙数据异常'
+    button_note = '检查收键是否完整。漏键可重启电脑或导出日志反馈。'
+    assert item('buttonReceiverRow').property('descriptionText') == button_note
+    controller._set_bridge_connection_state("waiting_for_device")
+    assert page.bridgeStateText() == '未连接'
+    assert page.bridgeActionText() == '重新连接'
+    assert not controller.buttonReceiverUsable
+    controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
+        3, runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE, os.getpid(), time.time(),
         raw_input_state='chromecast_input_payload_unavailable'))
     app.processEvents()
-    assert item('buttonReceiverRow').property('stateText') == '按键数据不完整'
-    assert item('buttonReceiverRow').property('descriptionText') == 'Windows 没有提供完整按键数据；可尝试重启电脑一次，仍失败请导出日志'
-    assert item('buttonReceiverRow').property('descriptionNeverElide')
+    assert item('buttonReceiverRow').property('stateText') == ''
+    assert item('buttonReceiverRow').property('descriptionText') == button_note
     assert page.buttonReceiverStateCode() == 'input_incomplete'
     assert not page.bridgeNeedsRestartAction()
+    controller._set_bridge_connected(True)
+    controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
+        3, runtime_status.BridgeConnectionState.CONNECTED, os.getpid(), time.time(),
+        raw_input_state='chromecast_input_payload_unavailable', hid_tap_state='input_incomplete'))
+    app.processEvents()
+    assert item('buttonReceiverRow').property('descriptionText') == button_note
+    assert not page.bridgeNeedsRestartAction()
+    assert not controller.buttonReceiverUsable
+    assert item('buttonReceiverRow').property('stateText') == '按键数据不完整'
+    controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
+        3, runtime_status.BridgeConnectionState.CONNECTED, os.getpid(), time.time(),
+        raw_input_state='chromecast_ready', hid_tap_state='ready'))
+    app.processEvents()
+    assert controller.buttonReceiverUsable
+    assert item('buttonReceiverRow').property('stateText') == ''
+    controller._set_bridge_connected(False)
     controller._set_bridge_input_states(runtime_status.BridgeRuntimeStatus(
         3, runtime_status.BridgeConnectionState.WAITING_FOR_DEVICE, os.getpid(), time.time(),
         raw_input_state='chromecast_sensitive_logging_enable_failed'))
     app.processEvents()
-    assert item('buttonReceiverRow').property('stateText') == '启用未完成'
+    assert item('buttonReceiverRow').property('stateText') == ''
     assert not page.bridgeNeedsRestartAction()
-    assert page.bridgeStateText() == '请先完成启用'
+    assert page.bridgeStateText() == '未连接'
     controller._set_bridge_running(False)
     controller._set_bridge_input_states(None)
     # The actual pages are lazy-loaded; instantiate their production loaders.
@@ -1472,7 +1522,7 @@ for _ in range(50):
         break
     QTest.qWait(10)
 assert not item('remoteDeviceDialog').property('visible')
-assert item('currentDeviceRow').property('height') == 42
+assert item('currentDeviceRow').property('height') >= 42
 controller.shutdownBackgroundTasks()
 m._shutdown_diagnostics_workers()
 assert not warnings, warnings

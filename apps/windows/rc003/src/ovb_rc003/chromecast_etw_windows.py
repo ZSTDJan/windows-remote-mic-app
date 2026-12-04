@@ -13,11 +13,17 @@ import time
 import uuid
 import hashlib
 import os
+import struct
 
 from .chromecast_pipe_windows import _bind, PipeError
 from .chromecast_observation import CAPTURE_COUNTS, MAX_COUNT
 
 PROVIDER = uuid.UUID("8a1f9517-3a8c-4a9e-a018-4f17a200f277").bytes_le
+_ENABLE_TIMEOUT_MS = 2000
+_HCI_RAW_KEYWORD = 0x8000000000000000
+_L2CAP_KEYWORD = 0x4000000000000000
+_ACL_WRITE_EVENT = 263
+_PROBE_COPY_WINDOW = .10
 
 
 class Wnode(C.Structure):
@@ -105,13 +111,16 @@ def enable_sensitive_logging():
 
 
 class Capture:
-    def __init__(self, generation):
+    owner_scope = "RemoteMic-Chromecast-Capture"
+
+    def __init__(self, generation, *, acl_write_probe=None):
         self.name = "RemoteMic-Chromecast-" + generation
         self.session, self.consumer = 0, None
         self.queue, self.bytes = deque(), 0
         self.lock = threading.Lock()
         self.failure = ""
         self.worker = None
+        self._consumer_result = self._stop_result = None
         self.offset = time.monotonic() - time.time()
         self._guard = None
         self._guid = None
@@ -120,8 +129,13 @@ class Capture:
         self._flow = dict.fromkeys(CAPTURE_COUNTS, 0)
         self._first_other_event = self._first_other_version = self._first_other_kind = -1
         self._schema_step, self._schema_property, self._schema_code = "none", "none", -1
+        self._acl_write_probe = acl_write_probe
+        self._acl_write_enabled = False
+        self._acl_write_counts = None if acl_write_probe is None else dict(events=0, matched=0, invalid=0)
+        self._first_probe_write = None
+        self._probe_write_sources = set()
 
-    def report_flow(self):
+    def report_flow(self, *, emit=None):
         # Only the worker emits this one final snapshot. The ETW callback does
         # bounded in-memory accounting, never formatting, IPC or disk writes.
         with self.lock:
@@ -130,8 +144,10 @@ class Capture:
                        first_other_version=self._first_other_version,
                        first_other_kind=self._first_other_kind, schema_step=self._schema_step,
                        schema_property=self._schema_property, schema_code=self._schema_code)
+            if self._acl_write_counts is not None:
+                row["acl_write_probe"] = dict(self._acl_write_counts)
         try:
-            self.observe(row)
+            (self.observe if emit is None else emit)(row)
         except Exception:
             pass
 
@@ -156,9 +172,9 @@ class Capture:
         from .chromecast_pipe_windows import inspect_peer
         from .single_instance import BridgeInstanceGuard
         peer = inspect_peer(os.getpid())
-        scope = f"RemoteMic-Chromecast-Capture:{peer.sid}:{peer.session}"
+        scope = f"{self.owner_scope}:{peer.sid}:{peer.session}"
         self.owner_ref = hashlib.sha256(scope.encode()).hexdigest()[:32]
-        self.name = "RemoteMic-Chromecast-Capture-" + self.owner_ref
+        self.name = self.owner_scope + "-" + self.owner_ref
         self._guid = uuid.uuid5(uuid.NAMESPACE_OID, scope).bytes_le
         self._guard = BridgeInstanceGuard(name="Local\\" + self.name)
         try:
@@ -177,6 +193,7 @@ class Capture:
         result = 0
         for attempt in (1, 2):
             result = self.adv.ControlTraceW(handle, self.name, self.storage, 1)
+            self._stop_result = int(result)
             self._report(operation, result, attempt)
             if result in (0, 234, 4201):
                 return True
@@ -184,20 +201,92 @@ class Capture:
                 time.sleep(.05)
         return False
 
-    def _property(self, pointer, name, maximum):
+    def _property(self, pointer, name, maximum, *, required=True):
         text = C.create_unicode_buffer(name)
         descriptor = PropertyDescriptor(C.addressof(text), 0xFFFFFFFF, 0)
         size = W.ULONG()
         result = self.tdh.TdhGetPropertySize(pointer, 0, None, 1, C.byref(descriptor), C.byref(size))
         if result or size.value > maximum:
-            self._schema_failure("size" if result else "limit", name, result)
+            if required:
+                self._schema_failure("size" if result else "limit", name, result)
             raise PipeError("capture_schema_failed")
         buffer = C.create_string_buffer(size.value)
         result = self.tdh.TdhGetProperty(pointer, 0, None, 1, C.byref(descriptor), size, buffer)
         if result:
-            self._schema_failure("read", name, result)
+            if required:
+                self._schema_failure("read", name, result)
             raise PipeError("capture_schema_failed")
         return buffer.raw
+
+    def _probe_handle(self, packet):
+        probe = self._acl_write_probe
+        if probe is None or len(packet) != len(probe) + 8 or packet[8:] != probe:
+            return None
+        flags, acl_length, att_length, channel = struct.unpack_from("<HHHH", packet)
+        handle = flags & 0xfff
+        if (flags not in (handle, handle | 0x2000) or handle > 0xeff or channel != 4
+                or acl_length != len(probe) + 4 or att_length != len(probe)):
+            return None
+        return handle
+
+    def _read_acl_write_probe(self, pointer, record):
+        # In 263/v0, Data includes both packet headers. Status 0 is the
+        # pre-send record; completion also emits 263 on this driver family.
+        with self.lock:
+            if not self._acl_write_enabled:
+                return None
+            counts = self._acl_write_counts
+            counts["events"] = min(MAX_COUNT, counts["events"] + 1)
+        expected_length = len(self._acl_write_probe) + 8
+        try:
+            if record.header.version != 0:
+                raise PipeError("capture_schema_failed")
+            if record.data_size != expected_length + 17:
+                return None
+            if (self._property(pointer, "SentStatus", 1, required=False) != b"\x00"
+                    or self._property(pointer, "Channel_ID", 2, required=False) != b"\x04\x00"
+                    or self._property(pointer, "Data_Length", 2, required=False)
+                    != expected_length.to_bytes(2, "little")):
+                return None
+            packet = self._property(pointer, "Data", expected_length, required=False)
+            handle = self._probe_handle(packet)
+            if handle is None:
+                return None
+            if self._property(pointer, "Connection_Handle", 2, required=False) != handle.to_bytes(2, "little"):
+                raise PipeError("capture_schema_failed")
+        except PipeError:
+            with self.lock:
+                counts["invalid"] = min(MAX_COUNT, counts["invalid"] + 1)
+            return None
+        with self.lock:
+            if not self._acl_write_enabled:
+                return None
+            counts["matched"] = min(MAX_COUNT, counts["matched"] + 1)
+        return packet
+
+    def _queue_packet(self, kind, packet, record, details):
+        stamp = (record.header.stamp - 116444736000000000) / 10_000_000 + self.offset
+        with self.lock:
+            handle = self._probe_handle(packet) if kind == 4 else None
+            if handle is not None:
+                event = int(record.header.id)
+                first = self._first_probe_write
+                if first is None:
+                    self._first_probe_write = handle, packet, stamp
+                elif first[0] != handle:
+                    self.failure = "capture_lost"
+                    return
+                elif event not in self._probe_write_sources and packet == first[1] and abs(stamp - first[2]) <= _PROBE_COPY_WINDOW:
+                    self._probe_write_sources.add(event)
+                    return  # A second template observed the same send.
+                self._probe_write_sources.add(event)
+            if len(self.queue) >= 1024 or self.bytes + len(packet) > 512 * 1024:
+                self._count_flow("queue_overflow")
+                self.failure = "capture_lost"
+                return
+            self.queue.append((kind, packet, stamp, details))
+            self.bytes += len(packet)
+            self._count_flow("queued")
 
     def _record(self, pointer):
         try:
@@ -207,12 +296,18 @@ class Capture:
                 if bytes(record.header.provider) != PROVIDER:
                     self._count_flow("other_provider")
                     return
-                if record.header.id != 402:
+                if record.header.id != 402 and not (
+                        record.header.id == _ACL_WRITE_EVENT and self._acl_write_enabled):
                     self._count_flow("other_event")
                     if self._first_other_event == -1:
                         self._first_other_event = int(record.header.id)
                         self._first_other_version = int(record.header.version)
                     return
+            if record.header.id == _ACL_WRITE_EVENT:
+                packet = self._read_acl_write_probe(pointer, record)
+                if packet is not None:
+                    self._queue_packet(4, packet, record, {})
+                return
             kind = self._property(pointer, "BIP_Type", 1)
             if len(kind) != 1 or kind[0] not in (2, 3, 4):
                 with self.lock:
@@ -238,15 +333,7 @@ class Capture:
                 "capture_extracted_length": len(packet),
                 "capture_length_match": True,
             }
-            stamp = (record.header.stamp - 116444736000000000) / 10_000_000 + self.offset
-            with self.lock:
-                if len(self.queue) >= 1024 or self.bytes + len(packet) > 512 * 1024:
-                    self._count_flow("queue_overflow")
-                    self.failure = "capture_lost"
-                    return
-                self.queue.append((kind[0], packet, stamp, details))
-                self.bytes += len(packet)
-                self._count_flow("queued")
+            self._queue_packet(kind[0], packet, record, details)
         except Exception:
             with self.lock:
                 self._count_flow("parse_failed")
@@ -303,7 +390,19 @@ class Capture:
         self.session = session.value
         try:
             provider = (C.c_ubyte * 16).from_buffer_copy(PROVIDER)
-            if self.adv.EnableTraceEx2(self.session, provider, 1, 5, 0x8000000000000000, 0, 0, None):
+            # The source probe runs as soon as start() returns. Wait for the
+            # provider to finish enabling so it can record that first request.
+            if self._acl_write_probe is not None:
+                result = self.adv.EnableTraceEx2(self.session, provider, 1, 5,
+                                                 _HCI_RAW_KEYWORD | _L2CAP_KEYWORD,
+                                                 0, _ENABLE_TIMEOUT_MS, None)
+                self._report("enable_acl_write", result)
+                self._acl_write_enabled = result == 0
+            if not self._acl_write_enabled:
+                result = self.adv.EnableTraceEx2(self.session, provider, 1, 5, _HCI_RAW_KEYWORD,
+                                                 0, _ENABLE_TIMEOUT_MS, None)
+                self._report("enable", result)
+            if result:
                 raise PipeError("capture_enable_failed")
             self.callback = C.WINFUNCTYPE(None, C.c_void_p)(self._record)
             self.name_buffer = C.create_unicode_buffer(self.name)
@@ -318,6 +417,7 @@ class Capture:
             consumer = C.c_uint64(self.consumer)
             def consume():
                 result = self.adv.ProcessTrace(C.byref(consumer), 1, None, None)
+                self._consumer_result = int(result)
                 if result not in (0, 1223):
                     self.failure = "capture_failed"
             self.worker = threading.Thread(target=consume, name="chromecast-etw", daemon=True)
@@ -325,6 +425,15 @@ class Capture:
         except BaseException:
             self.stop()
             raise
+
+    def finish_source_probe(self):
+        with self.lock:
+            if not self._acl_write_enabled:
+                return
+            self._acl_write_enabled = False
+        provider = (C.c_ubyte * 16).from_buffer_copy(PROVIDER)
+        result = self.adv.EnableTraceEx2(self.session, provider, 1, 5, _HCI_RAW_KEYWORD, 0, 0, None)
+        self._report("restore_hci_raw", result)
 
     def poll(self):
         if self.failure:
@@ -343,11 +452,21 @@ class Capture:
             self.bytes = 0
         return packets
 
-    def stop(self):
+    def stop(self, *, drain=False):
         failed = False
+        drained = False
+        drain_deadline = time.monotonic() + 2 if drain else None
         if self.session:
             if self._stop_session(self.session, operation="stop"):
                 self.session = 0
+                if drain and self.worker is not None:
+                    # STOP flushes producer buffers. CloseTrace before ProcessTrace
+                    # finishes could cancel delivery of the final queued callbacks.
+                    self.worker.join(max(0, drain_deadline - time.monotonic() - .5))
+                    p = self.properties
+                    drained = (not self.worker.is_alive() and self._consumer_result == 0
+                               and self._stop_result == 0 and not self.failure
+                               and not (p.events_lost or p.log_lost or p.realtime_lost))
             else:
                 failed = True
         if self.consumer is not None:
@@ -358,7 +477,7 @@ class Capture:
             else:
                 self.consumer = None
         if self.worker is not None:
-            self.worker.join(2)
+            self.worker.join(max(0, drain_deadline - time.monotonic()) if drain else 2)
             if self.worker.is_alive():
                 failed = True
         if failed:
@@ -367,5 +486,9 @@ class Capture:
             raise PipeError("capture_cleanup_failed")
         self._release_owner()
         with self.lock:
+            if drain:
+                packets = list(self.queue)
             self.queue.clear()
             self.bytes = 0
+        if drain:
+            return packets, drained

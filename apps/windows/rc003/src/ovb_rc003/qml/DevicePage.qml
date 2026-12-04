@@ -1,12 +1,13 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import QtQuick.Dialogs
 import OvbRc003Settings 1.0
 
 Item {
     id: root
     property var tokens
+    required property bool settingsWindowVisible
+    readonly property bool devicePageActive: visible && settingsWindowVisible
     property var backTabTarget: null
     property var tabTarget: null
     readonly property var firstFocusItem: openBluetoothSettingsButton
@@ -14,36 +15,12 @@ Item {
     readonly property int deviceStateColumnWidth: 96
     readonly property int deviceActionColumnWidth: tokens.buttonWidth4Chars
     signal openButtonsRequested()
+    signal openVoiceRequested()
     signal enableHidHelperRequested()
     signal removeHidHelperRequested()
 
-    function restoreLogExportFocus() {
-        Qt.callLater(function() {
-            if (root.Window.window)
-                root.Window.window.requestActivate()
-            if (deviceOpenLogButton.enabled)
-                deviceOpenLogButton.forceActiveFocus()
-            else
-                diagnosticTraceSwitch.forceActiveFocus()
-        })
-    }
-
-    FileDialog {
-        id: logExportDialog
-        objectName: "logExportDialog"
-        title: qsTr("导出诊断报告")
-        fileMode: FileDialog.SaveFile
-        nameFilters: [qsTr("ZIP 压缩文件 (*.zip)")]
-        defaultSuffix: "zip"
-        onAccepted: {
-            SettingsController.exportLogs(selectedFile)
-            root.restoreLogExportFocus()
-        }
-        onRejected: root.restoreLogExportFocus()
-    }
-
-    function checkResult(checkId) {
-        const rows = DiagnosticsController.checkResults
+    function checkResult(checkId, checks) {
+        const rows = checks || DiagnosticsController.checkResults
         for (var i = 0; i < rows.length; i++) {
             if (String(rows[i].checkId) === checkId)
                 return rows[i]
@@ -58,7 +35,10 @@ Item {
             return "pending"
         if (!SettingsController.isRc003Device) {
             if (SettingsController.bridgeConnected)
-                return "paired"
+                return "connected"
+            if (SettingsController.activeRemotePairingState === "paired"
+                    && SettingsController.rawInputState === "chromecast_waiting_wake")
+                return "paired_offline"
             return SettingsController.activeRemotePairingState
         }
         if (DiagnosticsController.isRefreshing)
@@ -81,35 +61,37 @@ Item {
     }
 
     function currentDeviceStateText() {
-        switch (currentDeviceStateCode()) {
-        case "unselected": return qsTr("请选择设备")
-        case "pending": return qsTr("接收尚未接入")
-        case "selected_missing": return qsTr("所选设备未连接")
-        case "checking": return qsTr("正在检查")
-        case "paired": return qsTr("已配对")
-        case "waiting": return qsTr("正在确认")
-        case "service_stopped": return qsTr("等待服务启动")
-        case "receiver_failed": return qsTr("接收失败")
-        case "conflict": return qsTr("设备识别异常")
-        case "unpaired": return qsTr("点击“蓝牙设置”")
-        case "error": return qsTr("点击“重新检查”")
-        default: return qsTr("未检查")
-        }
-    }
-
-    function currentDeviceDetailText() {
-        return SettingsController.activeRemoteLabel
+        if (!SettingsController.activeRemoteKey)
+            return qsTr("请选择设备")
+        const bluetooth = SettingsController.activeRemoteBluetoothState
+        if (bluetooth === "connected")
+            return qsTr("蓝牙已连接")
+        if (bluetooth === "paired_offline")
+            return qsTr("已配对未连接")
+        if (bluetooth === "conflict")
+            return qsTr("请重新选择")
+        return ""
     }
 
     function currentDeviceStateColor() {
-        const code = currentDeviceStateCode()
-        if (code === "paired")
-            return tokens.successColor
-        if (code === "checking" || code === "waiting")
-            return tokens.voiceAccent
-        if (code === "unchecked" || code === "pending" || code === "service_stopped")
-            return tokens.disabledText
-        return tokens.errorColor
+        return SettingsController.activeRemoteBluetoothState === "connected"
+            ? tokens.successColor : tokens.textSecondary
+    }
+
+    function virtualAudioStateText() {
+        const checks = DiagnosticsController.lastDeviceAudioChecks
+        const endpoints = checkResult("vb_cable_endpoints", checks)
+        const output = checkResult("output_endpoint", checks)
+        const failed = !!DiagnosticsController.diagnosticsErrorMessage
+        if (endpoints && endpoints.status === "pass" && output && output.status === "pass")
+            return failed ? qsTr("上次已识别") : qsTr("虚拟声卡已识别")
+        if (endpoints && endpoints.resultCode === "not_installed")
+            return failed ? qsTr("上次未安装") : qsTr("未安装虚拟声卡")
+        if (endpoints && (endpoints.resultCode === "installed_endpoints_missing"
+                || (endpoints.resultCode === "missing_endpoints" && output && output.status === "pass")
+                || (endpoints.status === "pass" && output && output.resultCode === "known_endpoint_error")))
+            return failed ? qsTr("上次需检查") : qsTr("请检查虚拟声卡设置")
+        return failed ? qsTr("检查失败") : ""
     }
 
     function valueIn(value, choices) {
@@ -182,26 +164,24 @@ Item {
                 return "setup_failed"
             if (SettingsController.rawInputState === "chromecast_input_payload_unavailable")
                 return "input_incomplete"
+            if (SettingsController.rawInputState === "chromecast_invalid_acl_length")
+                return "input_invalid"
             if (SettingsController.rawInputState === "chromecast_permission_cancelled")
                 return "authorization_cancelled"
             if (!SettingsController.bridgeRunning)
                 return "service_stopped"
+            if (SettingsController.rawInputState === "chromecast_waiting_wake")
+                return "waiting_remote"
+            if (SettingsController.rawInputState === "chromecast_input_interface_unavailable")
+                return "input_device_missing"
             return SettingsController.buttonReceiverUsable
                 ? "ready" : (valueIn(SettingsController.rawInputState, ["starting", "chromecast_recovering"])
                     ? "checking" : "error")
         }
         if (SettingsController.hidHelperRepairBusy)
             return "checking"
-        if (SettingsController.hidHelperIssueVisible) {
-            if (SettingsController.hidHelperAccountUnsupported)
-                return "account"
-            if (SettingsController.hidHelperCleanupPending)
-                return "cleanup"
-            if (!SettingsController.hidHelperRepairVisible)
-                return "version"
-            return SettingsController.hidHelperSetupRequired
-                ? "disabled" : "permission"
-        }
+        if (SettingsController.hidHelperCleanupPending && SettingsController.hidHelperIssueVisible)
+            return SettingsController.hidHelperAccountUnsupported ? "account" : "cleanup"
         if (SettingsController.bridgeRunning) {
             if (SettingsController.hidTapState === "authorization_cancelled")
                 return "source_authorization_cancelled"
@@ -221,6 +201,10 @@ Item {
             const rawReady = rawInputReady()
             const tapReady = hidTapReady()
             const deviceCode = currentDeviceStateCode()
+            if (SettingsController.hidTapState === "system_keys" && rawInputWaitsForRemote())
+                return "waiting_remote"
+            if (SettingsController.hidTapState === "system_keys" && rawReady)
+                return "system_keys"
             if (SettingsController.buttonReceiverUsable)
                 return "ready"
             if (rawReady && tapReady) {
@@ -271,92 +255,78 @@ Item {
         return "error"
     }
 
-    function buttonReceiverStateText() {
-        switch (buttonReceiverStateCode()) {
-        case "unselected": return qsTr("请先选择设备")
-        case "pending": return qsTr("接收尚未接入")
-        case "setup_failed": return qsTr("启用未完成")
-        case "authorization_cancelled": return qsTr("授权已取消")
-        case "source_authorization_cancelled": return qsTr("授权已取消")
-        case "source_authorization_failed": return qsTr("授权未完成")
-        case "checking": return qsTr("正在检查")
-        case "cleanup": return qsTr("点击“完成清理”")
-        case "recovering": return qsTr("正在恢复")
-        case "account": return qsTr("请更换账号")
-        case "disabled": return qsTr("点击“启用改键”")
-        case "permission": return qsTr("点击“修复权限”")
-        case "version": return qsTr("请安装兼容版")
-        case "component_unavailable": return qsTr("按键组件不完整")
-        case "restart_computer": return qsTr("请重启电脑一次")
-        case "input_incomplete": return qsTr("按键数据不完整")
-        case "shared_host": return qsTr("按键来源待区分")
-        case "waiting_remote": return qsTr("未连接")
-        case "unpaired": return qsTr("请先配对遥控器")
-        case "conflict": return qsTr("设备识别异常")
-        case "ready": return qsTr("正常")
-        case "service_stopped": return qsTr("等待服务启动")
-        case "custom_only": return qsTr("点击“重启服务”")
-        case "original_only": return qsTr("点击“重启服务”")
-        case "voice_error": return qsTr("点击“重启服务”")
-        case "system_error": return qsTr("请升级系统")
-        case "error": return SettingsController.bridgeRunning
-            ? qsTr("点击“重启服务”") : qsTr("点击“重新检查”")
-        default: return qsTr("未检查")
-        }
+    function buttonRecoveryAvailable() {
+        return SettingsController.deviceButtonRetryAvailable
+            || (SettingsController.bridgeConnected && valueIn(buttonReceiverStateCode(),
+                ["input_invalid", "input_device_missing", "original_only", "custom_only"]))
     }
 
-    function buttonReceiverStateColor() {
+    function buttonReceiverStateText() {
         const code = buttonReceiverStateCode()
-        if (code === "ready")
-            return tokens.successColor
-        if (code === "checking" || code === "waiting_remote" || code === "recovering"
-                || code === "custom_only"
-                || code === "original_only")
-            return tokens.voiceAccent
-        if (code === "cleanup" || code === "unchecked" || code === "pending"
-                || code === "service_stopped")
-            return tokens.disabledText
-        return tokens.errorColor
+        switch (code) {
+        case "source_authorization_cancelled": return qsTr("授权已取消")
+        case "source_authorization_failed": return qsTr("授权未完成")
+        case "component_unavailable": return qsTr("按键组件不完整")
+        case "cleanup": return qsTr("请完成清理")
+        case "disabled": return qsTr("点击“启用改键”")
+        case "account": return qsTr("请更换账号")
+        case "permission": return qsTr("点击“修复权限”")
+        case "version": return qsTr("请安装兼容版")
+        case "restart_computer": return qsTr("请重启电脑一次")
+        case "shared_host": return qsTr("按键来源无法确认")
+        case "system_keys": return qsTr("系统基础按键")
+        case "input_invalid": return qsTr("蓝牙数据异常")
+        }
+        if (!SettingsController.bridgeConnected)
+            return ""
+        if (SettingsController.deviceButtonReceiptState === "received")
+            return qsTr("已收到按键")
+        if (code === "input_incomplete" && SettingsController.deviceButtonReceiptState !== "retry_pending")
+            return qsTr("按键数据不完整")
+        return ""
+    }
+
+    function remoteConnectionFailed() {
+        return SettingsController.deviceRemoteConnectionFailed
+            || SettingsController.bridgeConnectionState === "retry_wait"
+            || (SettingsController.bridgeConnectionState === "waiting_for_device"
+                && valueIn(SettingsController.rawInputState, ["chromecast_source_timeout",
+                    "chromecast_peer_identity_failed", "chromecast_capture_lost",
+                    "chromecast_input_interface_unavailable"]))
+    }
+
+    function chromecastLinkState() {
+        return SettingsController.activeRemoteProfile === "chromecast-remote"
+            && !SettingsController.bridgeLaunchBusy && !SettingsController.bridgeReconnectBusy
+            && SettingsController.bridgeConnectionState === "waiting_for_device"
+            ? SettingsController.rawInputState : ""
     }
 
     function bridgeStateText() {
-        if (sourceAuthorizationRetryAvailable())
-            return qsTr("等待按键授权")
-        if (SettingsController.activeRemoteKey && !SettingsController.activeRemoteReady)
-            return qsTr("接收尚未接入")
-        if (SettingsController.bridgeReconnectBusy)
-            return qsTr("连接中")
-        if (SettingsController.bridgeLaunchBusy)
-            return qsTr("启动中")
-        if (valueIn(buttonReceiverStateCode(), ["setup_failed", "authorization_cancelled"]))
-            return qsTr("请先完成启用")
-        if (bridgeNeedsRestartAction())
-            return qsTr("点击“重启服务”")
-        const receiverCode = buttonReceiverStateCode()
+        if (!SettingsController.activeRemoteKey)
+            return ""
+        if (SettingsController.bridgeLaunchBusy || SettingsController.bridgeReconnectBusy
+                || SettingsController.bridgeConnectionState === "connecting")
+            return qsTr("正在连接")
         if (SettingsController.bridgeConnected)
-            return qsTr("已连接")
-        if (SettingsController.bridgeRunning) {
-            const connectionCode = String(SettingsController.bridgeConnectionState)
-            if (connectionCode === "retry_wait")
-                return qsTr("点击“重新连接”")
-            if (connectionCode === "connecting")
-                return qsTr("正在连接遥控器")
-            if (receiverCode === "waiting_remote")
-                return qsTr("正在等待连接")
-            if (receiverCode === "unpaired" || receiverCode === "conflict")
-                return qsTr("请先处理设备")
-            if (bridgeReconnectActionAvailable())
-                return qsTr("点击“重新连接”")
-            return qsTr("正在等待连接")
+            return qsTr("遥控器已连接")
+        switch (chromecastLinkState()) {
+        case "chromecast_waiting_wake": return qsTr("等待唤醒")
+        case "chromecast_classic_link_unconfirmed": return qsTr("连接未确认")
+        case "chromecast_classic_device_info_unavailable": return qsTr("读不到设备信息")
+        case "chromecast_classic_link_query_timeout": return qsTr("蓝牙查询超时")
         }
-        if (SettingsController.bridgeLaunchPhase === "unknown"
-                || SettingsController.bridgeLaunchPhase === "failed")
-            return qsTr("启动失败")
-        return qsTr("点击“启动服务”")
+        if (remoteConnectionFailed())
+            return qsTr("连接失败")
+        if (!SettingsController.bridgeRunning
+                || valueIn(SettingsController.bridgeConnectionState, ["waiting_for_device", "retry_wait"]))
+            return qsTr("未连接")
+        return ""
     }
 
     function bridgeReconnectActionAvailable() {
-        if (!SettingsController.bridgeReconnectAvailable)
+        if (!SettingsController.isRc003Device || SettingsController.xiaomiButtonDriverBusy
+                || !SettingsController.bridgeReconnectAvailable)
             return false
         const code = currentDeviceStateCode()
         if (code === "unpaired" || code === "conflict" || code === "error")
@@ -369,6 +339,12 @@ Item {
         return SettingsController.buttonReceiverUsable
     }
 
+    function connectedRecoveryRequired() {
+        return SettingsController.outputEndpointRestartRequired
+            || (!SettingsController.isRc003Device
+                && SettingsController.voiceRuntimeState === "host_stop_failed")
+    }
+
     function bridgeNeedsRestartAction() {
         if (sourceAuthorizationRetryAvailable())
             return false
@@ -376,6 +352,12 @@ Item {
             return false
         if (!SettingsController.bridgeRunning)
             return false
+        if (connectedRecoveryRequired())
+            return true
+        if (SettingsController.activeRemoteProfile === "chromecast-remote"
+                && SettingsController.bridgeConnectionState === "waiting_for_device"
+                && SettingsController.activeRemoteBluetoothState === "connected")
+            return true
         if (SettingsController.hidTapState === "restart_required")
             return false
         if (SettingsController.isRc003Device
@@ -385,7 +367,8 @@ Item {
             return true
         const code = buttonReceiverStateCode()
         return code === "custom_only" || code === "original_only"
-            || code === "voice_error" || code === "error"
+            || code === "voice_error" || code === "error" || code === "input_invalid"
+            || code === "input_device_missing"
     }
 
     function bridgeActionVisible() {
@@ -393,56 +376,77 @@ Item {
             return true
         if (!SettingsController.bridgeRunning)
             return true
+        if (valueIn(buttonReceiverStateCode(), ["setup_failed", "authorization_cancelled"]))
+            return true
         if (SettingsController.bridgeLaunchBusy
                 || SettingsController.bridgeReconnectBusy)
             return true
-        if (bridgeNeedsRestartAction())
-            return true
         if (SettingsController.bridgeConnected)
-            return false
+            return connectedRecoveryRequired()
+        if (bridgeNeedsRestartAction() || remoteConnectionFailed())
+            return true
         return bridgeReconnectActionAvailable()
     }
 
     function bridgeActionText() {
-        if (SettingsController.bridgeReconnectBusy)
-            return qsTr("连接中…")
-        if (SettingsController.bridgeLaunchBusy)
-            return qsTr("启动中…")
-        if (!SettingsController.bridgeRunning)
-            return qsTr("启动服务")
-        if (sourceAuthorizationRetryAvailable())
+        if (sourceAuthorizationRetryAvailable() || buttonReceiverStateCode() === "authorization_cancelled")
             return qsTr("重新授权")
-        if (bridgeNeedsRestartAction())
-            return qsTr("重启服务")
-        return qsTr("重新连接")
+        if (SettingsController.bridgeLaunchBusy || SettingsController.bridgeReconnectBusy)
+            return qsTr("连接中…")
+        return SettingsController.bridgeRunning || remoteConnectionFailed()
+            ? qsTr("重新连接") : qsTr("连接遥控")
     }
 
     function bridgeStateColor() {
-        if (sourceAuthorizationRetryAvailable())
-            return tokens.errorColor
-        if (bridgeNeedsRestartAction())
-            return tokens.errorColor
-        if (SettingsController.bridgeConnectionState === "retry_wait")
-            return tokens.errorColor
         if (SettingsController.bridgeConnected)
             return tokens.successColor
-        const receiverCode = buttonReceiverStateCode()
-        if (receiverCode === "unpaired" || receiverCode === "conflict")
+        if (remoteConnectionFailed() || valueIn(chromecastLinkState(), [
+            "chromecast_classic_link_unconfirmed", "chromecast_classic_device_info_unavailable",
+            "chromecast_classic_link_query_timeout"]))
             return tokens.errorColor
-        if (SettingsController.bridgeLaunchPhase === "unknown"
-                || SettingsController.bridgeLaunchPhase === "failed")
-            return tokens.errorColor
-        if (SettingsController.bridgeReconnectBusy
-                || SettingsController.bridgeRunning
-                || SettingsController.bridgeLaunchBusy
-                || !SettingsController.bridgeRunning)
-            return tokens.voiceAccent
-        return tokens.disabledText
+        return tokens.textSecondary
     }
 
     function sourceAuthorizationRetryAvailable() {
         return SettingsController.isRc003Device && SettingsController.bridgeRunning
             && valueIn(SettingsController.hidTapState, ["authorization_cancelled", "authorization_failed"])
+    }
+
+    onDevicePageActiveChanged: {
+        if (devicePageActive) {
+            SettingsController.refreshDeviceBluetoothState()
+            if (!SettingsController.voiceRuntimeBusy)
+                DiagnosticsController.startInitialDiagnostics()
+        } else {
+            SettingsController.stopDeviceMicTest()
+        }
+    }
+
+    Timer {
+        interval: 200
+        repeat: true
+        running: root.devicePageActive && SettingsController.deviceMicTestRunning
+        onTriggered: SettingsController.pollDeviceMicTest()
+    }
+
+    Connections {
+        target: SettingsController
+        function onSelectedDeviceChanged() {
+            SettingsController.stopDeviceMicTest()
+            if (root.devicePageActive)
+                SettingsController.refreshDeviceBluetoothState()
+        }
+        function onBridgeConnectedChanged() {
+            if (root.devicePageActive && !remoteDeviceDialog.opened)
+                SettingsController.refreshDeviceBluetoothState()
+        }
+    }
+
+    Timer {
+        interval: 5000
+        repeat: true
+        running: root.devicePageActive && !!SettingsController.activeRemoteKey && !remoteDeviceDialog.opened
+        onTriggered: SettingsController.refreshDeviceBluetoothState()
     }
 
     RemoteDeviceDialog {
@@ -476,10 +480,45 @@ Item {
                 verticalPadding: 4
                 contentSpacing: 0
 
-                SettingsSectionTitle {
-                    objectName: "devicePrerequisiteSectionTitle"
-                    tokens: root.tokens
-                    text: qsTr("设备状态")
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: tokens.spacingSmall
+
+                    SettingsSectionTitle {
+                        objectName: "devicePrerequisiteSectionTitle"
+                        tokens: root.tokens
+                        Layout.fillWidth: false
+                        text: qsTr("设备状态")
+                    }
+
+                    UiLabel {
+                        id: currentDeviceName
+                        objectName: "currentDeviceNameLabel"
+                        tokens: root.tokens
+                        kind: noteKind
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        Layout.rightMargin: tokens.spacingLarge
+                        text: SettingsController.activeRemoteKey && SettingsController.activeRemoteLabel
+                            ? SettingsController.activeRemoteLabel : qsTr("未选择设备")
+                        wrapMode: Text.NoWrap
+                        elide: Text.ElideRight
+
+                        HoverHandler { id: deviceNameHover }
+                        CompactToolTip {
+                            tokens: root.tokens
+                            active: deviceNameHover.hovered && currentDeviceName.truncated
+                            text: currentDeviceName.text
+                        }
+                    }
+                }
+
+                TextMetrics {
+                    id: deviceStatusTitleMetrics
+                    font.family: tokens.fontFamily
+                    font.pixelSize: tokens.fontSizeBody
+                    font.weight: Font.Medium
+                    text: microphoneTestRow.titleText
                 }
 
                 InlineSettingsRow {
@@ -488,9 +527,8 @@ Item {
                     stateColumnWidth: root.deviceStateColumnWidth
                     actionColumnWidth: root.deviceActionColumnWidth
                     editorColumnWidth: root.deviceActionColumnWidth * 2 + tokens.spacingSmall
-                    titleText: qsTr("当前设备")
-                    descriptionText: root.currentDeviceDetailText()
-                    descriptionNeverElide: false
+                    titleText: qsTr("1. 设备选择")
+                    titleWidth: Math.ceil(deviceStatusTitleMetrics.advanceWidth)
                     stateText: root.currentDeviceStateText()
                     stateColor: root.currentDeviceStateColor()
 
@@ -530,10 +568,57 @@ Item {
                             && !SettingsController.configurationReadOnly
                         onClicked: {
                             DiagnosticsController.refreshDiagnostics()
-                            if (!SettingsController.isRc003Device)
-                                SettingsController.refreshRemoteDevices()
+                            if (!SettingsController.isRc003Device && SettingsController.chromecastEnhancedKeysOption)
+                                SettingsController.refreshXiaomiButtonDriver()
+                            SettingsController.refreshDeviceBluetoothState()
                         }
                         KeyNavigation.backtab: selectRemoteButton
+                    }
+                }
+
+                InlineSettingsRow {
+                    objectName: "remoteServiceRow"
+                    tokens: root.tokens
+                    stateColumnWidth: root.deviceStateColumnWidth
+                    actionColumnWidth: root.deviceActionColumnWidth
+                    titleText: qsTr("2. 遥控器连接")
+                    titleWidth: Math.ceil(deviceStatusTitleMetrics.advanceWidth)
+                    descriptionText: qsTr("将遥控与无线麦软件连接。")
+                    wrapDescription: true
+                    stateText: root.bridgeStateText()
+                    stateColor: root.bridgeStateColor()
+
+                    CompactButton {
+                        objectName: "bridgeActionButton"
+                        visible: root.bridgeActionVisible()
+                        tokens: root.tokens
+                        Layout.fillWidth: true
+                        compactMinimumWidth: tokens.buttonWidth4Chars
+                        text: root.bridgeActionText()
+                        highlighted: true
+                        enabled: !!SettingsController.activeRemoteKey
+                            && !SettingsController.deviceMicTestRunning
+                            && !SettingsController.bridgeLaunchBusy
+                            && !SettingsController.configurationReadOnly
+                            && (SettingsController.bridgeRunning || !SettingsController.activeRemoteKey
+                                || SettingsController.activeRemoteReady)
+                            && !SettingsController.bridgeReconnectBusy
+                            && !SettingsController.hidHelperRepairBusy
+                            && !DiagnosticsController.vbCableTestRunning
+                            && !DiagnosticsController.driverActionRunning
+                            && !SettingsController.voiceHotkeyBusy
+                            && !SettingsController.endpointPreflightBusy
+                        onClicked: {
+                            if (!SettingsController.bridgeRunning)
+                                SettingsController.startBridge()
+                            else if (root.valueIn(root.buttonReceiverStateCode(), ["setup_failed", "authorization_cancelled"]))
+                                remoteDeviceDialog.open()
+                            else if (root.sourceAuthorizationRetryAvailable() || root.bridgeNeedsRestartAction()
+                                    || (root.remoteConnectionFailed() && !root.bridgeReconnectActionAvailable()))
+                                SettingsController.restartBridge()
+                            else if (root.bridgeReconnectActionAvailable())
+                                SettingsController.reconnectBridgeNow()
+                        }
                     }
                 }
 
@@ -542,46 +627,26 @@ Item {
                     tokens: root.tokens
                     stateColumnWidth: root.deviceStateColumnWidth
                     actionColumnWidth: root.deviceActionColumnWidth
-                    titleText: qsTr("按键接收")
+                    titleText: qsTr("3. 按键接收")
+                    titleWidth: Math.ceil(deviceStatusTitleMetrics.advanceWidth)
                     editorColumnVisible: SettingsController.isRc003Device
-                        && (SettingsController.hidHelperRepairVisible
+                        && ((SettingsController.hidHelperCleanupPending && SettingsController.hidHelperRepairVisible)
                             || SettingsController.hidHelperRemovalVisible)
                     editorColumnWidth: root.deviceActionColumnWidth
-                    descriptionText: SettingsController.rawInputState
-                            === "chromecast_input_payload_unavailable"
-                        ? qsTr("Windows 没有提供完整按键数据；可尝试重启电脑一次，仍失败请导出日志")
-                        : root.buttonReceiverStateCode() === "source_authorization_cancelled"
-                        ? qsTr("未完成管理员授权，点击“重新授权”后确认 Windows 提示")
-                        : root.buttonReceiverStateCode() === "source_authorization_failed"
-                        ? qsTr("未取得按键权限；确认当前账号可授权后点击“重新授权”")
-                        : root.buttonReceiverStateCode() === "setup_failed"
-                        ? (SettingsController.chromecastSetupError
-                            || qsTr("设备准备失败，请在“选择设备”中重新使用此设备"))
-                        : root.buttonReceiverStateCode() === "authorization_cancelled"
-                        ? qsTr("管理员授权已取消，请在“选择设备”中重新使用此设备")
-                        : root.buttonReceiverStateCode() === "restart_computer"
-                        ? qsTr("旧按键组件未释放，重启后重新打开程序")
-                        : root.buttonReceiverStateCode() === "component_unavailable"
-                        ? qsTr("组件缺失或校验失败，补齐后重开程序；重启服务无效")
-                        : root.buttonReceiverStateCode() === "recovering"
-                        ? qsTr("按键设备尚未就绪，正在自动重试")
-                        : qsTr("让遥控器按键在电脑上生效")
-                    descriptionNeverElide: SettingsController.isRc003Device
-                        || root.buttonReceiverStateCode() === "input_incomplete"
+                    descriptionText: qsTr("检查收键是否完整。漏键可重启电脑或导出日志反馈。")
+                    wrapDescription: true
                     stateText: root.buttonReceiverStateText()
-                    stateColor: root.buttonReceiverStateColor()
+                    stateColor: SettingsController.deviceButtonReceiptState === "received"
+                        ? tokens.successColor : tokens.textSecondary
 
                     editorData: [CompactButton {
                         objectName: "repairHidHelperButton"
-                        visible: SettingsController.hidHelperRepairVisible
+                        visible: SettingsController.hidHelperCleanupPending && SettingsController.hidHelperRepairVisible
                         tokens: root.tokens
                         compactMinimumWidth: tokens.buttonWidth4Chars
                         text: SettingsController.hidHelperRepairBusy
                             ? qsTr("处理中…")
-                            : (SettingsController.hidHelperSetupRequired
-                                ? qsTr("启用改键")
-                                : SettingsController.hidHelperCleanupPending
-                                ? qsTr("完成清理") : qsTr("修复权限"))
+                            : qsTr("完成清理")
                         highlighted: true
                         enabled: !SettingsController.hidHelperRepairBusy
                             && !SettingsController.bridgeLaunchBusy
@@ -604,49 +669,84 @@ Item {
                         tokens: root.tokens
                         Layout.fillWidth: true
                         compactMinimumWidth: tokens.buttonWidth4Chars
-                        text: qsTr("按键设置")
-                        onClicked: root.openButtonsRequested()
+                        text: root.buttonRecoveryAvailable() ? qsTr("重试收键") : qsTr("按键设置")
+                        enabled: !root.buttonRecoveryAvailable()
+                            || (!SettingsController.bridgeLaunchBusy && !SettingsController.deviceMicTestRunning)
+                        onClicked: {
+                            if (SettingsController.deviceButtonRetryAvailable)
+                                SettingsController.retryDeviceButtonReception()
+                            else if (root.buttonRecoveryAvailable())
+                                SettingsController.restartBridge()
+                            else
+                                root.openButtonsRequested()
+                        }
                     }
                 }
 
                 InlineSettingsRow {
-                    objectName: "remoteServiceRow"
+                    objectName: "virtualAudioStatusRow"
                     tokens: root.tokens
                     stateColumnWidth: root.deviceStateColumnWidth
                     actionColumnWidth: root.deviceActionColumnWidth
-                    titleText: qsTr("遥控器服务")
-                    descriptionText: qsTr("连接遥控器，接收按键和语音")
-                    descriptionNeverElide: true
-                    stateText: root.bridgeStateText()
-                    stateColor: root.bridgeStateColor()
+                    titleText: qsTr("4. 虚拟音频")
+                    titleWidth: Math.ceil(deviceStatusTitleMetrics.advanceWidth)
+                    descriptionText: DiagnosticsController.diagnosticsErrorMessage
+                        || (stateText === qsTr("未安装虚拟声卡")
+                            ? qsTr("在语音页安装虚拟声卡驱动，并<u>重启电脑</u>") : "")
+                    wrapDescription: true
+                    stateText: root.virtualAudioStateText()
+                    stateColor: stateText === qsTr("虚拟声卡已识别") ? tokens.successColor : tokens.textSecondary
 
                     CompactButton {
-                        objectName: "bridgeActionButton"
-                        visible: root.bridgeActionVisible()
+                        objectName: "openVoiceSettingsFromDeviceButton"
                         tokens: root.tokens
                         Layout.fillWidth: true
                         compactMinimumWidth: tokens.buttonWidth4Chars
-                        text: root.bridgeActionText()
-                        highlighted: true
-                        enabled: !SettingsController.bridgeLaunchBusy
-                            && !SettingsController.configurationReadOnly
-                            && (SettingsController.bridgeRunning || !SettingsController.activeRemoteKey
-                                || SettingsController.activeRemoteReady)
-                            && !SettingsController.bridgeReconnectBusy
-                            && !SettingsController.hidHelperRepairBusy
-                            && !DiagnosticsController.vbCableTestRunning
-                            && !DiagnosticsController.driverActionRunning
-                            && !SettingsController.voiceHotkeyBusy
-                            && !SettingsController.endpointPreflightBusy
-                        onClicked: {
-                            if (!SettingsController.bridgeRunning)
-                                SettingsController.startBridge()
-                            else if (root.sourceAuthorizationRetryAvailable() || root.bridgeNeedsRestartAction())
-                                SettingsController.restartBridge()
-                            else if (root.bridgeReconnectActionAvailable())
-                                SettingsController.reconnectBridgeNow()
-                        }
+                        text: qsTr("语音设置")
+                        onClicked: root.openVoiceRequested()
                     }
+                }
+
+                InlineSettingsRow {
+                    id: microphoneTestRow
+                    objectName: "microphoneTestRow"
+                    tokens: root.tokens
+                    stateColumnWidth: root.deviceStateColumnWidth
+                    actionColumnWidth: root.deviceActionColumnWidth
+                    titleText: qsTr("5. 话筒测试（可选）")
+                    titleWidth: Math.ceil(deviceStatusTitleMetrics.advanceWidth)
+                    descriptionText: qsTr("点「开始测试」，再按住遥控器的话筒键说一句")
+                    wrapDescription: true
+                    stateText: SettingsController.deviceMicTestPassed ? qsTr("测试通过") : ""
+                    stateColor: tokens.successColor
+                    showDivider: false
+
+                    CompactButton {
+                        objectName: "startDeviceMicrophoneTestButton"
+                        tokens: root.tokens
+                        Layout.fillWidth: true
+                        compactMinimumWidth: tokens.buttonWidth4Chars
+                        text: SettingsController.deviceMicTestRunning ? qsTr("测试中…") : qsTr("开始测试")
+                        enabled: SettingsController.bridgeConnected && !SettingsController.deviceMicTestRunning
+                            && !SettingsController.voiceRuntimeBusy
+                            && !SettingsController.bridgeLaunchBusy && !DiagnosticsController.vbCableTestRunning
+                        onClicked: SettingsController.startDeviceMicTest()
+                    }
+                }
+            }
+
+            SectionFrame {
+                objectName: "desktopBehaviorSection"
+                tokens: root.tokens
+                Layout.fillWidth: true
+                horizontalPadding: 0
+                verticalPadding: 4
+                contentSpacing: 0
+
+                SettingsSectionTitle {
+                    objectName: "desktopBehaviorSectionTitle"
+                    tokens: root.tokens
+                    text: qsTr("通用设置")
                 }
 
                 InlineSettingsRow {
@@ -660,7 +760,6 @@ Item {
                     stateColor: root.tokens.accent
                     stateColumnWidth: SettingsController.applicationUpdateCanDownload
                         ? root.deviceStateColumnWidth : 0
-                    showDivider: false
 
                     editorData: Item {
                         Layout.fillWidth: true
@@ -699,28 +798,13 @@ Item {
                         }
                     }
                 }
-            }
-
-            SectionFrame {
-                objectName: "desktopBehaviorSection"
-                tokens: root.tokens
-                Layout.fillWidth: true
-                horizontalPadding: 0
-                verticalPadding: 4
-                contentSpacing: 0
-
-                SettingsSectionTitle {
-                    objectName: "desktopBehaviorSectionTitle"
-                    tokens: root.tokens
-                    text: qsTr("通用设置")
-                }
 
                 SettingsListRow {
                     objectName: "launchAtLoginRow"
                     enabled: !SettingsController.configurationReadOnly
                     tokens: root.tokens
                     titleText: qsTr("随 Windows 启动")
-                    descriptionText: qsTr("登录后后台运行")
+                    descriptionText: qsTr("登录后后台运行，Windows 请求授权时请确认")
 
                     CompactSwitch {
                         id: launchAtLoginSwitch
@@ -751,53 +835,6 @@ Item {
                         onToggled: {
                             if (checked !== SettingsController.launchBridgeOnAppStart)
                                 SettingsController.setLaunchBridgeOnAppStart(checked)
-                        }
-                    }
-                }
-
-                SettingsListRow {
-                    objectName: "diagnosticTraceRow"
-                    tokens: root.tokens
-                    titleText: qsTr("诊断日志")
-                    descriptionText: qsTr("记录按键与语音排查信息")
-
-                    CompactLink {
-                        id: deviceOpenLogButton
-                        objectName: "deviceOpenLogButton"
-                        tokens: root.tokens
-                        text: SettingsController.logExportBusy ? qsTr("导出中…") : qsTr("导出日志")
-                        enabled: !SettingsController.logExportBusy
-                        KeyNavigation.backtab: launchBridgeOnAppStartSwitch
-                        KeyNavigation.tab: deviceLogLocationLink
-                        onClicked: {
-                            logExportDialog.selectedFile = SettingsController.logExportDefaultFile()
-                            logExportDialog.open()
-                        }
-                    }
-
-                    CompactLink {
-                        id: deviceLogLocationLink
-                        objectName: "deviceLogLocationLink"
-                        tokens: root.tokens
-                        text: qsTr("打开日志位置")
-                        Layout.rightMargin: root.deviceActionColumnWidth
-                            - diagnosticTraceSwitch.implicitWidth
-                        KeyNavigation.backtab: deviceOpenLogButton
-                        KeyNavigation.tab: diagnosticTraceSwitch
-                        onClicked: SettingsController.openLogLocation()
-                    }
-
-                    CompactSwitch {
-                        id: diagnosticTraceSwitch
-                        objectName: "diagnosticTraceSwitch"
-                        enabled: !SettingsController.configurationReadOnly
-                        tokens: root.tokens
-                        checked: SettingsController.diagnosticTraceEnabled
-                        Accessible.name: qsTr("诊断日志")
-                        KeyNavigation.backtab: deviceLogLocationLink
-                        onToggled: {
-                            if (checked !== SettingsController.diagnosticTraceEnabled)
-                                SettingsController.setDiagnosticTraceEnabled(checked)
                         }
                     }
                 }

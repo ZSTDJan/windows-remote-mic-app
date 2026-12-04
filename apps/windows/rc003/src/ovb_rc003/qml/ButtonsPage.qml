@@ -28,8 +28,10 @@ Item {
     property bool connectorRepaintQueued: false
     property var backTabTarget: null
     property var tabTarget: null
-    readonly property var firstFocusItem: rc003DeviceButton
-    readonly property var lastFocusItem: restoreMappingDefaultsButton
+    readonly property var firstFocusItem: SettingsController.configurationReadOnly
+        ? manageMappingPresetsButton : rc003DeviceButton
+    readonly property var lastFocusItem: manageMappingPresetsButton.enabled
+        ? manageMappingPresetsButton : restoreMappingDefaultsButton
     readonly property bool hasPendingEditorDraft:
         actionEditor.visible && actionEditor.draftDirty
 
@@ -688,52 +690,63 @@ Item {
         }
     }
 
-    component ProgramPathEditor: RowLayout {
+    component ProgramPathEditor: ColumnLayout {
         id: programEditor
         property var tokens
         property alias text: pathField.text
         property string accessibleLabel
         spacing: tokens.spacingSmall
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: programEditor.tokens.spacingSmall
+            UiLabel {
+                objectName: programEditor.objectName + "Label"
+                tokens: programEditor.tokens
+                kind: noteKind
+                text: qsTr("程序路径")
+            }
+            CompactTextField {
+                id: pathField
+                objectName: programEditor.objectName + "Field"
+                tokens: programEditor.tokens
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                placeholderText: qsTr("填写完整的 .exe 路径")
+                Accessible.name: programEditor.accessibleLabel
+                color: activeFocus ? tokens.textPrimary : "transparent"
+                onTextChanged: actionEditor.validationRequested = false
+                Label {
+                    objectName: programEditor.objectName + "Preview"
+                    anchors.fill: parent
+                    anchors.leftMargin: pathField.leftPadding
+                    anchors.rightMargin: pathField.rightPadding
+                    text: pathField.text
+                    textFormat: Text.PlainText
+                    font: pathField.font
+                    color: programEditor.tokens.textPrimary
+                    elide: Text.ElideLeft
+                    verticalAlignment: Text.AlignVCenter
+                    visible: !pathField.activeFocus && pathField.text.length > 0
+                }
+            }
+            CompactButton {
+                objectName: programEditor.objectName + "Browse"
+                tokens: programEditor.tokens
+                compactMinimumWidth: programEditor.tokens.buttonWidth2Chars
+                text: qsTr("浏览…")
+                Accessible.name: programEditor.accessibleLabel + qsTr("浏览")
+                onClicked: {
+                    programFileDialog.targetEditor = programEditor
+                    programFileDialog.open()
+                }
+            }
+        }
         UiLabel {
-            objectName: programEditor.objectName + "Label"
             tokens: programEditor.tokens
             kind: noteKind
-            text: qsTr("程序路径")
-        }
-        CompactTextField {
-            id: pathField
-            objectName: programEditor.objectName + "Field"
-            tokens: programEditor.tokens
             Layout.fillWidth: true
-            Layout.minimumWidth: 0
-            placeholderText: qsTr("填写完整的 .exe 路径")
-            Accessible.name: programEditor.accessibleLabel
-            color: activeFocus ? tokens.textPrimary : "transparent"
-            onTextChanged: actionEditor.validationRequested = false
-            Label {
-                objectName: programEditor.objectName + "Preview"
-                anchors.fill: parent
-                anchors.leftMargin: pathField.leftPadding
-                anchors.rightMargin: pathField.rightPadding
-                text: pathField.text
-                textFormat: Text.PlainText
-                font: pathField.font
-                color: programEditor.tokens.textPrimary
-                elide: Text.ElideLeft
-                verticalAlignment: Text.AlignVCenter
-                visible: !pathField.activeFocus && pathField.text.length > 0
-            }
-        }
-        CompactButton {
-            objectName: programEditor.objectName + "Browse"
-            tokens: programEditor.tokens
-            compactMinimumWidth: programEditor.tokens.buttonWidth2Chars
-            text: qsTr("浏览…")
-            Accessible.name: programEditor.accessibleLabel + qsTr("浏览")
-            onClicked: {
-                programFileDialog.targetEditor = programEditor
-                programFileDialog.open()
-            }
+            wrapMode: Text.WordWrap
+            text: qsTr("只填写程序路径。程序移动后请重新选择。")
         }
     }
 
@@ -752,45 +765,95 @@ Item {
         onRejected: targetEditor = null
     }
 
-    component PresetTextEditor: ColumnLayout {
+    component PresetTextEditor: Rectangle {
         id: presetEditor
         property var tokens
         property alias text: contentField.text
+        property string inputMode: "typing"
         property string accessibleLabel
-        spacing: tokens.spacingSmall
+        onInputModeChanged: actionEditor.validationRequested = false
 
-        UiLabel {
-            tokens: presetEditor.tokens
-            kind: noteKind
-            text: qsTr("预设文字")
-        }
-        ScrollView {
-            Layout.fillWidth: true
-            Layout.preferredHeight: presetEditor.tokens.controlHeight * 3
-            clip: true
-            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
-            TextArea {
-                id: contentField
-                objectName: presetEditor.objectName + "Field"
-                textFormat: TextEdit.PlainText
-                wrapMode: TextEdit.Wrap
-                selectByMouse: true
-                padding: presetEditor.tokens.spacingSmall
-                color: presetEditor.tokens.textPrimary
-                placeholderTextColor: presetEditor.tokens.disabledText
-                selectionColor: presetEditor.tokens.accent
-                selectedTextColor: presetEditor.tokens.accentText
-                font.family: presetEditor.tokens.fontFamily
-                font.pixelSize: presetEditor.tokens.fontSizeControl
-                placeholderText: qsTr("填写要粘贴的文字，可换行")
-                Accessible.name: presetEditor.accessibleLabel
-                onTextChanged: actionEditor.validationRequested = false
-                background: Rectangle {
-                    radius: presetEditor.tokens.cornerRadiusControl
-                    color: presetEditor.tokens.fieldBackground
-                    border.width: presetEditor.tokens.hairlineWidth
-                    border.color: contentField.activeFocus
-                        ? presetEditor.tokens.accent : presetEditor.tokens.border
+        implicitHeight: textLayout.implicitHeight + 2 * inset
+        readonly property real inset: presetEditor.tokens.spacingSmall
+        radius: presetEditor.tokens.cornerRadiusControl
+        color: presetEditor.tokens.fieldBackground
+        border.width: presetEditor.tokens.hairlineWidth
+        border.color: contentField.activeFocus ? presetEditor.tokens.accent : presetEditor.tokens.border
+
+        ColumnLayout {
+            id: textLayout
+            anchors.fill: parent
+            anchors.margins: presetEditor.inset
+            anchors.bottomMargin: presetEditor.tokens.spacingTiny
+            spacing: presetEditor.tokens.spacingSmall
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                Layout.preferredHeight: presetEditor.tokens.controlHeight * 2
+                clip: true
+                ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                TextArea {
+                    id: contentField
+                    objectName: presetEditor.objectName + "Field"
+                    textFormat: TextEdit.PlainText
+                    wrapMode: TextEdit.Wrap
+                    selectByMouse: true
+                    padding: 0
+                    color: presetEditor.tokens.textPrimary
+                    placeholderTextColor: presetEditor.tokens.disabledText
+                    selectionColor: presetEditor.tokens.accent
+                    selectedTextColor: presetEditor.tokens.accentText
+                    font.family: presetEditor.tokens.fontFamily
+                    font.pixelSize: presetEditor.tokens.fontSizeControl
+                    placeholderText: qsTr("填写要输入的文字")
+                    Accessible.name: presetEditor.accessibleLabel
+                    onTextChanged: actionEditor.validationRequested = false
+                    background: null
+                }
+            }
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: presetEditor.tokens.spacingMedium
+                CheckBox {
+                    objectName: presetEditor.objectName + "Paste"
+                    text: qsTr("剪贴板粘贴")
+                    leftPadding: 0
+                    font.family: presetEditor.tokens.fontFamily
+                    font.pixelSize: presetEditor.tokens.fontSizeControl
+                    indicator.width: font.pixelSize
+                    indicator.height: font.pixelSize
+                    Accessible.role: Accessible.RadioButton
+                    checked: presetEditor.inputMode === "paste"
+                    nextCheckState: function() { return Qt.Checked }
+                    onClicked: presetEditor.inputMode = "paste"
+                }
+                CheckBox {
+                    objectName: presetEditor.objectName + "Typing"
+                    text: qsTr("模拟键入")
+                    leftPadding: 0
+                    font.family: presetEditor.tokens.fontFamily
+                    font.pixelSize: presetEditor.tokens.fontSizeControl
+                    indicator.width: font.pixelSize
+                    indicator.height: font.pixelSize
+                    Accessible.role: Accessible.RadioButton
+                    checked: presetEditor.inputMode === "typing"
+                    nextCheckState: function() { return Qt.Checked }
+                    onClicked: presetEditor.inputMode = "typing"
+                }
+                UiLabel {
+                    id: typingHint
+                    objectName: presetEditor.objectName + "Hint"
+                    tokens: presetEditor.tokens
+                    kind: noteKind
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    visible: presetEditor.inputMode === "typing"
+                    text: qsTr("仅支持单行，保留剪贴板")
+                }
+                Item {
+                    Layout.fillWidth: true
+                    visible: !typingHint.visible
                 }
             }
         }
@@ -818,6 +881,8 @@ Item {
         topInset: 0
         bottomInset: 0
         closePolicy: Popup.CloseOnEscape
+
+        onOpened: editorScroll.contentItem.contentY = editorScroll.contentItem.originY
 
         background: Rectangle {
             radius: tokens.cornerRadiusLarge
@@ -871,6 +936,7 @@ Item {
         property string originalDoubleContent: ""
         property string originalLongContent: ""
         property var originalTextContents: ({})
+        property var originalTextModes: ({})
         property string originalPrimaryPath: ""
         property string originalDoublePath: ""
         property string originalLongPath: ""
@@ -891,15 +957,18 @@ Item {
             || normalizedPrimaryText.indexOf("已停用：旧语音配置") === 0
         readonly property string primaryValidationError: rowIndex >= 0
             ? SettingsController.buttonActionValidationMessage(
-                buttonId, "single_click", primaryText, primaryContent.text, primaryPath.text
+                buttonId, "single_click", primaryText, primaryContent.text, primaryPath.text,
+                primaryContent.inputMode
             ) : ""
         readonly property string doubleValidationError: rowIndex >= 0
             ? SettingsController.buttonActionValidationMessage(
-                buttonId, "double_click", doubleText, doubleContent.text, doublePath.text
+                buttonId, "double_click", doubleText, doubleContent.text, doublePath.text,
+                doubleContent.inputMode
             ) : ""
         readonly property string longValidationError: rowIndex >= 0
             ? SettingsController.buttonActionValidationMessage(
-                buttonId, "long_press", longText, longContent.text, longPath.text
+                buttonId, "long_press", longText, longContent.text, longPath.text,
+                longContent.inputMode
             ) : ""
         readonly property string validationError:
             primaryValidationError.length > 0 ? primaryValidationError
@@ -912,11 +981,14 @@ Item {
             || primaryNote !== originalPrimaryNote
             || doubleNote !== originalDoubleNote
             || longNote !== originalLongNote
-            || (primaryIsText && primaryContent.text !== originalPrimaryContent)
+            || (primaryIsText && (primaryContent.text !== originalPrimaryContent
+                || primaryContent.inputMode !== originalTextModes.single_click))
             || (primaryIsProgram && primaryPath.text !== originalPrimaryPath)
-            || (doubleIsText && doubleContent.text !== originalDoubleContent)
+            || (doubleIsText && (doubleContent.text !== originalDoubleContent
+                || doubleContent.inputMode !== originalTextModes.double_click))
             || (doubleIsProgram && doublePath.text !== originalDoublePath)
-            || (longIsText && longContent.text !== originalLongContent)
+            || (longIsText && (longContent.text !== originalLongContent
+                || longContent.inputMode !== originalTextModes.long_press))
             || (longIsProgram && longPath.text !== originalLongPath)
 
         function openForRow(rowIndexValue, buttonIdValue, buttonNameValue,
@@ -944,6 +1016,14 @@ Item {
                 double_click: ButtonMappingModel.textContentAt(rowIndex, "double_click"),
                 long_press: ButtonMappingModel.textContentAt(rowIndex, "long_press")
             }
+            originalTextModes = {
+                single_click: ButtonMappingModel.textInputModeAt(rowIndex, "single_click"),
+                double_click: ButtonMappingModel.textInputModeAt(rowIndex, "double_click"),
+                long_press: ButtonMappingModel.textInputModeAt(rowIndex, "long_press")
+            }
+            primaryContent.inputMode = originalTextModes.single_click
+            doubleContent.inputMode = originalTextModes.double_click
+            longContent.inputMode = originalTextModes.long_press
             primaryContent.text = originalTextContents.single_click
             doubleContent.text = originalTextContents.double_click
             longContent.text = originalTextContents.long_press
@@ -995,11 +1075,14 @@ Item {
             if (rowIndex < 0 || validationError.length > 0)
                 return false
             ButtonMappingModel.setTextContentAt(rowIndex, "single_click", primaryIsText
-                ? contentForSave("single_click", primaryContent.text, originalPrimaryContent) : "")
+                ? contentForSave("single_click", primaryContent.text, originalPrimaryContent) : "",
+                primaryIsText ? primaryContent.inputMode : "")
             ButtonMappingModel.setTextContentAt(rowIndex, "double_click", doubleIsText
-                ? contentForSave("double_click", doubleContent.text, originalDoubleContent) : "")
+                ? contentForSave("double_click", doubleContent.text, originalDoubleContent) : "",
+                doubleIsText ? doubleContent.inputMode : "")
             ButtonMappingModel.setTextContentAt(rowIndex, "long_press", longIsText
-                ? contentForSave("long_press", longContent.text, originalLongContent) : "")
+                ? contentForSave("long_press", longContent.text, originalLongContent) : "",
+                longIsText ? longContent.inputMode : "")
             ButtonMappingModel.setProgramPathAt(rowIndex, "single_click", primaryIsProgram ? primaryPath.text : "")
             ButtonMappingModel.setProgramPathAt(rowIndex, "double_click", doubleIsProgram ? doublePath.text : "")
             ButtonMappingModel.setProgramPathAt(rowIndex, "long_press", longIsProgram ? longPath.text : "")
@@ -1035,6 +1118,7 @@ Item {
 
             ScrollView {
                 id: editorScroll
+                objectName: "actionEditorScroll"
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 implicitHeight: editorGrid.implicitHeight
@@ -1141,11 +1225,13 @@ Item {
                     Accessible.name: qsTr("单击备注名称")
                 }
 
+                Item { visible: actionEditor.primaryIsProgram || actionEditor.primaryIsText }
+
                 ProgramPathEditor {
                     id: primaryPath
                     objectName: "actionEditorPrimaryPath"
                     tokens: root.tokens
-                    Layout.columnSpan: 3
+                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                     visible: actionEditor.primaryIsProgram
                     enabled: true
@@ -1156,7 +1242,7 @@ Item {
                     id: primaryContent
                     objectName: "actionEditorPrimaryContent"
                     tokens: root.tokens
-                    Layout.columnSpan: 3
+                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                     visible: actionEditor.primaryIsText
                     accessibleLabel: qsTr("单击预设文字")
@@ -1171,6 +1257,7 @@ Item {
                     font.pixelSize: tokens.fontSizeControl
                     font.weight: Font.Medium
                     Layout.fillHeight: true
+                    Layout.topMargin: tokens.spacingTiny
                     verticalAlignment: Text.AlignVCenter
                     HoverHandler { id: doubleGestureTitleHover }
                     CompactToolTip {
@@ -1181,6 +1268,7 @@ Item {
                 }
                 RowLayout {
                     Layout.fillWidth: true
+                    Layout.topMargin: tokens.spacingTiny
                     spacing: tokens.spacingSmall
 
                     EditorActionCombo {
@@ -1221,6 +1309,7 @@ Item {
                     id: doubleNoteField
                     objectName: "actionEditorDoubleNoteField"
                     tokens: root.tokens
+                    Layout.topMargin: tokens.spacingTiny
                     Layout.preferredWidth: 126
                     Layout.minimumWidth: 126
                     Layout.maximumWidth: 126
@@ -1233,11 +1322,13 @@ Item {
                     Accessible.name: qsTr("双击备注名称")
                 }
 
+                Item { visible: actionEditor.doubleIsProgram || actionEditor.doubleIsText }
+
                 ProgramPathEditor {
                     id: doublePath
                     objectName: "actionEditorDoublePath"
                     tokens: root.tokens
-                    Layout.columnSpan: 3
+                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                     visible: actionEditor.doubleIsProgram
                     enabled: !actionEditor.primaryIsVoice
@@ -1248,7 +1339,7 @@ Item {
                     id: doubleContent
                     objectName: "actionEditorDoubleContent"
                     tokens: root.tokens
-                    Layout.columnSpan: 3
+                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                     visible: actionEditor.doubleIsText
                     enabled: !actionEditor.primaryIsVoice
@@ -1264,6 +1355,7 @@ Item {
                     font.pixelSize: tokens.fontSizeControl
                     font.weight: Font.Medium
                     Layout.fillHeight: true
+                    Layout.topMargin: tokens.spacingTiny
                     verticalAlignment: Text.AlignVCenter
                     HoverHandler { id: longGestureTitleHover }
                     CompactToolTip {
@@ -1274,6 +1366,7 @@ Item {
                 }
                 RowLayout {
                     Layout.fillWidth: true
+                    Layout.topMargin: tokens.spacingTiny
                     spacing: tokens.spacingSmall
 
                     EditorActionCombo {
@@ -1314,6 +1407,7 @@ Item {
                     id: longNoteField
                     objectName: "actionEditorLongNoteField"
                     tokens: root.tokens
+                    Layout.topMargin: tokens.spacingTiny
                     Layout.preferredWidth: 126
                     Layout.minimumWidth: 126
                     Layout.maximumWidth: 126
@@ -1326,11 +1420,13 @@ Item {
                     Accessible.name: qsTr("长按备注名称")
                 }
 
+                Item { visible: actionEditor.longIsProgram || actionEditor.longIsText }
+
                 ProgramPathEditor {
                     id: longPath
                     objectName: "actionEditorLongPath"
                     tokens: root.tokens
-                    Layout.columnSpan: 3
+                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                     visible: actionEditor.longIsProgram
                     enabled: !actionEditor.primaryIsVoice
@@ -1341,31 +1437,13 @@ Item {
                     id: longContent
                     objectName: "actionEditorLongContent"
                     tokens: root.tokens
-                    Layout.columnSpan: 3
+                    Layout.columnSpan: 2
                     Layout.fillWidth: true
                     visible: actionEditor.longIsText
                     enabled: !actionEditor.primaryIsVoice
                     accessibleLabel: qsTr("长按预设文字")
                 }
             }
-            }
-
-            UiLabel {
-                tokens: root.tokens
-                kind: noteKind
-                Layout.fillWidth: true
-                visible: actionEditor.primaryIsText || actionEditor.doubleIsText || actionEditor.longIsText
-                wrapMode: Text.WordWrap
-                text: qsTr("原样粘贴到当前输入位置，剪贴板保留该内容；不额外发送回车。")
-            }
-
-            UiLabel {
-                tokens: root.tokens
-                kind: noteKind
-                Layout.fillWidth: true
-                visible: actionEditor.primaryIsProgram || actionEditor.doubleIsProgram || actionEditor.longIsProgram
-                wrapMode: Text.WordWrap
-                text: qsTr("每次触发打开一次；只填写程序路径，不附加参数。程序移动后请重新选择。")
             }
 
             UiLabel {
@@ -1454,13 +1532,69 @@ Item {
                 }
             }
 
+            SectionFrame {
+                id: enhancedKeysSection
+                objectName: "xiaomiEnhancedKeysSection"
+                tokens: root.tokens
+                visible: SettingsController.isRc003Device
+                Layout.fillWidth: true
+                horizontalPadding: 0
+                verticalPadding: 0
+                radius: tokens.cornerRadiusSmall
+
+                SettingsListRow {
+                    tokens: root.tokens
+                    titleText: qsTr("增强按键")
+                    descriptionText: SettingsController.xiaomiButtonDriverBusy
+                        ? qsTr("正在切换按键驱动…")
+                        : !SettingsController.activeRemoteKey ? qsTr("请先在设备页选择小米遥控器")
+                        : !SettingsController.xiaomiButtonDriverAvailable ? qsTr("请连接遥控器后再切换")
+                        : SettingsController.xiaomiEnhancedKeys ? qsTr("返回、音量加、音量减")
+                        : qsTr("使用系统基础按键，开启后可自定义映射")
+                    inlineDescription: true
+                    showDivider: false
+                    CompactSwitch {
+                        objectName: "xiaomiEnhancedKeysSwitch"
+                        tokens: root.tokens
+                        checked: SettingsController.xiaomiEnhancedKeys
+                        checkable: false
+                        enabled: SettingsController.xiaomiButtonDriverAvailable
+                            && !SettingsController.remoteSelectionBusy && !SettingsController.configurationReadOnly
+                        Accessible.name: qsTr("增强按键")
+                        Accessible.checkable: true
+                        Accessible.checked: SettingsController.xiaomiEnhancedKeys
+                        onClicked: SettingsController.setXiaomiEnhancedKeys(!SettingsController.xiaomiEnhancedKeys)
+                    }
+                }
+
+                Timer {
+                    running: SettingsController.isRc003Device && SettingsController.activePageIndex === 1
+                        && SettingsController.activeRemoteKey.length > 0 && !SettingsController.xiaomiButtonDriverBusy
+                    triggeredOnStart: true
+                    repeat: true
+                    interval: 4000
+                    onTriggered: SettingsController.refreshXiaomiButtonDriver()
+                }
+                Connections {
+                    target: SettingsController
+                    function onRemoteSelectionChanged() {
+                        if (SettingsController.isRc003Device)
+                            SettingsController.refreshXiaomiButtonDriver()
+                    }
+                }
+                Component.onCompleted: {
+                    if (SettingsController.isRc003Device)
+                        SettingsController.refreshXiaomiButtonDriver()
+                }
+            }
+
             Flickable {
                 id: mappingList
                 objectName: "mappingList"
+                enabled: !SettingsController.configurationReadOnly
                 clip: true
                 contentWidth: width
-                contentHeight: SettingsController.isRc003Device ? height
-                    : Math.max(height, leftSideCards.implicitHeight, rightSideCards.implicitHeight)
+                contentHeight: Math.max(height, leftSideCards.implicitHeight, rightSideCards.implicitHeight)
                 flickableDirection: Flickable.VerticalFlick
                 boundsBehavior: Flickable.StopAtBounds
                 ScrollBar.vertical: ScrollBar {
@@ -1833,21 +1967,23 @@ Item {
                         tokens: root.tokens
                         compactMinimumWidth: tokens.buttonWidth6Chars
                         text: SettingsController.keyDetectionActive
-                            ? qsTr("停止检测") : qsTr("检测真实按键")
-                        enabled: SettingsController.activeRemoteReady
+                            ? qsTr("停止测试") : qsTr("测试遥控器按键")
+                        enabled: SettingsController.activeRemoteReady && !SettingsController.configurationReadOnly
                         highlighted: SettingsController.keyDetectionActive
                         onClicked: SettingsController.keyDetectionActive
                             ? SettingsController.stopKeyDetection()
                             : SettingsController.startKeyDetection()
-                        Accessible.name: qsTr("检测真实遥控器按键")
+                        Accessible.name: text
                     }
                     UiLabel {
                         objectName: "voiceGestureRestrictionText"
                         tokens: root.tokens
                         kind: noteKind
                         Layout.fillWidth: true
-                        text: SettingsController.isRc003Device ? SettingsController.keyDetectionText
-                            : SettingsController.keyDetectionText + qsTr("；检测时不启动录音")
+                        Layout.fillHeight: true
+                        verticalAlignment: Text.AlignVCenter
+                        lineHeight: 1
+                        text: qsTr("每次点测试，再按一个遥控键，列表会选中对应键。")
                         elide: Text.ElideRight
                     }
                     Item { Layout.fillWidth: true }
@@ -1857,6 +1993,7 @@ Item {
                         tokens: root.tokens
                         compactMinimumWidth: tokens.buttonWidth6Chars
                         text: qsTr("恢复内置默认")
+                        enabled: !SettingsController.configurationReadOnly
                         onClicked: restoreMappingDefaultsDialog.open()
                         KeyNavigation.tab: manageMappingPresetsButton
                     }

@@ -1,5 +1,6 @@
 """Google initialization against a deterministic, initially legacy peer."""
 import asyncio
+import threading
 import time
 import unittest
 from types import SimpleNamespace
@@ -53,6 +54,79 @@ class NegotiationTests(unittest.IsolatedAsyncioTestCase):
             tx.encode("evidence", record=row)
         for kind, attempt, data, stamp in self.sent:
             tx.encode("voice", event=kind, attempt=attempt, data=data, time=stamp)
+
+    async def test_buffered_doubao_press_binds_original_window_even_without_a_child_field(self):
+        keyboard = adapter.doubao_voice_keyboard
+        original = keyboard.focus.InputTarget(10, 20, 30, 0, 0, 0)
+        changed = keyboard.focus.InputTarget(10, 20, 30, 11, 20, 31)
+        for field_changed in (False, True):
+            with self.subTest(field_changed=field_changed):
+                target = self.receiver()
+                target.keyboard_host = SimpleNamespace(keyboard=object())
+                with (mock.patch.object(adapter.config, "load_config", return_value={"voice_program": {"provider": "doubao_ime"}}),
+                      mock.patch.object(keyboard, "installed_service", return_value=True),
+                      mock.patch.object(keyboard, "service_pid", return_value=7),
+                      mock.patch.object(keyboard.Session, "active", return_value=set()),
+                      mock.patch.object(keyboard.hotkeys, "read_provider_hotkey", return_value=SimpleNamespace(ok=True, hotkey="ralt")),
+                      mock.patch.object(keyboard.focus, "current_target", return_value=original) as current):
+                    def negotiate(_):
+                        self.notify(CAPS)
+                        self.notify(PHYSICAL)
+                        current.assert_called_once_with(allow_unfocused=True)
+                        if field_changed:
+                            current.return_value = changed
+                    self.device.write_voice.side_effect = negotiate
+                    await target.open()
+                    self.assertEqual(target.keyboard_target, original)
+                    target.host(dict(attempt=1, result="voice_keyboard_start"))
+                    if field_changed:
+                        self.assertIsNone(target.keyboard)
+                        self.assertTrue(any(e[0] == "voice_keyboard_error" for e in self.sent))
+                    else:
+                        self.assertEqual(target.keyboard.arguments[2:], ["10", "0", "20", "0"])
+
+    async def test_classic_link_recovers_after_five_failures_without_button_or_late_recording(self):
+        for mode in ("hold", "toggle"):
+            with self.subTest(mode=mode):
+                target = self.receiver()
+                target.direct_notifications = True
+                device = self.device
+                device.classic_input_model = (0x18d1, 0x9450, 0x011b)
+                device.changed = threading.Event()
+                device._connection_status = mock.Mock(return_value=1)
+                device.voice_retryable = True
+                device.open_voice.side_effect = [TimeoutError()] * 5 + [None]
+                for attempt in range(1, 6):
+                    await target.open()
+                    self.assertFalse(target.available)
+                    with mock.patch.object(adapter.time, "monotonic", return_value=target._open_finished + 5):
+                        self.assertEqual(target.retry_ready(), attempt < 5)
+                with mock.patch.object(adapter.time, "monotonic", return_value=target._open_finished + 30):
+                    for state in (0, -1, 1):
+                        device._connection_status.return_value = state
+                        self.assertEqual(target.retry_ready(), state == 1)
+                    device.changed.set()
+                    self.assertFalse(target.retry_ready())
+                    device.changed.clear()
+                    device.voice_retryable = False
+                    self.assertFalse(target.retry_ready())
+                    device.voice_retryable = True
+
+                def negotiate(_):
+                    self.notify(CAPS)
+                    self.notify(PHYSICAL)
+                    self.notify(bytes(160), 0x3c)
+                    self.notify(RELEASE)
+                device.write_voice.side_effect = negotiate
+                with mock.patch.object(adapter.config, "load_config", return_value={"remote_recording_mode": mode}):
+                    await target.open()
+                    self.assertTrue(target.available)
+                    self.assertFalse(any(e[0] in ("host_start", "audio") for e in self.sent))
+                    self.notify(PHYSICAL)
+                    self.assertEqual(sum(e[0] == "host_start" for e in self.sent), 1)
+                    self.assertEqual(target.gate.mode, mode)
+                self.assertEqual(device.open_voice.await_count, 6)
+                self.validate_journal()
 
     async def test_initially_legacy_peer_negotiates_then_decodes_first_hold_and_closes(self):
         target = self.receiver()

@@ -14,6 +14,7 @@ from ovb_rc003 import receiver_startup_report as report
 from ovb_rc003.chromecast_channel import Channel, SessionIdentity
 from ovb_rc003.chromecast_hid_tap_windows import startup_record
 from ovb_rc003.chromecast_observation import valid_record
+from tests.fakes.legacy_attach import PermissionDeniedError
 
 
 class ReceiverStartupReportTests(unittest.TestCase):
@@ -28,10 +29,13 @@ class ReceiverStartupReportTests(unittest.TestCase):
             self.assertTrue(valid_record(row))
 
     def test_paths_removed_native_reason_retained(self):
-        for text in (rf'error creating directory {PureWindowsPath("C:/Users")}\Private Name\frida-abc: No such file or directory',
-                     "Unable to spawn helper executable at 'C:\\Users\\Private Name\\frida.exe': 0x00000005",
+        dir_path = PureWindowsPath('C:/', 'Users', 'Private Name', 'frida-abc')
+        exe_path = PureWindowsPath('C:/', 'Users', 'Private Name', 'frida.exe')
+        apostrophe_path = PureWindowsPath('C:/', 'Users', "Private's folder", 'frida')
+        for text in (f'error creating directory {dir_path}: No such file or directory',
+                     f"Unable to spawn helper executable at '{exe_path}': 0x00000005",
                      "error creating file '\\\\server\\Private Name\\agent.dll': Permission denied",
-                     "error creating directory 'C:\\Users\\Private's folder\\frida': No such file or directory"):
+                     f"error creating directory '{apostrophe_path}': No such file or directory"):
             with self.subTest(text=text):
                 result = errors.safe_message(text)
                 self.assertNotIn('Private', result)
@@ -40,7 +44,6 @@ class ReceiverStartupReportTests(unittest.TestCase):
 
     def test_unicode_failure_survives_real_pipe_contract(self):
         identity = SessionIdentity.create('a' * 64)
-        from frida import PermissionDeniedError
         for text in ('错误' * 500, 'unknown native failure', ''):
             row = startup_record('attach_failure_text', 'failed', error=PermissionDeniedError(text),
                                  details=errors.failure_details(PermissionDeniedError(text)))
@@ -53,7 +56,8 @@ class ReceiverStartupReportTests(unittest.TestCase):
         self.assertNotIn('PRIVATE', json.dumps(errors.failure_details(RuntimeError('PRIVATE user data'))))
 
     def test_rejects_raw_path_and_control_characters(self):
-        for text in (rf'{PureWindowsPath("C:/Users")}\Private\secret', 'line\nline'):
+        raw_path = str(PureWindowsPath('C:/', 'Users', 'Private', 'secret'))
+        for text in (raw_path, 'line\nline'):
             row = startup_record('attach_failure_text', 'failed', details={'error_message': text})
             self.assertIsNone(row)
 
@@ -166,13 +170,15 @@ class ReceiverStartupReportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / 'request.json').write_text(json.dumps({'kind': 'receiver_startup_report', 'schema': 1}))
-            with (patch.object(report, 'temporary_roots', side_effect=OSError(5, 'native temporary query failed')),
+            with (patch.dict(sys.modules, {'frida': None}),
+                  patch.object(report, 'temporary_roots', side_effect=OSError(5, 'native temporary query failed')),
                   patch.object(report, 'event_query', return_value={'outcome': 'captured'}) as query):
                 self.assertEqual(report.worker(root), 0)
                 self.assertEqual(query.call_count, len(report.CHANNELS))
             rows = [json.loads(line) for line in (root / 'evidence.jsonl').read_text().splitlines()]
             error, = [row['data'] for row in rows if row['kind'] == 'collection_error']
             self.assertEqual(error['section'], 'temporary_roots')
+            self.assertNotIn('frida_version', next(row['data'] for row in rows if row['kind'] == 'environment'))
             self.assertEqual(error['native_code'], 5)
             self.assertNotIn('native temporary query failed', error['error_message'])
 

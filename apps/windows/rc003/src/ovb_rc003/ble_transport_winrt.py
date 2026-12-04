@@ -966,10 +966,20 @@ class RC003BleSession:
             )
 
     def _process_control(self, payload: bytes) -> None:
+        if not payload:
+            _logger.warning("Empty ATVV control notification ignored")
+            return
         try:
             event = self._session.handle_control(payload)
         except atvv_session.ATVVProtocolError as exc:
-            self._notify_error(exc)
+            if (
+                payload[0] == proto.OPCODE_CAPS
+                and self._session.capabilities is not None
+                and not isinstance(exc, atvv_session.UnsupportedSampleRateError)
+            ):
+                _logger.warning("Malformed ATVV capability notification ignored after negotiation")
+            else:
+                self._notify_error(exc)
             return
         if self._on_control_event is not None:
             self._on_control_event(event)

@@ -142,6 +142,10 @@ try:
         find('actionEditor' + name + 'PathField').setProperty('text', typed.replace('程序.exe', trigger + '.exe'))
     tick()
     assert dialog.property('height') <= window.height()
+    for name in ('Primary', 'Double', 'Long'):
+        combo_item = find('actionEditor' + name + 'Combo')
+        section = find('actionEditor' + name + 'Path')
+        assert abs(combo_item.mapToScene(QPointF()).x() - section.mapToScene(QPointF()).x()) < 1
     screenshot = os.environ.get('PROGRAM_TEST_SCREENSHOT_DIR')
     if screenshot:
         window.grabWindow().save(str(Path(screenshot) / (profile + '-program-paths.png')))
@@ -156,7 +160,7 @@ try:
     assert field.property('text') == typed
     assert not dialog.property('draftDirty')
     # Switching modes keeps each draft distinct; saved payload follows the mode.
-    combo.setProperty('editText', '输入文字')
+    combo.setProperty('editText', '预设文字')
     find('actionEditorPrimaryContentField').setProperty('text', typed)
     tick()
     assert not find('actionEditorPrimaryPath').property('visible')
@@ -190,6 +194,7 @@ class ProgramMappingQmlTests(unittest.TestCase):
                 env = dict(os.environ, QT_QPA_PLATFORM='offscreen', RC003_DISABLE_LIVE_INPUT='1',
                            PROGRAM_TEST_PROFILE=profile, PROGRAM_TEST_DARK=dark, QT_SCALE_FACTOR=scale)
                 result = subprocess.run([sys.executable, '-B', '-c', PROBE], env=env,
-                                        capture_output=True, text=True, encoding='utf-8', timeout=50)
+                                        capture_output=True, text=True, encoding='utf-8',
+                                        errors='backslashreplace', timeout=50)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(json.loads(result.stdout.strip().splitlines()[-1])['warnings'], [])

@@ -11,6 +11,7 @@ from ovb_rc003 import chromecast_hid_tap_windows as tap
 from ovb_rc003 import chromecast_hid_worker as worker
 from ovb_rc003.chromecast_channel import Channel, ChannelError, SessionIdentity
 from ovb_rc003.chromecast_observation import HID_CONSTRUCTOR_PROBE_BYTES, Observation, valid_record
+from tests.fakes.legacy_attach import legacy_attach_enabled
 
 
 ENTITY = "a" * 64
@@ -147,9 +148,10 @@ class StartupEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows[-1]["reason"], "hid_capture_failed")
 
     def test_cause_and_script_error_are_bounded_and_do_not_contain_message(self):
-        import frida
-        from ovb_rc003.chromecast_observation import HID_ERROR_TYPES
-        self.assertTrue({name for name in dir(frida) if name.endswith('Error')} <= HID_ERROR_TYPES)
+        if legacy_attach_enabled:
+            import frida
+            from ovb_rc003.chromecast_observation import HID_ERROR_TYPES
+            self.assertTrue({name for name in dir(frida) if name.endswith('Error')} <= HID_ERROR_TYPES)
         instance = tap.HidTap(ENTITY)
         cause = OSError("PRIVATE")
         cause.winerror = -2147024891

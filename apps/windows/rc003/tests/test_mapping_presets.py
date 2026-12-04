@@ -83,6 +83,58 @@ class PresetStoreTests(unittest.TestCase):
                 self.store.export_file(identity, self.root / name)
         self.assertEqual(self.store.path.read_bytes(), before)
 
+    def test_invalid_snapshot_and_stale_markers_leave_healthy_entries_usable(self):
+        from uuid import uuid4
+
+        good = self.create("可用")
+        bad = self.create("旧动作")
+        other = next(profile for profile in presets.PROFILES if profile != self.profile)
+        other_id = self.store.create("另一型号", other, presets.snapshot(config.default_key_bindings(other), other))
+        temporary_key = "a" * 64
+        source = self.root.parent / "valid.json"
+        self.store.export_file(good, source)
+        document = json.loads(self.store.path.read_bytes())
+        damaged = document["presets"][1]
+        damaged["mapping"]["bindings"]["mic"] = {"kind": "voice_toggle_switch", "keys": []}
+        document["schema_version"] = 3
+        document["applied_ids"] = {self.profile: str(uuid4()), other: other_id}
+        document["applied_by_remote"] = {temporary_key: str(uuid4())}
+        self.store.path.write_text(json.dumps(document), encoding="utf-8")
+        before = self.store.path.read_bytes()
+
+        for key in ("", temporary_key):
+            rows = self.store.view(self.bindings, self.profile, remote_key=key)
+            self.assertEqual([row["id"] for row in rows], [presets.AUTO_ID, good, bad])
+            self.assertTrue(rows[0]["applied"])
+            self.assertIn("单击", rows[2]["problem"])
+        other_rows = self.store.view(config.default_key_bindings(other), other)
+        self.assertTrue(other_rows[1]["applied"])
+        self.store.export_file(other_id, self.root.parent / "other.json")
+        self.assertEqual(self.store.path.read_bytes(), before)
+
+        self.store.rename(good, "可用改名")
+        imported = self.store.import_file(source, self.profile)
+        self.store.mark_applied(self.profile, imported, remote_key=temporary_key)
+        self.store.delete(good)
+        stored = json.loads(self.store.path.read_bytes())
+        self.assertEqual(stored["presets"][0], damaged)
+        self.assertTrue(self.store.view(self.bindings, self.profile, remote_key=temporary_key)[-1]["applied"])
+        with self.assertRaisesRegex(ValueError, "动作无法识别"):
+            self.store.export_file(bad, self.root.parent / "invalid.json")
+
+    def test_entries_without_a_unique_identity_are_preserved_but_never_addressed(self):
+        good, duplicate = self.create("可用"), self.create("重复")
+        document = json.loads(self.store.path.read_bytes())
+        original = document["presets"][1]
+        damaged = [original, {**original, "name": "相同编号"}, {"name": "无法定位"}, "格式错误"]
+        document["presets"][1:] = damaged
+        self.store.path.write_text(json.dumps(document), encoding="utf-8")
+        self.assertEqual([entry["id"] for entry in self.store.load()], [good])
+        with self.assertRaises(ValueError):
+            self.store.delete(duplicate)
+        self.store.rename(good, "可用改名")
+        self.assertEqual(json.loads(self.store.path.read_bytes())["presets"][1:], damaged)
+
     def test_import_validation_rejects_wrong_profile_unknown_version_and_settings(self):
         identity = self.create()
         export = Path(self.tmp.name) / "backup.json"
@@ -116,7 +168,7 @@ class PresetStoreTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 presets.validate_mapping(value, self.profile)
 
-    def test_unsafe_keys_voice_conflicts_and_unknown_buttons_are_rejected(self):
+    def test_unsafe_keys_are_rejected_and_xiaomi_keeps_dormant_actions(self):
         for raw in ({"kind": "key_combo", "keys": ["unknown-key"]},
                     {"kind": "voice_hold"}, {"kind": "unknown"}):
             value = copy.deepcopy(self.mapping)
@@ -125,8 +177,12 @@ class PresetStoreTests(unittest.TestCase):
                 presets.validate_mapping(value, self.profile)
         value = copy.deepcopy(self.mapping)
         value["secondary_bindings"]["mic"] = {"long_press": {"kind": "mouse_left_hold"}}
+        self.assertEqual(presets.validate_mapping(value, self.profile), value)
+        google = presets.snapshot(config.default_key_bindings(device_catalog.CHROMECAST_ID),
+                                  device_catalog.CHROMECAST_ID)
+        google["secondary_bindings"]["mic"] = value["secondary_bindings"]["mic"]
         with self.assertRaises(ValueError):
-            presets.validate_mapping(value, self.profile)
+            presets.validate_mapping(google, device_catalog.CHROMECAST_ID)
 
     def test_both_supported_profiles_and_device_compatibility(self):
         for profile in presets.PROFILES:
@@ -166,6 +222,22 @@ class PresetStoreTests(unittest.TestCase):
         self.store.delete(second)
         self.assertEqual(applied(), [presets.AUTO_ID])
         self.assertEqual(self.store.get(first)["name"], "A")
+
+    def test_preset_markers_are_independent_for_two_remotes_with_the_same_mapping(self):
+        first, second = self.create("A"), self.create("B")
+        first_key, second_key = "a" * 64, "b" * 64
+        self.store.mark_applied(self.profile, first)  # Ambiguous marker from schema 2.
+
+        def marker(key):
+            rows = self.store.view(self.bindings, self.profile, remote_key=key)
+            return next(row["id"] for row in rows if row["applied"])
+
+        self.assertEqual(marker(first_key), presets.AUTO_ID)
+        self.store.mark_applied(self.profile, first, remote_key=first_key)
+        self.store.mark_applied(self.profile, second, remote_key=second_key)
+        self.assertEqual((marker(first_key), marker(second_key)), (first, second))
+        self.store.delete(second)
+        self.assertEqual((marker(first_key), marker(second_key)), (first, presets.AUTO_ID))
 
     def test_v1_upgrade_preserves_snapshots_and_failed_upgrade_keeps_original_file(self):
         identity = self.create()
@@ -218,6 +290,25 @@ class PresetStoreTests(unittest.TestCase):
 
 @unittest.skipUnless(qt_tests._HAS_PYSIDE6, qt_tests._SKIP_REASON)
 class PresetControllerTests(unittest.TestCase):
+    def test_read_only_config_can_export_a_named_preset_without_changing_settings(self):
+        controller, _ = self._make_controller()
+        identity = controller.mappingPresetAction("copy", presets.AUTO_ID, "备份")["id"]
+        self.assertTrue(identity)
+        store = presets.PresetStore(controller._config_root)
+        before = store.path.read_bytes()
+        controller._configuration_issues = ("测试损坏设置",)
+        controller._configuration_error = "设置只读"
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        destination = Path(folder.name) / "backup.json"
+        from PySide6.QtCore import QUrl
+        url = QUrl.fromLocalFile(str(destination)).toString()
+        self.assertFalse(controller.mappingPresetAction("apply", identity, "")["ok"])
+        self.assertFalse(controller.mappingPresetAction("export", presets.AUTO_ID, url)["ok"])
+        self.assertTrue(controller.mappingPresetAction("export", identity, url)["ok"])
+        self.assertEqual(store.path.read_bytes(), before)
+        self.assertEqual(json.loads(destination.read_text(encoding="utf-8"))["name"], "备份")
+
     setUp = qt_tests.SettingsControllerTests.setUp
     tearDown = qt_tests.SettingsControllerTests.tearDown
     _make_controller = qt_tests.SettingsControllerTests._make_controller
@@ -258,6 +349,22 @@ class PresetControllerTests(unittest.TestCase):
         self.assertTrue(controller.mappingPresets[0]["automatic"])
         self.assertEqual(controller._bindings, before)
 
+    def test_valid_backup_replaces_a_retired_voice_mapping_without_validating_the_old_model(self):
+        controller, _ = self._make_controller()
+        store = presets.PresetStore(controller._config_root)
+        profile = device_catalog.RC003_ID
+        identity = store.create("可恢复", profile, presets.snapshot(controller._bindings, profile))
+        old_bindings = copy.deepcopy(controller._bindings)
+        old_bindings["bindings"]["mic"] = {"kind": "voice_toggle", "keys": []}
+        config.save_key_bindings(config.key_bindings_path(controller._config_root), old_bindings)
+
+        reloaded, _ = self._make_controller()
+        self.assertTrue(reloaded._mapping_legacy_only)
+        result = reloaded.mappingPresetAction("apply", identity, "")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual(reloaded._bindings["bindings"]["mic"]["kind"], "voice_hold")
+        self.assertFalse(reloaded._mapping_dirty)
+
     def test_failed_apply_keeps_disk_and_model_and_drafts_block_apply(self):
         controller, model = self._make_controller()
         self.assertTrue(controller._save_mapping())
@@ -276,6 +383,82 @@ class PresetControllerTests(unittest.TestCase):
         controller._mapping_dirty = True
         self.assertFalse(run("apply", saved["id"], "")["ok"])
         self.assertFalse(run("copy", presets.AUTO_ID, "草稿")["ok"])
+
+    def test_apply_rolls_back_both_files_on_failed_readback(self):
+        controller, model = self._make_controller(selected_remote=True)
+        run = controller.mappingPresetAction
+        self.assertTrue(controller._save_mapping())
+        identity = run("copy", presets.AUTO_ID, "备份")["id"]
+        row = model.index_of("ok")
+        model.setActionTextAt(row, "Esc")
+        self.assertTrue(controller._save_mapping())
+        root = controller._config_root
+        paths = (config.config_path(root), config.key_bindings_path(root), presets.PresetStore(root).path)
+        before = [file.read_bytes() for file in paths]
+        displayed = model.to_display_map()
+
+        for reader in ("load_config", "load_key_bindings"):
+            with mock.patch.object(config, reader, side_effect=PermissionError("test readback denied")):
+                result = run("apply", identity, "")
+            self.assertFalse(result["ok"], result)
+            self.assertEqual([file.read_bytes() for file in paths], before)
+            self.assertEqual(model.to_display_map(), displayed)
+
+        self.assertTrue(run("apply", identity, "")["ok"])
+        self.assertEqual(run("refresh", "", "")["id"], identity)
+
+    def test_unknown_current_actions_survive_an_unrelated_edit_and_can_be_replaced(self):
+        from PySide6.QtCore import QUrl
+        from ovb_rc003 import key_mapping, settings_ui
+
+        controller, _ = self._make_controller()
+        root = controller._config_root
+        path = config.key_bindings_path(root)
+        bindings = copy.deepcopy(controller._bindings)
+        bad = {"kind": "voice_toggle_switch", "keys": []}
+        bindings["bindings"]["ok"] = bad
+        bindings["secondary_bindings"]["back"] = {"double_click": bad, "long_press": bad}
+        config.save_key_bindings(path, bindings)
+        controller, model = self._make_controller()
+        run = controller.mappingPresetAction
+        self.assertTrue(run("refresh", "", "")["ok"])
+        self.assertIn("单击", controller.mappingPresets[0]["problem"])
+        self.assertFalse(run("copy", presets.AUTO_ID, "副本")["retryName"])
+        destination = root.parent / "backup.json"
+        url = QUrl.fromLocalFile(str(destination)).toString()
+        self.assertFalse(run("export", presets.AUTO_ID, url)["ok"])
+        self.assertFalse(destination.exists())
+        self.assertEqual(model.to_display_map()["ok"], settings_ui.UNRECOGNIZED_ACTION_DISPLAY)
+        self.assertEqual(key_mapping.button_action_for(
+            controller._bindings, "ok", key_mapping.ButtonTrigger.SINGLE_CLICK
+        ).kind, key_mapping.ActionKind.DISABLED)
+
+        model.setActionTextAt(model.index_of("up"), "Esc")
+        self.assertTrue(controller._save_mapping())
+        saved = config.load_key_bindings(path)
+        self.assertEqual(saved["bindings"]["ok"], bad)
+        self.assertEqual(saved["secondary_bindings"]["back"], bindings["secondary_bindings"]["back"])
+
+        model.setActionTextAt(model.index_of("ok"), "Enter")
+        model.setSecondaryActionTextAt(model.index_of("back"), "double_click", "未设置")
+        model.setSecondaryActionTextAt(model.index_of("back"), "long_press", "Esc")
+        self.assertTrue(controller._save_mapping())
+        self.assertNotIn(b"voice_toggle_switch", path.read_bytes())
+        self.assertTrue(run("copy", presets.AUTO_ID, "可用副本")["ok"])
+
+    def test_unrelated_busy_work_allows_list_and_named_export_but_blocks_apply(self):
+        from PySide6.QtCore import QUrl
+
+        controller, _ = self._make_controller()
+        run = controller.mappingPresetAction
+        identity = run("copy", presets.AUTO_ID, "备份")["id"]
+        destination = controller._config_root.parent / "backup.json"
+        url = QUrl.fromLocalFile(str(destination)).toString()
+        with mock.patch.object(controller, "_voice_hotkey_busy", True):
+            self.assertTrue(run("refresh", "", "")["ok"])
+            self.assertTrue(run("export", identity, url)["ok"])
+            self.assertFalse(run("apply", identity, "")["ok"])
+        self.assertEqual(json.loads(destination.read_bytes())["name"], "备份")
 
     def test_long_options_do_not_leak_to_single_or_double(self):
         controller, model = self._make_controller()

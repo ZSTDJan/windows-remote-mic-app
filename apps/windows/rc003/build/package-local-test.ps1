@@ -31,6 +31,7 @@ function Invoke-FrozenExecutableCheck {
 
     $process = Start-Process `
         -FilePath $FilePath `
+        -WorkingDirectory (Split-Path -Parent $FilePath) `
         -ArgumentList $ArgumentList `
         -Wait `
         -PassThru `

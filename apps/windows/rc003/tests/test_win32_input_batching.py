@@ -742,7 +742,7 @@ class WeTypeVoiceKeyComboTests(unittest.TestCase):
         self.assertEqual(sender.calls, [[(lctrl, False)], [(lctrl, True)]])
 
 
-class WeTypeStaleLWinRecoveryTests(unittest.TestCase):
+class RawKeyRecoveryTests(unittest.TestCase):
     def setUp(self):
         self.raw = win32_input.raw_input_windows
         self.hook = win32_input.voice_key_physicalizer_windows
@@ -760,6 +760,11 @@ class WeTypeStaleLWinRecoveryTests(unittest.TestCase):
         )
         sender.start()
         self.addCleanup(sender.stop)
+        mapped_sender = mock.patch.object(
+            win32_input, "_real_send_input_batch", side_effect=self._send,
+        )
+        mapped_sender.start()
+        self.addCleanup(mapped_sender.stop)
         windows_query = mock.patch.object(
             self.raw, "_real_async_key_is_down", return_value=False
         )
@@ -787,10 +792,13 @@ class WeTypeStaleLWinRecoveryTests(unittest.TestCase):
             handle, vkey=self.lwin, make_code=0, flags=0, message=0x100
         )
 
-    def _old_raw_down(self, handle=101):
-        self._raw_down(handle)
+    def _old_raw_down(self, handle=101, *, vk=None):
+        vk = self.lwin if vk is None else vk
+        self.raw.record_physical_keyboard_event(
+            handle, vkey=vk, make_code=0, flags=0, message=0x100,
+        )
         with self.raw._PHYSICAL_KEY_STATE_LOCK:
-            self.raw._PHYSICAL_KEY_LAST_EDGE_AT[self.lwin] -= 3.0
+            self.raw._PHYSICAL_KEY_LAST_EDGE_AT[vk] -= 3.0
 
     def _press(self):
         win32_input.send_wetype_voice_key_combo_down(
@@ -996,6 +1004,99 @@ class WeTypeStaleLWinRecoveryTests(unittest.TestCase):
         self._old_raw_down()
         with self.assertRaises(win32_input.PhysicalKeyInUseError):
             win32_input.send_key_combo_down(("lwin",))
+        self.assertEqual(self.sent, [])
+
+    def test_mapped_switcher_recovers_stale_modifiers_in_one_wait(self):
+        stale = (0xA1, 0xA2, 0xA4, 0xA5, 0x5C)
+        for vk in (*stale, 0x0D):
+            self._old_raw_down(vk=vk)
+        trace = mock.Mock(enabled=True)
+        with mock.patch.object(win32_input, "_diagnostic_trace", trace), mock.patch.object(
+            win32_input.time, "sleep",
+        ) as wait:
+            win32_input.send_app_switcher()
+        self.assertEqual(self.sent, [
+            (0x11, False), (0x12, False), (0x09, False),
+            (0x09, True), (0x12, True), (0x11, True),
+        ])
+        wait.assert_called_once_with(win32_input._STALE_KEY_RECHECK_SECONDS)
+        self.assertEqual(self.observation.call_args_list, [mock.call(vk) for vk in stale] * 2)
+        self.assertEqual([call.kwargs["vk"] for call in trace.emit.call_args_list], list(stale))
+        self.assertTrue(all(not self.raw.physical_key_is_down(vk) for vk in stale))
+        self.assertTrue(self.raw.physical_key_is_down(0x0D))
+
+    def test_normal_mapping_and_held_ordinary_key_skip_recovery(self):
+        self._old_raw_down(vk=0xA4)
+        win32_input.send_arrow_right()
+        self.assertEqual(self.sent, [(0x27, False), (0x27, True)])
+        self._old_raw_down(vk=0x09)
+        with self.assertRaises(win32_input.PhysicalKeyInUseError):
+            win32_input.send_key_combo_tap(("tab",))
+        self.observation.assert_not_called()
+        self.assertTrue(self.raw.physical_key_is_down(0xA4))
+        self.assertTrue(self.raw.physical_key_is_down(0x09))
+
+    def test_switcher_does_not_clear_another_keyboard_or_a_recent_alt(self):
+        self._old_raw_down(vk=0xA4)
+        self.raw.record_physical_keyboard_event(
+            102, vkey=0xA4, make_code=0, flags=0, message=0x100,
+        )
+        self.raw.remove_physical_keyboard_device(102)
+        self.raw.record_physical_keyboard_event(
+            101, vkey=0xA5, make_code=0, flags=0, message=0x100,
+        )
+        with self.assertRaises(win32_input.PhysicalKeyInUseError):
+            win32_input.send_app_switcher()
+        self.observation.assert_not_called()
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.raw.physical_key_is_down(0xA4))
+        self.assertTrue(self.raw.physical_key_is_down(0xA5))
+
+    def test_switcher_keeps_protection_when_alt_is_down_or_unconfirmed(self):
+        self._old_raw_down(vk=0xA4)
+        for state in (True, None):
+            with self.subTest(state=state):
+                self.observation.side_effect = (False, state)
+                with self.assertRaises(win32_input.PhysicalKeyInUseError):
+                    win32_input.send_app_switcher()
+                self.assertTrue(self.raw.physical_key_is_down(0xA4))
+        self.assertEqual(self.sent, [])
+
+    def test_switcher_keeps_new_alt_edge_during_release_checks(self):
+        self._old_raw_down(vk=0xA5)
+
+        def press_again(_seconds):
+            self.raw.record_physical_keyboard_event(
+                101, vkey=0xA5, make_code=0, flags=0, message=0x100,
+            )
+
+        with mock.patch.object(win32_input.time, "sleep", side_effect=press_again):
+            with self.assertRaises(win32_input.PhysicalKeyInUseError):
+                win32_input.send_app_switcher()
+        self.assertEqual(self.sent, [])
+        self.assertTrue(self.raw.physical_key_is_down(0xA5))
+
+    def test_paste_recovers_alt_before_writing_clipboard(self):
+        self._old_raw_down(vk=0xA5)
+        writer = mock.Mock(return_value=42)
+        win32_input.paste_text(
+            "test text", _writer=writer, _target_query=lambda: (1, 2),
+            _sequence_query=lambda: 42,
+        )
+        writer.assert_called_once_with("test text")
+        self.assertEqual(self.sent, [(0x11, False), (0x56, False), (0x56, True), (0x11, True)])
+        self.assertFalse(self.raw.physical_key_is_down(0xA5))
+
+    def test_paste_recovery_does_not_write_when_focused_control_changes(self):
+        self._old_raw_down(vk=0xA5)
+        writer = mock.Mock(return_value=42)
+        target = mock.Mock(side_effect=[(1, 2), (1, 3)])
+        with self.assertRaisesRegex(OSError, "target changed before clipboard write"):
+            win32_input.paste_text(
+                "test text", _writer=writer, _target_query=target,
+                _sequence_query=lambda: 42,
+            )
+        writer.assert_not_called()
         self.assertEqual(self.sent, [])
 
 

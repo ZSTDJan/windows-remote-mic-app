@@ -983,7 +983,7 @@ class DesktopModeRoutingTests(_ArgvRestoringTestCase):
         self.assertEqual(len(notice_calls), 1)
         self.assertNotIn("private detail", notice_calls[0])
 
-    def test_frozen_desktop_opens_with_either_known_permission_state(self):
+    def test_frozen_desktop_authorizes_once_before_opening(self):
         from ovb_rc003 import settings_ui
 
         for elevated in (False, True):
@@ -1002,6 +1002,8 @@ class DesktopModeRoutingTests(_ArgvRestoringTestCase):
                 ) as query, mock.patch.object(
                     single_instance, "installer_maintenance_running", return_value=False
                 ) as maintenance, mock.patch.object(
+                    main_module.os, "startfile", create=True
+                ) as elevate, mock.patch.object(
                     main_module, "_register_current_hid_helper_consumer"
                 ) as register, mock.patch.object(
                     single_instance, "show_bridge_startup_blocked_notice"
@@ -1010,8 +1012,16 @@ class DesktopModeRoutingTests(_ArgvRestoringTestCase):
 
                 query.assert_called_once_with()
                 maintenance.assert_called_once_with()
-                register.assert_called_once_with()
-                settings_main.assert_called_once_with(**expected)
+                if elevated:
+                    elevate.assert_not_called()
+                    register.assert_called_once_with()
+                    settings_main.assert_called_once_with(**expected)
+                else:
+                    elevate.assert_called_once_with(
+                        sys.executable, mock.ANY, arguments[0] if arguments else "--settings"
+                    )
+                    register.assert_not_called()
+                    settings_main.assert_not_called()
                 notice.assert_not_called()
 
     def test_frozen_desktop_refuses_to_start_when_elevation_is_unknown(self):
@@ -1045,6 +1055,23 @@ class DesktopModeRoutingTests(_ArgvRestoringTestCase):
         self.assertEqual(len(notices), 1)
         self.assertIn("无法确认无线麦当前的权限状态", notices[0])
         self.assertNotIn("private detail", notices[0])
+
+    def test_frozen_desktop_stops_if_windows_authorization_is_cancelled(self):
+        from ovb_rc003 import settings_ui
+
+        with (
+            mock.patch.object(sys, "frozen", True, create=True),
+            mock.patch.object(hid_elevation_windows, "query_process_elevated", return_value=False),
+            mock.patch.object(single_instance, "installer_maintenance_running", return_value=False),
+            mock.patch.object(main_module.os, "startfile", side_effect=OSError(), create=True),
+            mock.patch.object(single_instance, "show_bridge_startup_blocked_notice") as notice,
+            mock.patch.object(settings_ui, "main") as settings_main,
+        ):
+            with self.assertRaises(SystemExit) as caught:
+                main_module._run_settings()
+        self.assertEqual(caught.exception.code, main_module.DESKTOP_PERMISSION_UNAVAILABLE_EXIT_CODE)
+        settings_main.assert_not_called()
+        self.assertIn("管理员授权", notice.call_args.args[0])
 
     def test_frozen_desktop_does_not_start_during_installer_maintenance(self):
         from ovb_rc003 import settings_ui

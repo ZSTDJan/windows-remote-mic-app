@@ -22,9 +22,9 @@ def notification(code, attribute=0x71):
     return b"\x1b" + attribute.to_bytes(2, "little") + bytes([code]) + bytes(7)
 
 
-def incomplete_notification(attribute=0x71, handle=0x31):
-    payload = struct.pack("<HH", 11, 4) + b"\x1b" + attribute.to_bytes(2, "little")
-    return struct.pack("<HH", handle | 0x2000, 15) + payload
+def incomplete_notification(attribute=0x71, handle=0x31, *, missing=8):
+    payload = struct.pack("<HH", 3 + missing, 4) + b"\x1b" + attribute.to_bytes(2, "little")
+    return struct.pack("<HH", handle | 0x2000, 7 + missing) + payload
 
 
 CAPTURE_DETAILS = {
@@ -128,6 +128,32 @@ class ReceiveTests(unittest.TestCase):
             {key: self.receiver.stop_details[key] for key in capture_details},
             capture_details,
         )
+
+    def test_header_only_before_proof_neither_breaks_nor_proves_source(self):
+        for missing in (8, 2, 1):
+            with self.subTest(missing=missing):
+                self.setUp()
+                self.receiver = ButtonReceiver(ENTITY, GENERATION, RADIO, self.now,
+                                               recover_in_place_report_sizes=(missing,))
+                header_only = incomplete_notification(missing=missing)
+                self.now += .01
+                self.assertEqual(self.receiver.feed(
+                    RADIO, GENERATION, 3, header_only, self.now, capture_details=CAPTURE_DETAILS,
+                ), [])
+                self.assertFalse(self.receiver.ready)
+                request = b"\x06\x01\x00\xff\xff\x00\x28" + self.receiver.marker.bytes[::-1]
+                self.feed(request, kind=4)
+                prior_stamp = self.receiver.last_source_time
+                self.now += .01
+                self.assertEqual(self.receiver.feed(
+                    RADIO, GENERATION, 3, incomplete_notification(handle=0x32, missing=missing),
+                    self.now, capture_details=CAPTURE_DETAILS,
+                ), [])
+                self.assertEqual(self.receiver.last_source_time, prior_stamp)
+                self.assertFalse(self.receiver.response)
+                self.feed(b"\x01\x06\x01\x00\x0a")
+                self.api()
+                self.assertTrue(self.receiver.ready)
 
     def test_post_ready_header_only_input_recovers_after_complete_neutral(self):
         diagnostics = []
