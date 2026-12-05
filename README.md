@@ -19,11 +19,9 @@
 
 ## 下载与版本
 
-**[下载测试版 1.0.127](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.127-candidate.127/RemoteMicRC003-1.0.127-candidate.127-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.127-candidate.127) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.127-candidate.127/SHA256SUMS.txt)
+**[下载正式版 1.0.129](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.129/RemoteMicRC003-1.0.129-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.129) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.129/SHA256SUMS.txt)
 
-**[下载正式版 1.0.111](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.111/RemoteMicRC003-1.0.111-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.111) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.111/SHA256SUMS.txt)
-
-当前正式版为 **1.0.111**。本版调整了谷歌遥控器的语音启动和停止流程，并补充接收诊断报告。9450 开机首按效果待实测。
+当前正式版为 **1.0.129**。本版增加小米 2 Pro 增强按键，补充谷歌遥控器在 Windows 10 1809 上的收键检查，并更新微信、豆包的语音启停。部分 Windows 10 环境的谷歌按键和语音识别仍待实测。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
