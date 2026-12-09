@@ -4,24 +4,19 @@
 
 支持按键单击、双击、长按映射，适配小米遥控器2 Pro 和图示谷歌 Chromecast 遥控器，可配合搜狗、微信、豆包和 Chatterfly 使用。QQ 群：89641716。
 
-| 谷歌遥控器按键映射 | 小米遥控器按键映射 |
-| --- | --- |
-| ![谷歌遥控器按键设置界面](docs/screenshots/google-buttons.jpg) | ![小米遥控器按键设置界面](docs/screenshots/xiaomi-buttons.jpg) |
-
 ![图示谷歌与小米遥控器实物对比](docs/images/remote-comparison.png)
 
-设备参考：
+支持的设备
 
-- 小米遥控器2 Pro：参考价约 65–99 元，Type-C 充电；仅支持按住型，单次录音限制在 60 秒内。
-- 图示谷歌遥控器：参考价约 15 元，支持按住型和开关型；可录制超过 60 秒，开关型可设置自动结束时长。
+- 小米遥控器 2 Pro 支持按住说话，单次录音限 60 秒。
+- 图示谷歌 Chromecast 遥控器支持按住型和开关型。开关型可设置自动结束时长。
 - 谷歌遥控器版本较多，购买前请核对电池仓内的型号信息；其它版本的兼容性不能仅凭外观判断。
-- 图示谷歌款购自某多多平台「金利达数码科技大全」，仅作型号参考，无利益关联。
 
 ## 下载与版本
 
-**[下载正式版 1.0.111](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.111/RemoteMicRC003-1.0.111-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.111) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.111/SHA256SUMS.txt)
+**[下载正式版 1.0.129](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.129/RemoteMicRC003-1.0.129-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.129) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.129/SHA256SUMS.txt)
 
-当前正式版为 **1.0.111**。本版调整了谷歌遥控器的语音启动和停止流程，并补充接收诊断报告。9450 开机首按效果待实测。
+当前正式版为 **1.0.129**。本版增加小米 2 Pro 增强按键，补充谷歌遥控器在 Windows 10 1809 上的收键检查，并更新微信、豆包的语音启停。部分 Windows 10 环境的谷歌按键和语音识别仍待实测。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
@@ -51,7 +46,7 @@
 1. 在 Windows 蓝牙设置中配对遥控器。
 2. 打开无线麦，进入“设备”页。
 3. 点“选择设备”，选中刚配对的遥控器并点“使用此设备”。
-4. 点“启动服务”，查看连接状态；如有未就绪提示，按页面说明处理。
+4. 点“连接遥控”，查看连接状态。如有未就绪提示，按页面说明处理。
 5. 连接后按一次方向键，确认能控制电脑。
 
 需要自定义按键时：
@@ -121,7 +116,7 @@
 <details>
 <summary>开发与技术资料</summary>
 
-Windows 客户端的运行、构建和技术说明见 [开发者文档](apps/windows/rc003/README.md)。
+Windows 客户端的源码运行与测试说明见 [参与贡献](CONTRIBUTING.md)。
 元素导航的独立项目 OrthoFocus 见 [项目说明](apps/windows/orthofocus/README.md)。
 
 </details>

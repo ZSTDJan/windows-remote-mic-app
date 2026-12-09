@@ -30,9 +30,7 @@ $env:PYTHONIOENCODING = 'utf-8'
 .\.venv\Scripts\python.exe -m unittest discover -s tests -t . -p 'test_*.py' -v
 ```
 
-完整构建、真机验收和发布不是每个改动的默认步骤。验证深度按
-[`VALIDATION-AND-DELIVERY.md`](apps/windows/rc003/VALIDATION-AND-DELIVERY.md)
-选择，真实 RC003、语音输入、音频端点和长期运行仍需人工检查。
+验证改动直接影响的使用流程。实体遥控器、语音输入和音频端点需要实机确认。
 
 ## 提交修改
 
