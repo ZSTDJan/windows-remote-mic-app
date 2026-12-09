@@ -16,6 +16,15 @@ LIMITS = (60, 120, 180, 300, 600)
 DEFAULT_LIMIT = 120
 START_TIMEOUT = 10.0
 STOP_TIMEOUT = 5.0
+# A session whose stop handshake never confirmed is fail-closed and stays
+# 'blocked' forever (a timeout must not turn an unknown mic into idle). The
+# remote firmware can remain convinced the ATVV session is open and stop
+# emitting AUDIO_START; no button on the PC side can then re-enter recording.
+# Only rebuilding the BLE/receiver session clears that split-brain state. This
+# is how long 'blocked' may persist, with no fresh audio, before the enclosing
+# worker requests a session rebuild. It is deliberately far above STOP_TIMEOUT
+# so an ordinary in-flight cleanup never trips it.
+BLOCKED_SESSION_REBUILD_TIMEOUT = 20.0
 QUIET_SECONDS = .3
 EXTEND_SECONDS = 20.0  # Internal protocol maintenance, never a UI preference.
 _HOLD_HANDOFF_PACKETS = 128  # Leave room in the host's 256-event queue for control/live data.
@@ -44,9 +53,26 @@ def parse_start_epoch(data):
 
 
 def supported_capabilities(payload):
+    """Validate an ATVV v1.0 CAPS_RESP notification.
+
+    Layout: 0x0b | version (2) | codecs (1) | interaction (1) | frame size (2).
+    ``payload[3]`` is the codec bitmap (bit1 = IMA ADPCM 16 kHz) and
+    ``payload[4]`` the interaction bitmap (bit0 = push-to-talk, bit1 =
+    hands-free). The interaction byte must be non-zero: a remote answering
+    interaction=0 accepts the session but never emits MIC stage events, which
+    is indistinguishable from a voice key that does nothing.
+
+    Some Chromecast remotes (VID 18d1:9450, revision 0110) answer with ten
+    bytes — the canonical nine-byte record plus one trailing byte. The
+    canonical fields keep their offsets, so only that trailing byte is dropped
+    here; every other length still fails closed.
+    """
+    if isinstance(payload, bytes) and len(payload) == 10 and payload[:1] == b"\x0b":
+        payload = payload[:9]
     return (isinstance(payload, bytes) and len(payload) == 9
             and payload[:3] == b"\x0b\x01\x00" and payload[3] & 2 != 0
-            and payload[4] == 3 and 1 <= int.from_bytes(payload[5:7], "big") <= 512)
+            and payload[4] & 0x03 != 0
+            and 1 <= int.from_bytes(payload[5:7], "big") <= 512)
 
 
 # A bounded diagnostic vocabulary shared by the receiver and parent. It carries
@@ -374,6 +400,37 @@ class Recording:
             self.state, self.reason = "blocked", "device_stop_unconfirmed"
             return [self._effect("state", "blocked")]
         return self.finish(now, "device_command_failed")
+
+    def abandon_for_session_rebuild(self):
+        """Drop device-stream liability because the whole session is rebuilt.
+
+        The GATT handles die with the receiver session, so there is nothing
+        left to close individually. This deliberately does NOT move state to
+        'idle' and emits no host/audio effects: the fail-closed decision and
+        hotkey ownership stay with the host until the new session's cleanup.
+        """
+        self.stream = None
+        self.possible_open = False
+        self.open_pending = False
+        self._clear_hold_start()
+        return []
+
+    def session_stalled(self, now):
+        """True when a fail-closed cleanup left the session unusably stuck.
+
+        'blocked' has no in-session recovery by design: turning an unknown mic
+        state into idle could forward audio from a still-open remote mic or leave
+        a host hotkey pressed. Once it has persisted well past STOP_TIMEOUT with
+        no fresh audio, the only safe recovery is to rebuild the whole receiver
+        session (see BLOCKED_SESSION_REBUILD_TIMEOUT). This never changes state;
+        it only asks the owner to tear down and reconnect.
+        """
+        if self.state != "blocked" or self.shutting_down:
+            return False
+        # No new audio for the whole window: any late packet or host release
+        # that can settle cleanup on its own wins before we rebuild.
+        return (now - self.phase_at >= BLOCKED_SESSION_REBUILD_TIMEOUT
+                and now - self.last_audio >= BLOCKED_SESSION_REBUILD_TIMEOUT)
 
     def tick(self, now):
         self._clock(now)

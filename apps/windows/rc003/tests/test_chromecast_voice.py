@@ -11,7 +11,8 @@ import subprocess
 import sys
 import tempfile
 
-from ovb_rc003.chromecast_voice import Recording, Effect, LIMITS, DEFAULT_LIMIT, GET_CAPABILITIES
+from ovb_rc003.chromecast_voice import (Recording, Effect, LIMITS, DEFAULT_LIMIT,
+                                        GET_CAPABILITIES, supported_capabilities)
 from ovb_rc003.chromecast_voice_host import VoiceHost
 from ovb_rc003.audio_playback_worker import PlaybackWriteWorker
 from ovb_rc003 import voice_controller, chromecast_channel as channel, win32_input, raw_input_windows
@@ -26,6 +27,26 @@ CAPS = bytes((11, 1, 0, 2, 3, 0, 160, 0, 0))
 def reply_caps(receiver, command):
     if command == GET_CAPABILITIES:
         receiver.notification(0x3f, CAPS, time.monotonic())
+
+
+class CapabilitiesTests(unittest.TestCase):
+    def test_canonical_nine_byte_record_is_accepted(self):
+        self.assertTrue(supported_capabilities(CAPS))
+
+    def test_ten_byte_record_from_chromecast_remote_is_accepted(self):
+        # VID 18d1:9450 revision 0110 appends one trailing byte to the record.
+        self.assertTrue(supported_capabilities(CAPS + b"\x00"))
+
+    def test_ten_byte_record_still_requires_the_canonical_prefix(self):
+        self.assertFalse(supported_capabilities(b"\x0c" + CAPS[1:] + b"\x00"))
+
+    def test_zero_interaction_stays_unsupported(self):
+        self.assertFalse(supported_capabilities(CAPS[:4] + b"\x00" + CAPS[5:]))
+        self.assertFalse(supported_capabilities(CAPS[:4] + b"\x00" + CAPS[5:] + b"\x00"))
+
+    def test_other_lengths_stay_rejected(self):
+        for payload in (b"", CAPS[:8], CAPS + b"\x00\x00"):
+            self.assertFalse(supported_capabilities(payload))
 
 
 class RecordingTests(unittest.TestCase):
@@ -1404,6 +1425,75 @@ assert not warnings, warnings
             result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True,
                                     text=True, encoding="utf-8", timeout=30)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class BlockedSessionRebuildTests(unittest.TestCase):
+    """A fail-closed stuck cleanup must trigger a session rebuild, not a fake idle."""
+
+    def _blocked_gate(self):
+        # host startup fails, STOP arrives, then the STOP_TIMEOUT clock expires
+        # exactly like the real stuck-session trace (confirmed=false).
+        gate = Recording()
+        gate.control(PHYSICAL, 1)
+        gate.host_result(1, False, 1.1)
+        gate.control(STOP, 1.2)
+        gate.tick(1.2 + 6)
+        self.assertEqual(gate.state, "blocked")
+        return gate
+
+    def test_stalled_only_after_rebuild_timeout_and_quiet_audio(self):
+        from ovb_rc003.chromecast_voice import BLOCKED_SESSION_REBUILD_TIMEOUT
+        gate = self._blocked_gate()
+        # phase_at stays at the failed host start; the rebuild clock runs from there.
+        self.assertFalse(gate.session_stalled(gate.phase_at + 1))
+        self.assertFalse(gate.session_stalled(gate.phase_at + BLOCKED_SESSION_REBUILD_TIMEOUT - 1))
+        self.assertTrue(gate.session_stalled(gate.phase_at + BLOCKED_SESSION_REBUILD_TIMEOUT))
+
+    def test_recent_audio_postpones_rebuild(self):
+        from ovb_rc003.chromecast_voice import BLOCKED_SESSION_REBUILD_TIMEOUT
+        gate = self._blocked_gate()
+        blocked_at = gate.phase_at
+        deadline = blocked_at + BLOCKED_SESSION_REBUILD_TIMEOUT
+        # Fresh audio anywhere in the window proves the mic may still be
+        # settling, so the rebuild is postponed until that audio is also quiet.
+        gate.last_audio = deadline - 1
+        self.assertFalse(gate.session_stalled(deadline))
+        gate.last_audio = deadline - BLOCKED_SESSION_REBUILD_TIMEOUT
+        self.assertTrue(gate.session_stalled(deadline))
+
+    def test_non_blocked_states_never_stall(self):
+        gate = Recording()
+        self.assertFalse(gate.session_stalled(100))
+        gate.control(PHYSICAL, 1)
+        gate.host_result(1, True, 1.1)
+        self.assertEqual(gate.state, "recording")
+        self.assertFalse(gate.session_stalled(100))
+        gate.finish(2)
+        self.assertEqual(gate.state, "stopping")
+        self.assertFalse(gate.session_stalled(100))
+
+    def test_shutdown_never_requests_rebuild(self):
+        from ovb_rc003.chromecast_voice import BLOCKED_SESSION_REBUILD_TIMEOUT
+        gate = self._blocked_gate()
+        gate.finish(8.2, "receiver_stop", shutdown=True)
+        self.assertTrue(gate.shutting_down)
+        self.assertFalse(gate.session_stalled(8.2 + BLOCKED_SESSION_REBUILD_TIMEOUT))
+
+    def test_abandon_drops_stream_but_keeps_blocked_and_emits_nothing(self):
+        gate = self._blocked_gate()
+        # Give it an outstanding software-open liability like the real trace.
+        gate.stream = (0, 0)
+        gate.possible_open = True
+        self.assertEqual(gate.abandon_for_session_rebuild(), [])
+        self.assertIsNone(gate.stream)
+        self.assertFalse(gate.possible_open)
+        self.assertEqual(gate.state, "blocked")  # never pretend idle
+        # No device/host effect: the whole GATT session is being torn down.
+        self.assertEqual(gate.finish(100, "receiver_stop", shutdown=True), [])
+
+    def test_stalled_reason_is_recoverable_and_diagnosable(self):
+        self.assertIn(channel.VOICE_SESSION_STALLED, channel.RECOVERABLE_RECEIVE_REASONS)
+        self.assertIn(channel.VOICE_SESSION_STALLED, channel.DIAGNOSTIC_REASONS)
 
 
 if __name__ == "__main__":

@@ -35,6 +35,11 @@ _DOUBAO_0927_HOOK_LAYOUT = (0x7829E0, 0x782B12, 0x782B18, 0x7837DA, 0x38)
 # callback's stack layout in this rewritten callback.
 _DOUBAO_09320_HOOK_LAYOUT = (0x7CD5A0, 0x7CE5B2, 0x7CE5B8, 0, 0)
 _DOUBAO_10023_HOOK_LAYOUT = (0x7DDD90, 0x7DF19D, 0x7DF1A3, 0, 0)
+# 1.1.1.13 keeps 1.0.0.23's forward-only callback shape: the same
+# `sub rsp,0xAB0` stack frame and one shared CallNextHookEx exit. Its prologue
+# drops the 3-byte `4C 8B DC` (mov r11,rsp) prefix; the forward call/cleanup
+# bytes are identical apart from the relocated CallNextHookEx IAT operand.
+_DOUBAO_11113_HOOK_LAYOUT = (0x7ED413, 0x7EE81D, 0x7EE823, 0, 0)
 _VERIFIED_IME_SERVICE_BUILDS = {
     "94b17bdca571ac3cd2dafa687b4cb8e3a789cda9d044276483003b0a9e8f77a6":
         _DOUBAO_0900_HOOK_LAYOUT,
@@ -46,6 +51,8 @@ _VERIFIED_IME_SERVICE_BUILDS = {
         _DOUBAO_09320_HOOK_LAYOUT,
     "fee3566aeb39913707b0afe6afd1c4e0ab84d5c676bf3abe1f9ea265d878cec3":
         _DOUBAO_10023_HOOK_LAYOUT,
+    "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2":
+        _DOUBAO_11113_HOOK_LAYOUT,
 }
 # These gates belong to the same exact build as the callback, not just the
 # same version label. Both are checked in loaded memory before any hook.
@@ -73,6 +80,10 @@ _VERIFIED_FORWARD_ONLY_SIGNATURES = {
     _DOUBAO_10023_HOOK_LAYOUT: (
         bytes.fromhex("4C 8B DC 53 56 57 41 54 41 55 41 56 41 57 48 81 EC B0 0A 00 00"),
         bytes.fromhex("FF 15 7D 72 DE 00 48 8B D8 48 8D 8C 24 20 07 00 00 E8 1D 88 FF FF 48 8B C3"),
+    ),
+    _DOUBAO_11113_HOOK_LAYOUT: (
+        bytes.fromhex("53 56 57 41 54 41 55 41 56 41 57 48 81 EC B0 0A 00 00 49 C7"),
+        bytes.fromhex("FF 15 C5 AB E9 00 48 8B D8 48 8D 8C 24 20 07 00 00 E8 1D 88 FF FF 48 8B"),
     ),
 }
 _VERIFIED_VOICE_STOP_BUILDS = {
@@ -106,6 +117,13 @@ _VERIFIED_VOICE_STOP_BUILDS = {
         "8fa4b16de76d88d179d8e1133eaa18652a665c51abe086060ce0b88dff0ea67b",
         # 1.0.0.23's native stop path still sends command 0x3E9/source 1;
         # the handler retains the same source-1 bypass of the 800-ms guard.
+        1,
+    ),
+    "b8c5184e99c0c748329705cba9b884f370eee4cf89238fdfa9573432cd904dec": (
+        "18b9ee6f4ace0bbf5d3619c2a8a2c9fa8db8027ba568a6d6960f6a54b2d380b2",
+        "1c17c152f8d70d01c217ce63045de9b44b80607ee849a08f11c6af5a72a6c13c",
+        # 1.1.1.13 keeps the 1.0.0.23 native command 0x3E9/source 1 fast-stop
+        # path; rpc.dll and doubaoime-rpc-new.dll are the same build here.
         1,
     ),
 }
