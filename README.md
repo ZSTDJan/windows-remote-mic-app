@@ -14,9 +14,9 @@
 
 ## 下载与版本
 
-**[下载正式版 1.0.129](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.129/RemoteMicRC003-1.0.129-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.129) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.129/SHA256SUMS.txt)
+**[下载正式版 1.0.133](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.133/RemoteMicRC003-1.0.133-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.133) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.133/SHA256SUMS.txt)
 
-当前正式版为 **1.0.129**。本版增加小米 2 Pro 增强按键，补充谷歌遥控器在 Windows 10 1809 上的收键检查，并更新微信、豆包的语音启停。部分 Windows 10 环境的谷歌按键和语音识别仍待实测。
+当前正式版为 **1.0.133**。可用同一个话筒键调用 WorkBuddy、豆包电脑版和 Codex 的自带语音（按住型），更新豆包和微信输入法适配，并修复新配置首次保存失败。新版本输入法的实际开麦、停麦和上屏仍待验证。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
