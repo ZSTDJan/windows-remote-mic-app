@@ -192,6 +192,33 @@ class RouterTests(unittest.TestCase):
         self.assertEqual(recorder.calls, [])
 
 
+class FocusTargetTests(unittest.TestCase):
+    """TRIGGER_FOCUS only activates a window; the microphone pipeline speaks."""
+
+    def test_focus_targets_are_registered_and_declare_a_band(self) -> None:
+        for target_id in (targets.TARGET_DOUBAO_VOICE, targets.TARGET_CODEX):
+            with self.subTest(target=target_id):
+                target = targets.target_for(target_id)
+                self.assertEqual(target.trigger, targets.TRIGGER_FOCUS)
+                self.assertGreater(target.composer_band, 0)
+                self.assertEqual(targets.release_action(target), "none")
+
+    def test_focus_trigger_is_a_valid_shape(self) -> None:
+        self.assertIn(targets.TRIGGER_FOCUS, targets.VALID_TRIGGERS)
+
+    def test_activate_refuses_a_click_target(self) -> None:
+        session = targets.AppVoiceSession()
+        self.assertFalse(session.activate(targets.TARGET_HERMES))
+        self.assertIsInstance(session.last_error, targets.AppVoiceTargetError)
+
+    def test_activate_is_not_reachable_through_press(self) -> None:
+        # A focus target must never be driven by the click/hotkey press path,
+        # otherwise a second voice session would start behind the pipeline.
+        session = targets.AppVoiceSession()
+        session.target = lambda target_id: targets.target_for(targets.TARGET_DOUBAO_VOICE)  # type: ignore[assignment]
+        self.assertFalse(session.press(targets.TARGET_DOUBAO_VOICE))
+
+
 class MappingTests(unittest.TestCase):
     """The binding file must carry the chosen target without loosening the schema."""
 

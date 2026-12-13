@@ -4627,6 +4627,34 @@ class RC003App:
                     self._app_voice_button,
                 )
                 return
+            if self._is_focus_voice_target(action.voice_target):
+                # "Front half" only: activate the window, then let the ordinary
+                # microphone pipeline speak into it. Nothing about the target
+                # application's own voice implementation is assumed.
+                if not self._app_voice.session.activate(action.voice_target):
+                    self._logger.warning(
+                        "app voice focus failed: target=%s error=%s",
+                        action.voice_target,
+                        self._app_voice.session.last_error,
+                    )
+                    return
+                self._logger.info(
+                    "app voice focus: button=%s target=%s caret=%s launched=%s",
+                    button_id,
+                    action.voice_target,
+                    self._app_voice.session.last_composer,
+                    self._app_voice.session.last_launched,
+                )
+                with self._voice_shortcut.lock:
+                    started = self._handle_mic_button_pressed(send_device_open=False)
+                if not started:
+                    self._logger.warning(
+                        "app voice focus could not start the voice pipeline: target=%s",
+                        action.voice_target,
+                    )
+                    return
+                self._app_voice_button = button_id
+                return
             if not self._app_voice.request_press(action.voice_target):
                 return
             self._app_voice_button = button_id
@@ -4637,8 +4665,22 @@ class RC003App:
         if self._app_voice_button != button_id:
             return
         self._app_voice_button = None
+        if self._is_focus_voice_target(action.voice_target):
+            with self._voice_shortcut.lock:
+                self._release_hold_voice_on_physical_release_locked(
+                    "app voice button release"
+                )
+            self._logger.info("app voice release: button=%s", button_id)
+            return
         self._app_voice.request_release()
         self._logger.info("app voice release: button=%s", button_id)
+
+    def _is_focus_voice_target(self, target_id: str) -> bool:
+        try:
+            target = self._app_voice.session.target(target_id)
+        except app_voice_targets.AppVoiceTargetError:
+            return False
+        return target.trigger == app_voice_targets.TRIGGER_FOCUS
 
     def _end_button_mouse_hold(self, owner: object) -> None:
         with self._button_action_lock:

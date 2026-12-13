@@ -39,11 +39,19 @@ TRIGGER_HOTKEY = "hotkey"
 TRIGGER_HOLD = "hold"
 TRIGGER_CLICK = "click"
 TRIGGER_NATIVE = "native"
+# Only bring the application forward and put the caret in its composer. The
+# speaking itself is done by the existing microphone pipeline (the configured
+# voice program), which types into whatever window is focused at that moment.
+TRIGGER_FOCUS = "focus"
 
-VALID_TRIGGERS = frozenset({TRIGGER_HOTKEY, TRIGGER_HOLD, TRIGGER_CLICK, TRIGGER_NATIVE})
+VALID_TRIGGERS = frozenset(
+    {TRIGGER_HOTKEY, TRIGGER_HOLD, TRIGGER_CLICK, TRIGGER_NATIVE, TRIGGER_FOCUS}
+)
 
 # Targets.
 TARGET_DOUBAO = "doubao"
+TARGET_DOUBAO_VOICE = "doubao_voice"
+TARGET_CODEX = "codex"
 TARGET_HERMES = "hermes"
 TARGET_DSH = "dsh"
 TARGET_QQ = "qq"
@@ -73,6 +81,8 @@ class AppVoiceTarget:
     launch_timeout: float = _DEFAULT_LAUNCH_TIMEOUT
     ready_delay: float = _DEFAULT_READY_DELAY
     control_timeout: float = _DEFAULT_CONTROL_TIMEOUT
+    # For TRIGGER_FOCUS: how far above the window's bottom edge the composer sits.
+    composer_band: int = 140
     note: str = ""
 
 
@@ -85,6 +95,25 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("豆包",),
         note="由无线麦现有的豆包原生通道驱动，本模块只负责切前台。",
+    ),
+    AppVoiceTarget(
+        target_id=TARGET_DOUBAO_VOICE,
+        display_name="豆包（自动切前台）",
+        process_names=("Doubao.exe",),
+        trigger=TRIGGER_FOCUS,
+        window_class_hints=("Chrome_WidgetWin_1",),
+        window_title_hints=("豆包",),
+        composer_band=95,
+        note="只把豆包切到前台并把光标点进输入框，随后的说话交给已配置的语音程序。",
+    ),
+    AppVoiceTarget(
+        target_id=TARGET_CODEX,
+        display_name="Codex（自动切前台）",
+        process_names=("Codex.exe", "codex.exe", "Codex++.exe"),
+        trigger=TRIGGER_FOCUS,
+        window_class_hints=("Chrome_WidgetWin_1",),
+        window_title_hints=("Codex",),
+        note="同上；Codex 自己通常没有语音按钮，靠输入法把识别结果打进它的输入框。",
     ),
     AppVoiceTarget(
         target_id=TARGET_HERMES,
@@ -343,6 +372,17 @@ def _window_area(hwnd: int) -> int:
     if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
         return 0
     return max(0, rect.right - rect.left) * max(0, rect.bottom - rect.top)
+
+
+def window_rect(hwnd: int) -> tuple[int, int, int, int]:
+    """Return ``(left, top, right, bottom)`` of a window in screen coordinates."""
+
+    from ctypes import wintypes
+
+    rect = wintypes.RECT()
+    if not ctypes.windll.user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise TargetWindowNotFoundError("window rectangle is unavailable")
+    return rect.left, rect.top, rect.right, rect.bottom
 
 
 def find_window(
@@ -814,6 +854,13 @@ def hotkey_tokens(target: AppVoiceTarget) -> tuple[str, ...]:
     return tuple(part for part in raw.split("+") if part)
 
 
+_EDIT_CONTROL_TYPE = 50004
+_DOCUMENT_CONTROL_TYPE = 50030
+
+
+
+
+
 # --------------------------------------------------------------------------
 # Session facade used by the app and by the probe script
 # --------------------------------------------------------------------------
@@ -828,6 +875,7 @@ class AppVoiceSession:
         self._active_hwnd: Optional[int] = None
         self.last_error: Optional[BaseException] = None
         self.last_launched = False
+        self.last_composer = ""
 
     @property
     def active_target(self) -> Optional[AppVoiceTarget]:
@@ -862,6 +910,50 @@ class AppVoiceSession:
             f"{target.display_name} could not be brought to the foreground"
         )
 
+    def activate(self, target_id: object) -> bool:
+        """Bring the target forward and put the caret in its composer.
+
+        This is the TRIGGER_FOCUS half only: it never speaks. The caller runs
+        the existing microphone pipeline afterwards, so the configured voice
+        program types into the window that is focused at that moment.
+        """
+
+        self.last_error = None
+        self.last_launched = False
+        self.last_composer = ""
+        try:
+            target = self.target(target_id)
+            if target.trigger != TRIGGER_FOCUS:
+                raise AppVoiceTargetError(
+                    f"{target.display_name} does not use the focus trigger"
+                )
+            hwnd, launched = ensure_window(target)
+            self.last_launched = launched
+            self._focus_or_raise(target, hwnd)
+            # Enumerating every element of a Chromium window (FindAll over
+            # descendants) can take minutes and never returns on a large chat
+            # tree, so the composer is addressed by geometry: the input row of
+            # every supported client sits a fixed distance above the window's
+            # bottom edge.
+            window = window_rect(hwnd)
+            if target.composer_band > 0:
+                self.last_composer = "band"
+                _move_cursor(
+                    window[0] + (window[2] - window[0]) // 2,
+                    window[3] - target.composer_band,
+                )
+                time.sleep(0.05)
+                _send_mouse(_MOUSEEVENTF_LEFTDOWN)
+                time.sleep(0.04)
+                _send_mouse(_MOUSEEVENTF_LEFTUP)
+                time.sleep(0.12)
+            else:
+                self.last_composer = "window-focus"
+            return True
+        except BaseException as error:  # noqa: BLE001 - reported through last_error
+            self.last_error = error
+            return False
+
     def press(self, target_id: object) -> bool:
         """Hold/start the target's own voice entry. Returns True on success."""
 
@@ -872,6 +964,10 @@ class AppVoiceSession:
             if target.trigger == TRIGGER_NATIVE:
                 raise AppVoiceTargetError(
                     f"{target.display_name} is driven by the built-in provider, not this module"
+                )
+            if target.trigger == TRIGGER_FOCUS:
+                raise AppVoiceTargetError(
+                    f"{target.display_name} only supports activation; use AppVoiceSession.activate"
                 )
             hwnd, launched = ensure_window(target)
             self.last_launched = launched

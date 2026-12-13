@@ -50,6 +50,8 @@ _OPEN_APPLICATION_DISPLAY = f"打开{product_identity.DISPLAY_NAME}"
 # ``app_voice_targets`` at press time, so adding an application never changes
 # the settings schema.
 APP_VOICE_OPTIONS = {
+    "豆包 语音（自动切前台）": "doubao_voice",
+    "Codex 语音（自动切前台）": "codex",
     "微信 语音转文字（按住 Ctrl+Win）": "wechat",
     "微信 语音消息（按住右 Alt）": "wechat_voice",
     "QQ 语音输入文字（按住）": "qq",
