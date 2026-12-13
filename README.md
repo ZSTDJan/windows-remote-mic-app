@@ -90,8 +90,6 @@
 - 按住型：按住说话，松开结束。
 - 开关型：按一次开始，再按一次结束。
 
-![输入法快捷键与虚拟麦克风配置教程](docs/screenshots/voice-configuration-example.jpg)
-
 快捷键注意（搜狗、微信和豆包）：
 
 - 避开 Windows 和其它软件已占用的组合键。
@@ -101,11 +99,9 @@
 
 ## 界面介绍
 
-| 1. 设备：选择遥控器、查看连接状态 | 2. 谷歌按键映射：设置单击、双击、长按 |
-| --- | --- |
-| ![无线麦设备界面](docs/screenshots/device-overview.jpg) | ![谷歌遥控器按键设置界面](docs/screenshots/google-buttons.jpg) |
-| 3. 小米按键映射：设置单击、双击、长按 | 4. 语音：选择输入法和快捷键 |
-| ![小米遥控器按键设置界面](docs/screenshots/xiaomi-buttons.jpg) | ![无线麦语音界面](docs/screenshots/voice-overview.jpg) |
+| 1. 设备连接与状态 | 2. 谷歌按键映射 | 3. 小米按键映射 |
+| --- | --- | --- |
+| ![无线麦设备界面](docs/screenshots/device-overview.jpg) | ![谷歌遥控器按键设置界面](docs/screenshots/google-buttons.jpg) | ![小米遥控器按键设置界面](docs/screenshots/xiaomi-buttons.jpg) |
 
 ## 交流与反馈
 

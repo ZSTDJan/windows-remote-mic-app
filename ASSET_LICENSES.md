@@ -40,10 +40,8 @@ compatible device and do not imply endorsement.
 ## Windows application screenshots
 
 - Files: `docs/screenshots/settings-buttons.png`,
-  `docs/screenshots/settings-connection.png`, and
-  `docs/screenshots/settings-voice.png`, plus the annotated configuration
-  examples `docs/screenshots/device-ready-status.jpg` and
-  `docs/screenshots/voice-configuration-example.jpg`
+  `docs/screenshots/settings-connection.png`, and the annotated configuration
+  example `docs/screenshots/device-ready-status.jpg`
 - Origin: captured by the repository maintainer from this repository's own
   Windows application on a personally controlled test system
 - Private data: the published copies contain no user identity, local file
@@ -59,9 +57,8 @@ do not imply inclusion in, sponsorship of, or endorsement of this project.
 ## Homepage interface screenshots
 
 - Files: `docs/screenshots/google-buttons.jpg`,
-  `docs/screenshots/xiaomi-buttons.jpg`,
-  `docs/screenshots/device-overview.jpg`, and
-  `docs/screenshots/voice-overview.jpg`
+  `docs/screenshots/xiaomi-buttons.jpg`, and
+  `docs/screenshots/device-overview.jpg`
 - Origin: application screenshots supplied by the repository maintainer on
   2026-09-24 for the public GitHub homepage
 - Modification: dark outer corner pixels were replaced with white and the
