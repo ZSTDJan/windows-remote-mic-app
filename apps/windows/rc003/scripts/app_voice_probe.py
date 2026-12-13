@@ -71,6 +71,10 @@ def main(argv: list[str] | None = None) -> int:
     session.add_argument("--query", default="")
     session.add_argument("--submit", action="store_true")
 
+    step = sub.add_parser("step", help="flip to the previous/next conversation")
+    step.add_argument("target")
+    step.add_argument("direction", choices=("prev", "next"))
+
     args = parser.parse_args(argv)
     session_state = _session(args)
 
@@ -102,8 +106,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "session":
         target = session_state.target(args.target)
-        ok = session_state.press_session(target, args.query, submit=args.submit)
+        ok = session_state.open_session_search(target, args.query, submit=args.submit)
         return _print_result(ok, session_state)
+
+    if args.command == "step":
+        return _print_result(
+            session_state.step_session(args.target, args.direction), session_state
+        )
 
     return 2
 

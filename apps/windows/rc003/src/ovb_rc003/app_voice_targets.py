@@ -59,6 +59,9 @@ TARGET_WECHAT = "wechat"
 TARGET_WECHAT_VOICE = "wechat_voice"
 
 _POLL_SECONDS = 0.15
+# The conversation-search dialog needs a moment before its input takes focus;
+# typing at 0.35s after the chord left the query on the floor (measured once).
+_SESSION_SEARCH_SETTLE_SECONDS = 0.75
 _DEFAULT_LAUNCH_TIMEOUT = 12.0
 _DEFAULT_READY_DELAY = 0.9
 _DEFAULT_CONTROL_TIMEOUT = 2.5
@@ -77,7 +80,14 @@ class AppVoiceTarget:
     window_title_hints: tuple[str, ...] = ()
     control_names: tuple[str, ...] = ()
     hotkey: str = ""
-    session_hotkey: str = ""
+    # Conversation switching. Clients expose different things: most keep a
+    # searchable chat list behind a chord, Codex exposes "previous/next chat"
+    # instead, and several expose nothing at all.  An empty value means "not
+    # verified yet" - the callers refuse instead of guessing, because a wrong
+    # chord is typed straight into whatever editor is focused.
+    session_search: str = ""
+    session_prev: str = ""
+    session_next: str = ""
     launch_timeout: float = _DEFAULT_LAUNCH_TIMEOUT
     ready_delay: float = _DEFAULT_READY_DELAY
     control_timeout: float = _DEFAULT_CONTROL_TIMEOUT
@@ -94,6 +104,11 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         trigger=TRIGGER_NATIVE,
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("豆包",),
+        # Source: 豆包工作客户端 → 设置 → 快捷键设置 (read off the live app):
+        # 搜索对话 Ctrl+G / 上一个对话 Ctrl+Shift+' / 下一个对话 Ctrl+Shift+;
+        session_search="lctrl+g",
+        session_prev="lctrl+lshift+'",
+        session_next="lctrl+lshift+;",
         note="由无线麦现有的豆包原生通道驱动，本模块只负责切前台。",
     ),
     AppVoiceTarget(
@@ -104,6 +119,10 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("豆包",),
         composer_band=95,
+        # Same app, same chords as TARGET_DOUBAO above.
+        session_search="lctrl+g",
+        session_prev="lctrl+lshift+'",
+        session_next="lctrl+lshift+;",
         note="只把豆包切到前台并把光标点进输入框，随后的说话交给已配置的语音程序。",
     ),
     AppVoiceTarget(
@@ -113,6 +132,11 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         trigger=TRIGGER_FOCUS,
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("Codex",),
+        # Source: OpenAI's Commands reference for the desktop app (Windows),
+        # "previous / next chat".  Chat search has no documented chord, so the
+        # search field stays empty and the callers say so instead of guessing.
+        session_prev="lctrl+lshift+[",
+        session_next="lctrl+lshift+]",
         note="同上；Codex 自己通常没有语音按钮，靠输入法把识别结果打进它的输入框。",
     ),
     AppVoiceTarget(
@@ -123,7 +147,6 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("Hermes",),
         control_names=("语音听写", "停止语音听写", "语音转文字", "Start dictation", "Stop dictation"),
-        session_hotkey="ctrl+k",
         note="composer.dictate 的按钮型入口，点一次开始，点一次停止。",
     ),
     AppVoiceTarget(
@@ -134,7 +157,6 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("DeepSeek Harness",),
         control_names=("开始语音输入", "停止语音输入", "语音输入"),
-        session_hotkey="ctrl+k",
         note="输入框旁的切换按钮，无快捷键。",
     ),
     AppVoiceTarget(
@@ -145,7 +167,6 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Chrome_WidgetWin_1",),
         window_title_hints=("QQ",),
         control_names=("按住说话", "语音输入文字", "语音消息"),
-        session_hotkey="ctrl+f",
         note="按住型，松手结束；优先语音输入文字，回退到语音消息。",
     ),
     AppVoiceTarget(
@@ -156,7 +177,6 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Qt51514QWindowIcon",),
         window_title_hints=("微信", "WeChat"),
         hotkey="lctrl+lwin",
-        session_hotkey="ctrl+f",
         note="微信自带的按住说话快捷键，优先走快捷键而不是找按钮。",
     ),
     AppVoiceTarget(
@@ -167,7 +187,6 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         window_class_hints=("Qt51514QWindowIcon",),
         window_title_hints=("微信", "WeChat"),
         hotkey="ralt",
-        session_hotkey="ctrl+f",
         note="右 Alt 按住发语音消息，不转文字。",
     ),
 )
@@ -691,6 +710,20 @@ _VK_BY_TOKEN = {
     "down": 0x28,
     "left": 0x25,
     "right": 0x27,
+    # OEM keys the supported clients actually use.  ``ord("[")`` is out of the
+    # 0x30-0x5A range the generic branch accepts, so they need explicit entries;
+    # the numeric VK is layout independent for the US layout these apps assume.
+    "[": 0xDB,
+    "]": 0xDD,
+    "oem_4": 0xDB,
+    "oem_6": 0xDD,
+    # ``'`` and ``;`` are the apostrophe / semicolon keys Doubao uses for
+    # previous / next conversation.  Their VKs are below 0x30, so again the
+    # generic branch would reject them.
+    "'": 0xDE,
+    ";": 0xBA,
+    "oem_7": 0xDE,
+    "oem_1": 0xBA,
 }
 
 
@@ -847,11 +880,41 @@ def release_control(hwnd: Optional[int] = None) -> None:
     _send_mouse(_MOUSEEVENTF_LEFTUP)
 
 
+def parse_hotkey(raw: str) -> tuple[str, ...]:
+    """Split ``"lctrl+lshift+["`` into ordered key tokens."""
+
+    return tuple(part.strip() for part in str(raw).split("+") if part.strip())
+
+
 def hotkey_tokens(target: AppVoiceTarget) -> tuple[str, ...]:
     raw = target.hotkey.strip()
     if not raw:
         raise AppVoiceTargetError(f"{target.display_name} has no hotkey configured")
-    return tuple(part for part in raw.split("+") if part)
+    return parse_hotkey(raw)
+
+
+def session_chord(target: AppVoiceTarget, direction: str) -> tuple[str, ...]:
+    """Resolve one conversation-switching chord, or refuse to invent one.
+
+    An unknown chord must never fall back to a plausible default: the tokens
+    are injected into whatever window is focused, so a guess turns into text
+    inside the user's editor.
+    """
+
+    if direction == "prev":
+        raw = target.session_prev
+    elif direction == "next":
+        raw = target.session_next
+    elif direction == "search":
+        raw = target.session_search
+    else:
+        raise AppVoiceTargetError(f"unknown session direction: {direction!r}")
+    tokens = parse_hotkey(raw) if raw.strip() else ()
+    if not tokens:
+        raise AppVoiceTargetError(
+            f"{target.display_name} has no verified conversation {direction} shortcut yet"
+        )
+    return tokens
 
 
 _EDIT_CONTROL_TYPE = 50004
@@ -989,30 +1052,54 @@ class AppVoiceSession:
             self._active_hwnd = None
             return False
 
-    def press_session(self, target: AppVoiceTarget, query: str = "", *, submit: bool = False) -> bool:
+    def open_session_search(
+        self, target: AppVoiceTarget, query: str = "", *, submit: bool = False
+    ) -> bool:
         """Focus ``target`` and open its conversation search box.
 
-        This is the "switch conversation without touching the mouse" half of
-        the feature: every supported client keeps a searchable session list
-        behind its own shortcut, so we reuse that instead of walking the
-        sidebar tree, which differs per app and per theme.
+        This is the "jump to a named conversation without touching the mouse"
+        half of the feature: clients that keep a searchable chat list behind a
+        chord get that chord, instead of walking a sidebar tree that differs per
+        app and per theme.  A client without a verified search chord refuses
+        here rather than typing the query into its editor.
         """
 
         self.last_error = None
         self.last_launched = False
         try:
+            tokens = session_chord(target, "search")
             hwnd, launched = ensure_window(target)
             self.last_launched = launched
             self._focus_or_raise(target, hwnd)
-            tokens = tuple(part for part in target.session_hotkey.split("+") if part)
-            if tokens:
-                send_hotkey_tap(tokens)
-                time.sleep(0.35)
+            send_hotkey_tap(tokens)
+            time.sleep(_SESSION_SEARCH_SETTLE_SECONDS)
             if query:
                 type_text(query)
                 time.sleep(0.15)
             if submit:
                 send_hotkey_tap(("enter",))
+            return True
+        except BaseException as error:  # noqa: BLE001
+            self.last_error = error
+            return False
+
+    def step_session(self, target_id: object, direction: str) -> bool:
+        """Flip to the previous or next conversation with the client's own chord.
+
+        Codex ships "previous / next chat" (``Ctrl+Shift+[`` / ``]``); clients
+        that never published such a chord stay empty in the registry, and this
+        method reports that instead of sending a guessed combination.
+        """
+
+        self.last_error = None
+        self.last_launched = False
+        try:
+            target = self.target(target_id)
+            tokens = session_chord(target, direction)
+            hwnd, launched = ensure_window(target)
+            self.last_launched = launched
+            self._focus_or_raise(target, hwnd)
+            send_hotkey_tap(tokens)
             return True
         except BaseException as error:  # noqa: BLE001
             self.last_error = error

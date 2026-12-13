@@ -38,6 +38,80 @@ class RegistryTests(unittest.TestCase):
         )
         self.assertIsNone(targets.target_for_process("notepad.exe"))
 
+    def test_every_declared_session_chord_resolves_to_keys(self) -> None:
+        # A chord that cannot be turned into virtual keys would only blow up at
+        # press time, after the window was already dragged to the foreground.
+        for target in targets.TARGETS:
+            for field in ("session_search", "session_prev", "session_next"):
+                raw = getattr(target, field)
+                if not raw:
+                    continue
+                with self.subTest(target=target.target_id, field=field):
+                    for token in targets.parse_hotkey(raw):
+                        self.assertIsInstance(targets.virtual_key_for(token), int)
+
+
+class SessionSwitchTests(unittest.TestCase):
+    """Conversation switching must refuse to guess; a wrong chord types text."""
+
+    def test_codex_exposes_previous_and_next(self) -> None:
+        codex = targets.target_for(targets.TARGET_CODEX)
+        self.assertEqual(targets.parse_hotkey(codex.session_prev), ("lctrl", "lshift", "["))
+        self.assertEqual(targets.parse_hotkey(codex.session_next), ("lctrl", "lshift", "]"))
+        # Brackets are OEM keys: they need explicit VK entries, not ord().
+        self.assertEqual(targets.virtual_key_for("["), 0xDB)
+        self.assertEqual(targets.virtual_key_for("]"), 0xDD)
+
+    def test_doubao_exposes_search_and_prev_next(self) -> None:
+        # Read straight off 豆包工作 → 设置 → 快捷键设置.
+        doubao = targets.target_for(targets.TARGET_DOUBAO_VOICE)
+        self.assertEqual(targets.parse_hotkey(doubao.session_search), ("lctrl", "g"))
+        self.assertEqual(
+            targets.parse_hotkey(doubao.session_prev), ("lctrl", "lshift", "'")
+        )
+        self.assertEqual(
+            targets.parse_hotkey(doubao.session_next), ("lctrl", "lshift", ";")
+        )
+        # The apostrophe and semicolon keys are OEM keys as well.
+        self.assertEqual(targets.virtual_key_for("'"), 0xDE)
+        self.assertEqual(targets.virtual_key_for(";"), 0xBA)
+
+    def test_native_and_focus_view_of_one_app_agree(self) -> None:
+        # Both registry rows describe Doubao; a chord edited on one side only
+        # would make the same physical key behave differently per trigger.
+        native = targets.target_for(targets.TARGET_DOUBAO)
+        focus = targets.target_for(targets.TARGET_DOUBAO_VOICE)
+        self.assertEqual(native.session_search, focus.session_search)
+        self.assertEqual(native.session_prev, focus.session_prev)
+        self.assertEqual(native.session_next, focus.session_next)
+
+    def test_unverified_chord_is_refused_not_guessed(self) -> None:
+        wechat = targets.target_for(targets.TARGET_WECHAT)
+        for direction in ("prev", "next", "search"):
+            with self.subTest(direction=direction):
+                with self.assertRaises(targets.AppVoiceTargetError):
+                    targets.session_chord(wechat, direction)
+
+    def test_unknown_direction_is_rejected(self) -> None:
+        codex = targets.target_for(targets.TARGET_CODEX)
+        with self.assertRaises(targets.AppVoiceTargetError):
+            targets.session_chord(codex, "sideways")
+
+    def test_step_reports_failure_before_touching_any_window(self) -> None:
+        session = targets.AppVoiceSession()
+        # No chord is registered for QQ, so this must fail on the registry
+        # lookup - if it reached ensure_window() the test would try to launch
+        # the real application.
+        self.assertFalse(session.step_session(targets.TARGET_QQ, "next"))
+        self.assertIsInstance(session.last_error, targets.AppVoiceTargetError)
+
+    def test_search_reports_failure_before_touching_any_window(self) -> None:
+        session = targets.AppVoiceSession()
+        self.assertFalse(
+            session.open_session_search(targets.target_for(targets.TARGET_WECHAT), "价格")
+        )
+        self.assertIsInstance(session.last_error, targets.AppVoiceTargetError)
+
 
 class NormalizationTests(unittest.TestCase):
     def test_known_ids_and_display_names_resolve(self) -> None:

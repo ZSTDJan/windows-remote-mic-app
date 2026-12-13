@@ -49,6 +49,30 @@
 `test1` 且光标可见，随后用退格清掉。说明"激活焦点"这一步是真的成立的，而不是只是把窗口
 拉到前面。
 
+## 会话切换（另一条腿，目前只有 Codex 有真值）
+
+说话解决"说进当前这个输入框"，切换会话解决"说给哪一段对话"。这里刻意不复用点击侧边栏，
+而是发目标软件自己的快捷键，因为侧边栏的结构每个主题都不一样。
+
+注册表里有三个字段，空字符串一律表示**还没核实**，调用方会拒绝，绝不猜：
+
+| 字段 | 含义 | 已知真值 |
+| --- | --- | --- |
+| `session_search` | 打开"搜索对话/会话"框，可再打字定位 | 豆包：`Ctrl+G`（豆包工作 → 设置 → 快捷键设置里的"搜索对话"） |
+| `session_prev` | 上一个对话 | 豆包：`Ctrl+Shift+'`；Codex（ChatGPT 桌面端）：`Ctrl+Shift+[` |
+| `session_next` | 下一个对话 | 豆包：`Ctrl+Shift+;`；Codex：`Ctrl+Shift+]` |
+
+豆包那三组是照着客户端「设置 → 快捷键设置」页的原文抄的（同一页里还有
+"快捷切换对话 1~9" = `Ctrl+1~9`，要直达第 N 个对话时比逐个翻更快）。Codex 那两组出自
+OpenAI 的 Commands 参考页（Windows 一节）的 previous / next chat。
+
+为什么空着也不填一个"看起来合理"的组合：这些按键是直接注入到**当前前台窗口**的，
+猜错的代价是把一段乱码打进用户正在写的输入框。宁可在探针里报
+`has no verified conversation ... shortcut yet`。
+
+`open_session_search()` 与 `step_session()` 都会先解析快捷键、再切前台，解析失败时窗口
+一步都不动。
+
 ## 配置
 
 设置页 → 某个普通按键 → 动作下拉框新增分组 **「应用语音（按住直接说）」**：
@@ -106,7 +130,7 @@ Hermes 的主窗口是 `SW_HIDE`）→ 还原该窗口 → 都没有才启动 �
 | `src/ovb_rc003/key_mapping.py` | `ActionKind.APP_VOICE`、`ButtonAction.voice_target`、`normalize_voice_target` |
 | `src/ovb_rc003/settings_ui.py` | 设置页分组与标签互转 |
 | `src/ovb_rc003/app.py` | 按下/松开边沿接入；双击/长按的兜底点击路径 |
-| `scripts/app_voice_probe.py` | 命令行探针：`list / status / press / release / cycle / session` |
+| `scripts/app_voice_probe.py` | 命令行探针：`list / status / press / release / cycle / session / step` |
 | `tests/test_app_voice_targets.py` | 注册表、覆盖规则、路由顺序、绑定格式 |
 
 ## 探针怎么用
