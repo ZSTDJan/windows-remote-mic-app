@@ -3023,10 +3023,11 @@ class UserFacingDocumentationContractTests(unittest.TestCase):
             self.assertIn("CABLE Input", text)
             self.assertIn("CABLE Output", text)
             self.assertIn("记事本", text)
+            self.assertIn("转文字软件", text)
+            self.assertIn("通过快捷键启动", text)
+            self.assertIn("直接控制录音", text)
         self.assertIn("无线麦写入声音的一侧", self.guide)
-        self.assertIn("输入法读取麦克风的一侧", self.guide)
-        for provider in ("搜狗", "微信", "豆包"):
-            self.assertIn(provider, self.guide)
+        self.assertIn("转文字软件读取麦克风的一侧", self.guide)
         self.assertNotIn("Win+H", self.guide)
 
     def test_mapping_permission_and_exit_are_explained(self):

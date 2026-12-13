@@ -37,7 +37,7 @@ PyInstaller/Inno Setup 构建流程。本仓库在 GPL-3.0-only 条件下保留�
 
 - [`GetSayAll/remote-mic-app-windows`](https://github.com/GetSayAll/remote-mic-app-windows)
   v0.2.2，标签提交 `1335b82b0028690340c7a604af058bf0e40958a0`：参考其已验证的
-  WeType 固定 `Ctrl+Win` 配方，包括独立 STA 会话级输入法激活、冷切换等待 50 毫秒和
+  转文字软件的固定 `Ctrl+Win` 方案，包括独立 STA 会话级输入法激活、冷切换等待 50 毫秒和
   `SendInput` 逐边沿 80 毫秒间隔。当前 Python 实现沿用本仓库既有输入回滚、物理键预检、
   HID tap/F5 拦截和清理重试合同，没有引入其程序二进制或配置系统。
 
@@ -51,6 +51,6 @@ VB-CABLE 是 VB-Audio 的独立第三方软件，不属于本项目的 GPL 代�
 应用只会在用户明确确认后调用 Windows 的 `runas`/UAC 流程启动厂商安装器，
 自身进程不会提权。
 
-搜狗及用户选择的其它语音输入程序同样是独立第三方软件，不属于本项目，也不会
+用户选择的转文字软件同样是独立第三方软件，不属于本项目，也不会
 随无线麦打包。可选的语音程序管理只负责发现或启动本机已有程序；管理员
 启动必须由用户明确选择并通过 Windows UAC，无线麦自身进程不会因此提权。

@@ -79,7 +79,7 @@
 只会移除程序本体，不会自动移除已授权助手，也不会删除这些设置和日志。只有确定
 以后不再使用任何 RC003 版本时，才手动删除该 LocalAppData 目录。
 
-持续显示“点击重新连接”、豆包首次语音启动偶发异常，以及 Chatterfly 有录音气泡
+持续显示“点击重新连接”、部分转文字软件首次启动语音偶发异常，以及有录音气泡
 但不上屏的部分反馈，尚未确认解决。最新使用与故障排查说明见：
 https://github.com/ZSTDJan/windows-remote-mic-app/blob/main/apps/windows/rc003/README.md
 
