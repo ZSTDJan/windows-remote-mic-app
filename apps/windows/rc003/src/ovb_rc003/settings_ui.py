@@ -54,7 +54,7 @@ APP_VOICE_OPTIONS = {
     "Codex 语音（自动切前台）": "codex",
     "微信 语音转文字（按住 Ctrl+Win）": "wechat",
     "微信 语音消息（按住右 Alt）": "wechat_voice",
-    "QQ 语音输入文字（按住）": "qq",
+    "QQ 语音输入文字（按住 Win+Alt）": "qq",
     "Hermes 语音听写": "hermes",
     "DeepSeek Harness 语音输入": "dsh",
 }

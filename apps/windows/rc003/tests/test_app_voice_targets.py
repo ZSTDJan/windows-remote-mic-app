@@ -176,11 +176,26 @@ class ReleaseTests(unittest.TestCase):
             "hotkey_up",
         )
         self.assertEqual(
-            targets.release_action(targets.target_for(targets.TARGET_QQ)), "mouse_up"
+            targets.release_action(targets.target_for(targets.TARGET_QQ)),
+            "hotkey_up",
         )
         self.assertEqual(
             targets.release_action(targets.target_for(targets.TARGET_DSH)), "none"
         )
+
+    def test_qq_uses_its_own_hold_chord_not_a_toolbar_click(self) -> None:
+        # QQ 设置 → 快捷键: "语音输入文字：在 QQ 内按住 Win+Alt".  A chord beats
+        # clicking the toolbar button, which has no hint and moves with the UI.
+        qq = targets.target_for(targets.TARGET_QQ)
+        self.assertEqual(qq.trigger, targets.TRIGGER_HOTKEY)
+        self.assertEqual(targets.parse_hotkey(qq.hotkey), ("lwin", "lalt"))
+        self.assertEqual(targets.release_action(qq), "hotkey_up")
+
+    def test_qq_does_not_filter_windows_by_title(self) -> None:
+        # QQ keeps two top-level windows: the 360 px panel (title "QQ", no
+        # composer) and the chat window (title = conversation name).  A title
+        # hint of "QQ" would always raise the panel and drop the chord.
+        self.assertEqual(targets.target_for(targets.TARGET_QQ).window_title_hints, ())
 
     def test_session_without_press_releases_cleanly(self) -> None:
         session = targets.AppVoiceSession()

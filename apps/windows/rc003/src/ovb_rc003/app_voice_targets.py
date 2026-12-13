@@ -163,11 +163,22 @@ TARGETS: tuple[AppVoiceTarget, ...] = (
         target_id=TARGET_QQ,
         display_name="QQ",
         process_names=("QQ.exe",),
-        trigger=TRIGGER_HOLD,
+        # Source: QQ 设置 → 快捷键, "语音输入文字：在 QQ 内按住 Win+Alt".
+        # The toolbar buttons next to the emoji row are the same entry, but they
+        # carry no hint in the chat window and a chord is far more reliable than
+        # a coordinate click, so the registry uses the chord.  QQ 语音消息 has no
+        # documented shortcut, so it is deliberately not offered here.
+        trigger=TRIGGER_HOTKEY,
         window_class_hints=("Chrome_WidgetWin_1",),
-        window_title_hints=("QQ",),
-        control_names=("按住说话", "语音输入文字", "语音消息"),
-        note="按住型，松手结束；优先语音输入文字，回退到语音消息。",
+        # No title hint on purpose: the chat window's title is the conversation
+        # name ("stock大鳄"), so requiring "QQ" in the title would always fall
+        # back to the 360 px panel, which has no composer and swallows the chord.
+        # Area decides instead, and the chat window is the larger of the two.
+        hotkey="lwin+lalt",
+        # QQ only reacts to the chord while the chat input has the caret; the
+        # input row sits 140 px above the window's bottom edge on this build.
+        composer_band=140,
+        note="按住 Win+Alt 语音输入文字（QQ 自己的快捷键，需 QQ 在前台）。",
     ),
     AppVoiceTarget(
         target_id=TARGET_WECHAT,
@@ -998,24 +1009,28 @@ class AppVoiceSession:
             # tree, so the composer is addressed by geometry: the input row of
             # every supported client sits a fixed distance above the window's
             # bottom edge.
-            window = window_rect(hwnd)
-            if target.composer_band > 0:
-                self.last_composer = "band"
-                _move_cursor(
-                    window[0] + (window[2] - window[0]) // 2,
-                    window[3] - target.composer_band,
-                )
-                time.sleep(0.05)
-                _send_mouse(_MOUSEEVENTF_LEFTDOWN)
-                time.sleep(0.04)
-                _send_mouse(_MOUSEEVENTF_LEFTUP)
-                time.sleep(0.12)
-            else:
-                self.last_composer = "window-focus"
+            self.last_composer = self._click_composer(target, hwnd)
             return True
         except BaseException as error:  # noqa: BLE001 - reported through last_error
             self.last_error = error
             return False
+
+    def _click_composer(self, target: AppVoiceTarget, hwnd: int) -> str:
+        """Put the caret in the composer. Returns what was done, for reporting."""
+
+        if target.composer_band <= 0:
+            return "window-focus"
+        window = window_rect(hwnd)
+        _move_cursor(
+            window[0] + (window[2] - window[0]) // 2,
+            window[3] - target.composer_band,
+        )
+        time.sleep(0.05)
+        _send_mouse(_MOUSEEVENTF_LEFTDOWN)
+        time.sleep(0.04)
+        _send_mouse(_MOUSEEVENTF_LEFTUP)
+        time.sleep(0.12)
+        return "band"
 
     def press(self, target_id: object) -> bool:
         """Hold/start the target's own voice entry. Returns True on success."""
@@ -1036,6 +1051,13 @@ class AppVoiceSession:
             self.last_launched = launched
             self._focus_or_raise(target, hwnd)
             if target.trigger == TRIGGER_HOTKEY:
+                # Some clients only honour their own in-app chord while the
+                # composer holds the caret (QQ: Win+Alt does nothing from the
+                # 360 px panel, works with the chat input focused).  A target
+                # declares composer_band when that is the case; WeChat leaves it
+                # at 0 because its chord is processed window-wide.
+                if target.composer_band > 0:
+                    self._click_composer(target, hwnd)
                 send_hotkey_down(hotkey_tokens(target))
             else:
                 control = find_control(hwnd, target.control_names, target.control_timeout)
