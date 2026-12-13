@@ -87,6 +87,11 @@ class ActionKind(str, Enum):
     OPEN_CHROME = "open_chrome"
     OPEN_EDGE = "open_edge"
     OPEN_ZED = "open_zed"
+    # Hold-to-talk on another application's own voice entry (WeChat dictation,
+    # QQ voice message, Hermes/DeepSeek Harness dictation button). The built-in
+    # provider keeps owning the mic button; this kind lets any ordinary button
+    # borrow a different application's microphone feature.
+    APP_VOICE = "app_voice"
 
 
 MOUSE_HOLD_BUTTONS = {
@@ -281,6 +286,22 @@ def normalize_program_path(value: str) -> str:
     return str(path)
 
 
+def normalize_voice_target(value: object) -> str:
+    """Accept a registry id such as ``wechat`` or ``dsh``.
+
+    Ids stay lowercase ASCII so a hand-edited ``key_bindings.json`` cannot smuggle
+    a path or a command into the voice layer; the registry decides what each id
+    means and reports unknown ids at press time.
+    """
+
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError("请选择一个应用语音目标。")
+    text = value.strip().lower()
+    if len(text) > 32 or not all(char.isascii() and (char.isalnum() or char == "_") for char in text):
+        raise ValueError("应用语音目标只能使用小写字母、数字和下划线。")
+    return text
+
+
 # The first combination implementation deliberately behaves like one Fn
 # layer.  Only a non-repeating utility key may be the modifier, while the
 # second key stays in the ordinary navigation cluster.  This avoids exposing
@@ -358,6 +379,7 @@ class ButtonAction:
     uri: str = ""
     text: str = field(default="", repr=False)
     program_path: str = field(default="", repr=False)
+    voice_target: str = ""
 
     def to_dict(self) -> dict:
         if self.kind in (ActionKind.MOUSE_WHEEL_UP, ActionKind.MOUSE_WHEEL_DOWN):
@@ -370,6 +392,8 @@ class ButtonAction:
             data["text"] = validate_preset_text(self.text)
         if self.kind == ActionKind.OPEN_PROGRAM:
             data["program_path"] = normalize_program_path(self.program_path)
+        if self.kind == ActionKind.APP_VOICE:
+            data["voice_target"] = normalize_voice_target(self.voice_target)
         return data
 
     @classmethod
@@ -409,10 +433,24 @@ class ButtonAction:
             program_path = normalize_program_path(program_path)
         elif program_path:
             raise ValueError("non-program action must not contain a program path")
+        voice_target = data.get("voice_target", "")
+        if not isinstance(voice_target, str):
+            raise ValueError("button action voice target must be a string")
+        if kind == ActionKind.APP_VOICE:
+            voice_target = normalize_voice_target(voice_target)
+        elif voice_target:
+            raise ValueError("non app-voice action must not contain a voice target")
         if kind in (ActionKind.MOUSE_WHEEL_UP, ActionKind.MOUSE_WHEEL_DOWN):
             page_key = "pageup" if kind == ActionKind.MOUSE_WHEEL_UP else "pagedown"
             return cls(kind=ActionKind.KEY_COMBO, keys=(page_key,))
-        return cls(kind=kind, keys=keys, uri=uri, text=text, program_path=program_path)
+        return cls(
+            kind=kind,
+            keys=keys,
+            uri=uri,
+            text=text,
+            program_path=program_path,
+            voice_target=voice_target,
+        )
 
 
 def button_action_for(

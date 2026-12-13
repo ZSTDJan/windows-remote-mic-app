@@ -62,6 +62,7 @@ from . import (
     audio_output,
     audio_playback,
     audio_playback_worker,
+    app_voice_targets,
     voice_audio_session,
     voice_shortcut_session,
     action_executor,
@@ -191,6 +192,10 @@ _ORDINARY_MIC_MAX_SECONDS = 10.0
 _KEY_DETECTION_SUPPRESSION_MAX_SECONDS = 2.0
 _RUNTIME_STATUS_HEARTBEAT_SECONDS = 5.0
 _VOICE_HOLD_SAFETY_SECONDS = 120.0
+# How long a tapped (not held) "app voice" action keeps the other application's
+# microphone open. Long enough for one sentence, short enough that a forgotten
+# tap cannot leave a hotkey down.
+_APP_VOICE_TAP_HOLD_SECONDS = 6.0
 _VOICE_KEY_PHYSICALIZER_RETRY_SECONDS = 1.0
 _VOICE_KEY_PHYSICALIZER_DEGRADED_RETRY_WINDOW_SECONDS = 10.0
 _RAW_INPUT_RETRY_INITIAL_SECONDS = 1.0
@@ -363,6 +368,12 @@ class RC003App:
         self._button_key_release_pending: Optional[Tuple[str, ...]] = None
         self._button_mouse_release_pending: Optional[str] = None
         self._button_mouse_holds: Dict[str, set[object]] = {}
+        # "app_voice" mappings borrow another application's own voice entry.
+        # The router keeps that work off the Raw Input callback and remembers
+        # which physical button currently owns the hold.
+        self._app_voice = app_voice_targets.AppVoiceRouter(logger=self._logger)
+        self._app_voice_button: Optional[str] = None
+        self._app_voice_tap_timer: Optional[threading.Timer] = None
         self._button_hold_release_pending: set[str] = set()
         self._button_input_release_retry_timer: Optional[object] = None
         self._button_input_release_retry_token: Optional[object] = None
@@ -4416,6 +4427,17 @@ class RC003App:
             self._apply_pending_settings_if_idle()
             return
 
+        if (
+            primary_action is not None
+            and primary_action.kind == key_mapping.ActionKind.APP_VOICE
+        ):
+            # Handled on the physical edge, like the built-in voice action:
+            # waiting for the long-press threshold would swallow the first
+            # syllables of a push-to-talk sentence.
+            self._handle_app_voice_edge(button_id, primary_action, is_pressed)
+            self._apply_pending_settings_if_idle()
+            return
+
         if button_id == "mic":
             if not is_pressed:
                 with self._voice_shortcut.lock:
@@ -4579,6 +4601,44 @@ class RC003App:
                 self._logger.info("mouse hold down skipped: %s", button, exc_info=True)
             else:
                 self._button_mouse_holds[button] = {owner}
+
+    def _schedule_app_voice_auto_release(self) -> None:
+        """End a tap-triggered app-voice hold after one sentence-sized window."""
+
+        timer = threading.Timer(
+            _APP_VOICE_TAP_HOLD_SECONDS, self._app_voice.request_release
+        )
+        timer.daemon = True
+        self._app_voice_tap_timer = timer
+        timer.start()
+
+    def _handle_app_voice_edge(
+        self,
+        button_id: str,
+        action: key_mapping.ButtonAction,
+        is_pressed: bool,
+    ) -> None:
+        """Hold another application's own voice entry while the remote key is down."""
+
+        if is_pressed:
+            if self._app_voice_button is not None:
+                self._logger.info(
+                    "app voice press ignored: %s still owns the mapping",
+                    self._app_voice_button,
+                )
+                return
+            if not self._app_voice.request_press(action.voice_target):
+                return
+            self._app_voice_button = button_id
+            self._logger.info(
+                "app voice press: button=%s target=%s", button_id, action.voice_target
+            )
+            return
+        if self._app_voice_button != button_id:
+            return
+        self._app_voice_button = None
+        self._app_voice.request_release()
+        self._logger.info("app voice release: button=%s", button_id)
 
     def _end_button_mouse_hold(self, owner: object) -> None:
         with self._button_action_lock:
@@ -4847,6 +4907,20 @@ class RC003App:
                     action_error = "program_launch_busy"
             elif action.kind == key_mapping.ActionKind.QUICKER_URI:
                 action_executor.open_quicker_uri(action)
+            elif action.kind == key_mapping.ActionKind.APP_VOICE:
+                # A single click is handled on its physical edges so the user
+                # controls the length; the tap route below covers the recorded
+                # double-click/long-press gestures, where no second edge is
+                # available to end the hold.
+                if not self._accept_input_events:
+                    return
+                if not self._app_voice.request_press(action.voice_target):
+                    action_error = "app_voice_unavailable"
+                    self._logger.warning(
+                        "app voice action unavailable: target=%s", action.voice_target
+                    )
+                else:
+                    self._schedule_app_voice_auto_release()
             elif action_executor.is_application_action(action):
                 if not open_configured_application(action):
                     action_error = "application_unavailable"

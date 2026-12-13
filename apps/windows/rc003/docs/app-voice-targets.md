@@ -1,0 +1,125 @@
+# 应用语音目标（按住遥控器按键，直接用别的软件自己的麦克风）
+
+## 它解决什么问题
+
+同一个话筒键已经能调用 WorkBuddy、豆包电脑版和 Codex 的自带语音（按住型）。但用户
+还有一批软件只在输入框旁边放了"语音输入 / 语音听写"按钮，**没有全局快捷键**：
+
+| 软件 | 自带语音入口 | 有无快捷键 |
+| --- | --- | --- |
+| 微信 | 语音输入文字 / 发语音（消息） | 有：`Ctrl+Win` / 右 `Alt` |
+| QQ | 语音输入文字 / 语音消息 | 无 |
+| Hermes | 语音听写 | 无 |
+| DeepSeek Harness | 开始语音输入 | 无 |
+
+以前想让这些软件说话，必须先把窗口点到前台、再用鼠标点那个按钮，遥控器完全帮不上。
+本次新增一个**独立的动作类型** `app_voice`：普通按键也能被指派成"按住就说 ×× 的语音"，
+按下时自动把目标软件切到前台、触发它自己的语音入口，松手时撤销。
+
+它和原有语音功能的关系：
+
+- 话筒键 + 语音程序（搜狗 / 微信输入法 / 豆包输入法 / Chatterfly）**完全不变**，那条路径
+  负责"把识别结果打进当前光标"。
+- `app_voice` 是并行的第二层：**不接管识别**，只是替用户点目标软件自己的按钮。识别在目标
+  软件里做，所以准确率、延迟、术语理解都跟那个软件自己说话时一模一样。
+
+## 三种触发形状
+
+注册表给每个目标声明一种 `trigger`，因为不同软件暴露的入口不一样：
+
+- `hotkey`：软件自己有"按住"快捷键（微信）。按下 = 发 keydown，松手 = 发 keyup。
+- `hold`：软件只有按钮，而且按钮是按住型的（QQ 语音输入文字）。按下时在按钮上按下鼠标，
+  松手时抬起。
+- `click`：软件只有按钮，点一下开始、再点一下停止（Hermes、DeepSeek Harness）。
+
+`native` 是保留值：豆包由内置 provider 那条通道负责，`app_voice` 会拒绝驱动它，避免两套
+逻辑同时开麦。
+
+## 配置
+
+设置页 → 某个普通按键 → 动作下拉框新增分组 **「应用语音（按住直接说）」**：
+
+- 微信 语音转文字（按住 Ctrl+Win）
+- 微信 语音消息（按住右 Alt）
+- QQ 语音输入文字（按住）
+- Hermes 语音听写
+- DeepSeek Harness 语音输入
+
+落盘格式（`key_bindings.json`）：
+
+```json
+{ "kind": "app_voice", "keys": [], "voice_target": "wechat" }
+```
+
+`voice_target` 只接受小写 ASCII 标识（字母 / 数字 / 下划线，≤32 字符）。这不是装饰：
+它让手改的绑定文件无法把路径或命令行塞进这一层，未知标识在按下时被拒绝并记日志。
+
+单击是"按住说话"：按下即开始，松手即结束，长度由用户控制。双击 / 长按没有第二个边沿可
+用来收尾，因此走"点一次、说一句、6 秒后自动收"的兜底路径（`_APP_VOICE_TAP_HOLD_SECONDS`）。
+
+## 未启动的软件怎么办
+
+`ensure_window()` 的解析顺序是：找活着的窗口 → 找不到窗口但有进程（托盘型应用，例如
+Hermes 的主窗口是 `SW_HIDE`）→ 还原该窗口 → 都没有才启动 → 最多等 12 秒窗口出现 →
+再等 0.9 秒渲染 → 2.5 秒内找控件。
+
+失败不会静默：`AppVoiceSession.last_error` 带具体原因（未安装 / 启动超时 / 窗口没找到 /
+控件没找到 / 窗口不在前台），日志里是一条 `app voice press failed: target=… error=…`。
+
+## 安全边界
+
+- **前台守卫**：真正点鼠标之前核对 `GetForegroundWindow()`，不是目标窗口就抛错，绝不把
+  点击投递给用户正在用的其它窗口。
+- **切前台**：`SetForegroundWindow` 经常"假成功"，所以 `focus_window()` 会
+  `ShowWindow(SW_RESTORE)` → `SetForegroundWindow` → 用 `GetForegroundWindow` 核对 →
+  失败则注入一次 Alt 键解锁前台锁 → 再核对 → 再 `SwitchToThisWindow` → 最后
+  `AttachThreadInput` + `BringWindowToTop` + `SetFocus`。
+- **不占输入主线程**：找窗口、找控件要几百毫秒，全部放到 worker 线程；松开边沿只置标志，
+  由 worker 在按下完成后立即补一次松开。这样 Raw Input 回调不会被阻塞，热键不会卡住。
+- **不用 `win32_input` 的鼠标/键盘按住接口**：那两个接口要求物理按键追踪器在跑（防止语音
+  手势被卡住），独立动作没有这个上下文，会在"用户正好拖着东西"时报
+  `MouseButtonInUseError`。本模块自己发最小 `SendInput`，热键路径同样自持，避免把
+  `app_voice` 绑死在物理按键状态机上。
+- **识别结果不进剪贴板**：会话搜索用 unicode 键盘事件直接打字，不改剪贴板内容。
+
+## 代码位置
+
+| 文件 | 内容 |
+| --- | --- |
+| `src/ovb_rc003/app_voice_targets.py` | 目标注册表、判活、启动、切前台、UIA 找控件、按下/松开、`AppVoiceRouter` |
+| `src/ovb_rc003/key_mapping.py` | `ActionKind.APP_VOICE`、`ButtonAction.voice_target`、`normalize_voice_target` |
+| `src/ovb_rc003/settings_ui.py` | 设置页分组与标签互转 |
+| `src/ovb_rc003/app.py` | 按下/松开边沿接入；双击/长按的兜底点击路径 |
+| `scripts/app_voice_probe.py` | 命令行探针：`list / status / press / release / cycle / session` |
+| `tests/test_app_voice_targets.py` | 注册表、覆盖规则、路由顺序、绑定格式 |
+
+## 探针怎么用
+
+```powershell
+$env:PYTHONPATH = "apps\windows\rc003\src"
+python apps\windows\rc003\scripts\app_voice_probe.py list
+python apps\windows\rc003\scripts\app_voice_probe.py status wechat
+python apps\windows\rc003\scripts\app_voice_probe.py press wechat
+python apps\windows\rc003\scripts\app_voice_probe.py release
+```
+
+`--override '{"wechat": {"hotkey": "rctrl+rwin"}}'` 可以在不改代码的前提下试别的组合键。
+
+## 加一个新软件
+
+在 `app_voice_targets.py` 的 `TARGETS` 里补一条：进程名、窗口类名、`trigger`、控件名
+（或快捷键）、以及启动命令。控件名用 UI Automation 的 `Name`，探针的 `status` /
+`cycle` 子命令能把窗口里所有带名字的按钮列出来。
+
+## 已知限制（检查点待实测）
+
+- **单击按住时长**：微信按住式的松手收尾已实测（松手后语音条消失），QQ 语音消息、QQ 语音
+  输入文字的实机按住尚未逐项验收。
+- **DeepSeek Harness**：按钮能被找到（`开始语音输入`，坐标稳定），点击注入成功但界面没有
+  可见状态变化，原因未定；已排除 `InvokePattern`、`LegacyIAccessible`、`Toggle` 三种模式
+  （该按钮对三者都返回 NULL），也排除了"必须长按"的猜测。可能是它需要先让输入框 DOM
+  获得焦点，或麦克风权限弹窗被系统静默处理。**在修好之前，`dsh` 目标建议先不要绑定。**
+- **前台抢占**：切前台会让用户当前的窗口失去焦点，这是"用别人的语音"的固有代价；不想被
+  抢焦点时，应改用内置 provider 那条路。
+- **未做真机长时间验收**：按键到语音的端到端只在桌面环境用注入方式验证，真实遥控器连打
+  与长时间按住仍待验收。

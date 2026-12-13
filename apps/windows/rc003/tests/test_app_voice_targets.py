@@ -1,0 +1,232 @@
+"""Unit tests for the cross-platform half of :mod:`ovb_rc003.app_voice_targets`.
+
+The Windows half (window discovery, UI Automation, key injection) is exercised
+on real hardware; these tests pin the registry contract and the override rules
+that decide what a button-up is allowed to undo.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+import unittest
+
+from ovb_rc003 import app_voice_targets as targets
+from ovb_rc003 import key_mapping
+
+
+class RegistryTests(unittest.TestCase):
+    def test_target_ids_are_unique(self) -> None:
+        ids = targets.target_ids()
+        self.assertEqual(len(ids), len(set(ids)))
+
+    def test_every_target_is_well_formed(self) -> None:
+        for target in targets.TARGETS:
+            with self.subTest(target=target.target_id):
+                self.assertIn(target.trigger, targets.VALID_TRIGGERS)
+                self.assertTrue(target.process_names)
+                if target.trigger == targets.TRIGGER_HOTKEY:
+                    self.assertTrue(target.hotkey, "hotkey targets must name a chord")
+                elif target.trigger in {targets.TRIGGER_HOLD, targets.TRIGGER_CLICK}:
+                    self.assertTrue(
+                        target.control_names, "control targets must name a control"
+                    )
+
+    def test_process_lookup_ignores_case(self) -> None:
+        self.assertEqual(
+            targets.target_for_process("weixin.exe").target_id, targets.TARGET_WECHAT
+        )
+        self.assertIsNone(targets.target_for_process("notepad.exe"))
+
+
+class NormalizationTests(unittest.TestCase):
+    def test_known_ids_and_display_names_resolve(self) -> None:
+        self.assertEqual(targets.normalize_target_id("dsh"), targets.TARGET_DSH)
+        self.assertEqual(targets.normalize_target_id("  DSH  "), targets.TARGET_DSH)
+        self.assertEqual(
+            targets.normalize_target_id("DeepSeek Harness"), targets.TARGET_DSH
+        )
+
+    def test_unknown_and_empty_values_resolve_to_none(self) -> None:
+        for value in (None, "", "   ", "photoshop"):
+            with self.subTest(value=value):
+                self.assertIsNone(targets.normalize_target_id(value))
+
+    def test_target_for_rejects_unknown(self) -> None:
+        with self.assertRaises(targets.TargetUnknownError):
+            targets.target_for("nope")
+
+
+class OverrideTests(unittest.TestCase):
+    def test_empty_override_is_identity(self) -> None:
+        base = targets.target_for(targets.TARGET_DSH)
+        self.assertIs(targets.apply_overrides(base, None), base)
+        self.assertEqual(targets.apply_overrides(base, {}), base)
+
+    def test_trigger_must_be_known(self) -> None:
+        base = targets.target_for(targets.TARGET_DSH)
+        self.assertEqual(
+            targets.apply_overrides(base, {"trigger": "telepathy"}).trigger,
+            targets.TRIGGER_CLICK,
+        )
+
+    def test_hotkey_control_names_and_launch_can_be_overridden(self) -> None:
+        base = targets.target_for(targets.TARGET_WECHAT)
+        patched = targets.apply_overrides(
+            base,
+            {
+                "hotkey": " rctrl+rwin ",
+                "control_names": [" 按住说话 ", ""],
+                "launch": ["C:/apps/Weixin.exe"],
+                "launch_timeout": 5,
+            },
+        )
+        self.assertEqual(patched.hotkey, "rctrl+rwin")
+        self.assertEqual(patched.control_names, ("按住说话",))
+        self.assertEqual(patched.launch, ("C:/apps/Weixin.exe",))
+        self.assertEqual(patched.launch_timeout, 5.0)
+
+    def test_invalid_values_are_ignored(self) -> None:
+        base = targets.target_for(targets.TARGET_QQ)
+        patched = targets.apply_overrides(
+            base,
+            {"hotkey": "   ", "control_names": [], "launch": [], "launch_timeout": -1},
+        )
+        self.assertEqual(patched, base)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_release_action_matches_trigger(self) -> None:
+        self.assertEqual(
+            targets.release_action(targets.target_for(targets.TARGET_WECHAT)),
+            "hotkey_up",
+        )
+        self.assertEqual(
+            targets.release_action(targets.target_for(targets.TARGET_QQ)), "mouse_up"
+        )
+        self.assertEqual(
+            targets.release_action(targets.target_for(targets.TARGET_DSH)), "none"
+        )
+
+    def test_session_without_press_releases_cleanly(self) -> None:
+        session = targets.AppVoiceSession()
+        self.assertTrue(session.release())
+        self.assertIsNone(session.active_target)
+
+    def test_native_target_refuses_direct_drive(self) -> None:
+        session = targets.AppVoiceSession()
+        self.assertFalse(session.press(targets.TARGET_DOUBAO))
+        self.assertIsInstance(session.last_error, targets.AppVoiceTargetError)
+
+
+class _RecordingSession:
+    """Stand-in session that records the order of press and release calls."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.release_gate: threading.Event | None = None
+
+    def target(self, target_id: object):
+        return targets.target_for(target_id)
+
+    def press(self, target_id: object) -> bool:
+        self.calls.append(f"press:{target_id}")
+        gate = self.release_gate
+        if gate is not None:
+            gate.wait(2.0)
+        return True
+
+    def release(self) -> bool:
+        self.calls.append("release")
+        return True
+
+
+class RouterTests(unittest.TestCase):
+    def _router(self) -> tuple[targets.AppVoiceRouter, _RecordingSession]:
+        router = targets.AppVoiceRouter()
+        recorder = _RecordingSession()
+        router.session = recorder  # type: ignore[assignment]
+        return router, recorder
+
+    def test_press_then_release_runs_in_order(self) -> None:
+        router, recorder = self._router()
+        self.assertTrue(router.request_press(targets.TARGET_WECHAT))
+        for _ in range(100):
+            if not router.busy:
+                break
+            time.sleep(0.01)
+        router.request_release()
+        self.assertEqual(recorder.calls, ["press:wechat", "release"])
+
+    def test_release_during_press_is_applied_afterwards(self) -> None:
+        router, recorder = self._router()
+        recorder.release_gate = threading.Event()
+        self.assertTrue(router.request_press(targets.TARGET_DSH))
+        # The release edge arrives while the press worker is still locating
+        # the target; it must not be lost and must not block the caller.
+        started = time.monotonic()
+        router.request_release()
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(recorder.calls, ["press:dsh"])
+        recorder.release_gate.set()
+        for _ in range(200):
+            if len(recorder.calls) == 2:
+                break
+            time.sleep(0.01)
+        self.assertEqual(recorder.calls, ["press:dsh", "release"])
+
+    def test_second_press_is_rejected_while_one_is_running(self) -> None:
+        router, recorder = self._router()
+        recorder.release_gate = threading.Event()
+        self.assertTrue(router.request_press(targets.TARGET_WECHAT))
+        self.assertFalse(router.request_press(targets.TARGET_QQ))
+        recorder.release_gate.set()
+        for _ in range(200):
+            if not router.busy:
+                break
+            time.sleep(0.01)
+
+    def test_unknown_target_is_rejected_without_starting_work(self) -> None:
+        router, recorder = self._router()
+        self.assertFalse(router.request_press("photoshop"))
+        self.assertEqual(recorder.calls, [])
+
+
+class MappingTests(unittest.TestCase):
+    """The binding file must carry the chosen target without loosening the schema."""
+
+    def test_round_trip_keeps_the_target(self) -> None:
+        action = key_mapping.ButtonAction(
+            key_mapping.ActionKind.APP_VOICE, voice_target="wechat"
+        )
+        data = action.to_dict()
+        self.assertEqual(data["kind"], "app_voice")
+        self.assertEqual(data["voice_target"], "wechat")
+        self.assertEqual(key_mapping.ButtonAction.from_dict(data), action)
+
+    def test_target_is_required(self) -> None:
+        for value in ("", "   ", None, 7):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    key_mapping.ButtonAction.from_dict(
+                        {"kind": "app_voice", "voice_target": value}
+                    )
+
+    def test_only_a_registry_slug_is_accepted(self) -> None:
+        for value in ("we chat", " c:/windows/system32/cmd.exe ", "a" * 33, "微信"):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    key_mapping.normalize_voice_target(value)
+
+    def test_other_actions_may_not_carry_a_target(self) -> None:
+        with self.assertRaises(ValueError):
+            key_mapping.ButtonAction.from_dict(
+                {"kind": "key_combo", "keys": ["a"], "voice_target": "wechat"}
+            )
+
+    def test_voice_action_set_keeps_the_mic_owned_by_the_provider(self) -> None:
+        self.assertNotIn(key_mapping.ActionKind.APP_VOICE, key_mapping.VOICE_ACTION_KINDS)
+
+
+if __name__ == "__main__":
+    unittest.main()

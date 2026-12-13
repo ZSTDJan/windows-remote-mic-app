@@ -45,6 +45,21 @@ from . import (
 
 _OPEN_APPLICATION_DISPLAY = f"打开{product_identity.DISPLAY_NAME}"
 
+# Ordinary buttons may borrow another application's own microphone entry. The
+# label describes what the user gets; the value is the registry id resolved by
+# ``app_voice_targets`` at press time, so adding an application never changes
+# the settings schema.
+APP_VOICE_OPTIONS = {
+    "微信 语音转文字（按住 Ctrl+Win）": "wechat",
+    "微信 语音消息（按住右 Alt）": "wechat_voice",
+    "QQ 语音输入文字（按住）": "qq",
+    "Hermes 语音听写": "hermes",
+    "DeepSeek Harness 语音输入": "dsh",
+}
+APP_VOICE_OPTION_BY_TARGET = {
+    target: label for label, target in APP_VOICE_OPTIONS.items()
+}
+
 # Reference action names map to semantic values.  The Windows implementation
 # is intentionally behind these values; the dropdown must never turn
 # ``方向上`` back into a generic ``key_combo`` just because the platform uses
@@ -146,6 +161,7 @@ ACTION_OPTION_GROUPS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
             "打开 Chrome", "打开 Edge", "打开 Zed",
         ),
     ),
+    ("应用语音（按住直接说）", tuple(APP_VOICE_OPTIONS)),
     ("其他", ("禁用",)),
 )
 
@@ -244,6 +260,10 @@ def _action_to_display(action: key_mapping.ButtonAction) -> str:
         return _REMOVED_VOICE_DISPLAY
     if action.kind == key_mapping.ActionKind.VOICE_HOLD:
         return _VOICE_HOLD_DISPLAY
+    if action.kind == key_mapping.ActionKind.APP_VOICE:
+        return APP_VOICE_OPTION_BY_TARGET.get(
+            action.voice_target, f"应用语音：{action.voice_target}"
+        )
     if action.kind == key_mapping.ActionKind.QUICKER_URI:
         return action.uri
     reference_label = _REFERENCE_ACTION_LABELS.get(action.kind)
@@ -290,6 +310,19 @@ def _display_to_action(text: str) -> key_mapping.ButtonAction:
         return key_mapping.ButtonAction(key_mapping.ActionKind.VOICE)
     if text == _VOICE_HOLD_DISPLAY:
         return key_mapping.ButtonAction(key_mapping.ActionKind.VOICE_HOLD)
+    if text in APP_VOICE_OPTIONS:
+        return key_mapping.ButtonAction(
+            key_mapping.ActionKind.APP_VOICE,
+            voice_target=APP_VOICE_OPTIONS[text],
+        )
+    if text.startswith("应用语音："):
+        try:
+            target = key_mapping.normalize_voice_target(text.split("：", 1)[1])
+        except ValueError as exc:
+            raise hotkey.HotkeyParseError("该应用语音目标无效，请重新选择。") from exc
+        return key_mapping.ButtonAction(
+            key_mapping.ActionKind.APP_VOICE, voice_target=target
+        )
     if text == "系统音量 -":
         text = "系统音量 −"
     reference_kind = _REFERENCE_ACTION_KINDS_BY_LABEL.get(text)

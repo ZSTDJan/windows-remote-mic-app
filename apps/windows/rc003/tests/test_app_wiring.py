@@ -3751,6 +3751,11 @@ class OrdinaryButtonGestureWiringTests(_AppWiringTestCase):
                 app_module.action_executor, "request_program_launch", return_value=True
             )))
             effects.append(stack.enter_context(mock.patch.object(
+                app_module.app_voice_targets.AppVoiceRouter,
+                "request_press",
+                return_value=True,
+            )))
+            effects.append(stack.enter_context(mock.patch.object(
                 app_module.element_navigation_control_windows,
                 "toggle_element_navigation",
                 return_value=app_module.element_navigation_control_windows.ToggleResult(
