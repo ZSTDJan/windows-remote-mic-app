@@ -147,6 +147,19 @@ python apps\windows\rc003\scripts\app_voice_probe.py release
 
 `--override '{"wechat": {"hotkey": "rctrl+rwin"}}'` 可以在不改代码的前提下试别的组合键。
 
+## 按键安全（不能让 Alt 卡住）
+
+注入按键最大的事故不是"没唤起来"，是"按下去了没松开"。Alt 被逻辑按住时，记事本、Electron
+编辑器里所有字母键都会变成菜单快捷键——看起来像"键盘坏了"，而微信这种自己处理输入的应用
+还正常，很容易误判。这里加了三道保险：
+
+1. **扩展键必须带 `KEYEVENTF_EXTENDEDKEY`**：右 Alt、右 Ctrl、左右 Win、Insert/Delete/方向键
+   都是扩展键，按下和抬起必须带同一个标志。之前右 Alt 抬起时漏了这个标志，键就没清掉。
+2. **每次抬起都扫一遍所有修饰键**：`release_all_modifiers()` 无条件给 11 个修饰键发 key-up，
+   不依赖"我记得刚才按了什么"。抬起逻辑在独立进程里跑时（探针 CLI）也能清干净。
+3. **按住上限 60 秒**：`AppVoiceRouter` 每次按下都挂一个看门狗，超时就自己松开并写一条警告，
+   防止松手边沿丢失后键一直按着。
+
 ## 加一个新软件
 
 在 `app_voice_targets.py` 的 `TARGETS` 里补一条：进程名、窗口类名、`trigger`、控件名

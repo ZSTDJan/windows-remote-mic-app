@@ -696,6 +696,42 @@ _MOUSE_INPUT = 0
 _KEY_INPUT = 1
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
+_KEYEVENTF_EXTENDEDKEY = 0x0001
+
+# Extended keys must be injected and released *with* KEYEVENTF_EXTENDEDKEY.
+# Without it a press key-up does not clear the key: sending right Alt down and
+# then up without the flag leaves RAlt logically held, and every window that
+# honours menu accelerators (Notepad, Electron editors) stops accepting normal
+# typing while custom editors (WeChat) still look fine.
+_EXTENDED_VKS = frozenset(
+    {
+        0xA3,  # RCtrl
+        0xA5,  # RAlt
+        0x5B,  # LWin
+        0x5C,  # RWin
+        0x2D,  # Insert
+        0x2E,  # Delete
+        0x24,  # Home
+        0x23,  # End
+        0x21,  # PageUp
+        0x22,  # PageDown
+        0x26,  # Up
+        0x28,  # Down
+        0x25,  # Left
+        0x27,  # Right
+        0x90,  # NumLock
+        0x6F,  # Divide
+    }
+)
+
+# Every modifier, in both the side-specific and the generic form, so a stuck
+# key can be cleared without knowing which one was leaked.
+_MODIFIER_VKS = (0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C, 0x10, 0x11, 0x12)
+
+# Ceiling for a single hold. The real remote releases within seconds; if the
+# release edge is ever lost, the router releases on its own instead of leaving
+# Alt or Win pressed for the rest of the session.
+_APP_VOICE_MAX_HOLD_SECONDS = 60.0
 
 _VK_BY_TOKEN = {
     "lctrl": 0xA2,
@@ -804,12 +840,30 @@ def virtual_key_for(token: str) -> int:
 
 
 def _send_key(vk: int, *, up: bool) -> None:
+    flags = _KEYEVENTF_KEYUP if up else 0
+    if vk in _EXTENDED_VKS:
+        flags |= _KEYEVENTF_EXTENDEDKEY
     _send_input(
         _INPUT(
             type=_KEY_INPUT,
-            union=_INPUTUNION(ki=_KEYBDINPUT(vk, 0, _KEYEVENTF_KEYUP if up else 0, 0, 0)),
+            union=_INPUTUNION(ki=_KEYBDINPUT(vk, 0, flags, 0, 0)),
         )
     )
+
+
+def release_all_modifiers() -> None:
+    """Emit key-up for every modifier, whether or not we think any is down.
+
+    Cheap insurance: a dropped release edge, a killed process or an extended-key
+    mismatch all leave a modifier logically held, and a held Alt/Win turns every
+    later keystroke into a menu accelerator. Sending an extra key-up for a key
+    that is already up is a no-op.
+    """
+
+    if os.name != "nt":
+        return
+    for vk in _MODIFIER_VKS:
+        _send_key(vk, up=True)
 
 
 def send_hotkey_down(tokens: Sequence[str]) -> None:
@@ -1058,6 +1112,8 @@ class AppVoiceSession:
                 # at 0 because its chord is processed window-wide.
                 if target.composer_band > 0:
                     self._click_composer(target, hwnd)
+                # Clear anything a previous run leaked before pressing again.
+                release_all_modifiers()
                 send_hotkey_down(hotkey_tokens(target))
             else:
                 control = find_control(hwnd, target.control_names, target.control_timeout)
@@ -1131,21 +1187,24 @@ class AppVoiceSession:
         """Undo a press. Safe to call when nothing is active."""
 
         target = self._active
-        if target is None:
-            return True
         hwnd = self._active_hwnd
         self._active = None
         self._active_hwnd = None
+        self.last_error = None
         try:
-            action = release_action(target)
-            if action == "hotkey_up":
-                send_hotkey_up(hotkey_tokens(target))
-            elif action == "mouse_up":
-                release_control(hwnd)
-            return True
+            if target is not None:
+                action = release_action(target)
+                if action == "hotkey_up":
+                    send_hotkey_up(hotkey_tokens(target))
+                elif action == "mouse_up":
+                    release_control(hwnd)
         except BaseException as error:  # noqa: BLE001
             self.last_error = error
-            return False
+        finally:
+            # Never leave a modifier behind, even when the target is unknown
+            # (e.g. the session lives in another process than the press did).
+            release_all_modifiers()
+        return self.last_error is None
 
 
 class AppVoiceRouter:
@@ -1170,6 +1229,7 @@ class AppVoiceRouter:
         self._press_thread: Optional[threading.Thread] = None
         self._release_requested = False
         self._target_id: Optional[str] = None
+        self._watchdog: Optional[threading.Timer] = None
 
     @property
     def busy(self) -> bool:
@@ -1200,7 +1260,31 @@ class AppVoiceRouter:
             )
             self._press_thread = thread
         thread.start()
+        # A dropped release edge must not leave Alt/Win held for the rest of the
+        # day: after a generous ceiling the router releases on its own.
+        self._arm_watchdog(resolved)
         return True
+
+    def _arm_watchdog(self, target_id: str) -> None:
+        self._cancel_watchdog()
+        timer = threading.Timer(_APP_VOICE_MAX_HOLD_SECONDS, self._force_release, (target_id,))
+        timer.daemon = True
+        self._watchdog = timer
+        timer.start()
+
+    def _cancel_watchdog(self) -> None:
+        timer, self._watchdog = self._watchdog, None
+        if timer is not None:
+            timer.cancel()
+
+    def _force_release(self, target_id: str) -> None:
+        self._logger.warning(
+            "app voice held longer than %.0fs, forcing release: target=%s",
+            _APP_VOICE_MAX_HOLD_SECONDS,
+            target_id,
+        )
+        self.session.release()
+        release_all_modifiers()
 
     def request_release(self) -> None:
         """Stop the active target; never waits for a press that is still starting.
@@ -1215,9 +1299,11 @@ class AppVoiceRouter:
             if self._press_thread is not None:
                 self._release_requested = True
                 return
+        self._cancel_watchdog()
         self.session.release()
 
     def _run_press(self, target_id: str) -> None:
+        started = False
         try:
             started = self.session.press(target_id)
             if started:
@@ -1234,5 +1320,11 @@ class AppVoiceRouter:
                 self._press_thread = None
                 self._release_requested = False
             if release_now:
+                self._cancel_watchdog()
                 self.session.release()
                 self._logger.info("app voice released on deferred edge: target=%s", target_id)
+            elif not started:
+                # Nothing is held, so the watchdog is pointless; sweep in case
+                # the failed press already put a modifier down.
+                self._cancel_watchdog()
+                release_all_modifiers()

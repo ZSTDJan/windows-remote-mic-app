@@ -10,6 +10,8 @@ from __future__ import annotations
 import threading
 import time
 import unittest
+import unittest.mock
+from types import SimpleNamespace
 
 from ovb_rc003 import app_voice_targets as targets
 from ovb_rc003 import key_mapping
@@ -201,6 +203,44 @@ class ReleaseTests(unittest.TestCase):
         session = targets.AppVoiceSession()
         self.assertTrue(session.release())
         self.assertIsNone(session.active_target)
+
+    def test_extended_keys_are_released_with_the_extended_flag(self) -> None:
+        # Sending RAlt down and up without KEYEVENTF_EXTENDEDKEY leaves RAlt
+        # logically held: Notepad and Electron editors stop typing while WeChat
+        # still looks fine.  Every extended key must carry the flag both ways.
+        sent: list[int] = []
+        original = targets._send_input
+        targets._send_input = lambda event: sent.append(event.union.ki.dwFlags)  # type: ignore[assignment]
+        try:
+            targets._send_key(0xA5, up=False)  # RAlt
+            targets._send_key(0xA5, up=True)
+            targets._send_key(0x5B, up=True)  # LWin
+            targets._send_key(0xA4, up=True)  # LAlt is *not* extended
+        finally:
+            targets._send_input = original  # type: ignore[assignment]
+        # Down and up must agree on the extended flag, otherwise the key-up is
+        # delivered for a different key identity and the press leaks.
+        self.assertTrue(sent[0] & targets._KEYEVENTF_EXTENDEDKEY)
+        self.assertFalse(sent[0] & targets._KEYEVENTF_KEYUP)
+        self.assertTrue(sent[1] & targets._KEYEVENTF_EXTENDEDKEY)
+        self.assertTrue(sent[1] & targets._KEYEVENTF_KEYUP)
+        self.assertTrue(sent[2] & targets._KEYEVENTF_EXTENDEDKEY)
+        self.assertFalse(sent[3] & targets._KEYEVENTF_EXTENDEDKEY)
+
+    def test_release_sweeps_modifiers_even_without_an_active_target(self) -> None:
+        # The release edge can arrive in a different process than the press
+        # (probe CLI), and a crashed worker leaves _active empty: the sweep must
+        # not depend on knowing which key was pressed.
+        session = targets.AppVoiceSession()
+        swept: list[tuple[int, bool]] = []
+        original = targets._send_key
+        targets._send_key = lambda vk, up: swept.append((vk, up))  # type: ignore[assignment]
+        try:
+            with unittest.mock.patch.object(targets, "os", SimpleNamespace(name="nt")):
+                self.assertTrue(session.release())
+        finally:
+            targets._send_key = original  # type: ignore[assignment]
+        self.assertEqual({vk for vk, up in swept if up}, set(targets._MODIFIER_VKS))
 
     def test_native_target_refuses_direct_drive(self) -> None:
         session = targets.AppVoiceSession()
