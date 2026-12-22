@@ -12,6 +12,14 @@ Release status: APPROVED
   with Remote Mic on 2026-09-24; no broader reuse or modification license is
   implied by this record
 
+## Chromecast battery compartment comparison
+
+- File: `docs/images/chromecast-battery-compartments.jpg`
+- The offline tutorial and the GitHub setup guide use the same comparison
+  photo selected for the project on 2026-12-22. The image is included
+  unchanged for device identification. No permission for unrelated uses
+  is implied.
+
 ## Windows application icons
 
 - Files: `apps/windows/rc003/src/ovb_rc003/assets/icons/remote-mic-connected.svg`,
