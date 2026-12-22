@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "name": "py-spy",
+  "version": "0.4.3",
+  "url": "https://github.com/benfred/py-spy/releases/download/v0.4.3/py_spy-0.4.3-py2.py3-none-win_amd64.whl",
+  "archive_sha256": "b14e00fddd4bfb12628e5c04b7d22c6754ae4c31bdfad0728adbe091ed26445f",
+  "binary_member": "py_spy-0.4.3.data/scripts/py-spy.exe",
+  "binary_sha256": "0890578ca20bf839d7f890bbcdb508a21cb9f1b71f99bf32be371c5e492a0b48",
+  "license_member": "py_spy-0.4.3.dist-info/licenses/LICENSE",
+  "license_sha256": "2e1597b7eeb2ebd75dd15ff5863283ef452c9a51bc473150132b68c69fbe996d"
+}
