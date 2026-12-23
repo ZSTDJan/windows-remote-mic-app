@@ -11,7 +11,7 @@ import time
 from . import config, hid_elevation_windows, remote_selection
 from .chromecast_buttons import HidButtonReceiver, empty_stop_details
 from .chromecast_channel import (Channel, ParentLease, SessionIdentity, DIAGNOSTIC_REASONS,
-                                RECOVERY_DELAYS, RECOVERABLE_RECEIVE_REASONS)
+                                RECOVERY_DELAYS, RECOVERABLE_RECEIVE_REASONS, VOICE_SESSION_STALLED)
 from .chromecast_device_windows import SelectedDevice
 from .chromecast_hid_tap_windows import HidTap, startup_record
 from .chromecast_observation import Observation
@@ -300,6 +300,20 @@ async def _receive_once(identity, parent, pipe, recovery):
                         voice_open = asyncio.create_task(voice.open())
                     else:
                         await voice.tick()
+                    # A fail-closed 'blocked' cleanup can leave the remote
+                    # firmware believing the ATVV session is still open, so it
+                    # never sends AUDIO_START (mic LED off, no new audio). No
+                    # in-session path can recover that safely. Rebuild the
+                    # whole receiver session through the proven retry chain.
+                    if getattr(voice, "session_stalled", lambda _now: False)(now):
+                        diagnostic("failed", VOICE_SESSION_STALLED)
+                        # The stalled remote never answers MIC_CLOSE; its GATT
+                        # stream dies with this session anyway. Drop that
+                        # liability so cleanup can confirm and the retry event
+                        # is actually emitted. Gate state/host hotkey stay
+                        # owned until the runtime rebuilds the whole session.
+                        voice.abandon_for_session_rebuild()
+                        raise PipeError(VOICE_SESSION_STALLED)
             observation.flush()
             await asyncio.sleep(.05)
         cleanup_ok = True

@@ -178,6 +178,27 @@ class VoiceReceiver:
         self._startup.clear()
         self._startup_bytes = 0
 
+    def session_stalled(self, now):
+        """Fail-closed cleanup has been stuck long enough to need a rebuild.
+
+        The receiver is the only owner of the gate; the elevated worker asks
+        here once per receive loop and turns a True into a recoverable worker
+        exit. State stays untouched here so all cleanup liability is preserved
+        until the whole session is rebuilt by the runtime.
+        """
+        return self.available and not self.detect_only and self.gate.session_stalled(now)
+
+    def abandon_for_session_rebuild(self):
+        """Release per-connection stream liability before the worker exits.
+
+        Called only on the stalled-session path. The GATT stream dies with the
+        receiver session, so no individual MIC_CLOSE can succeed; the gate
+        keeps its 'blocked' state and the host keeps hotkey ownership until the
+        runtime tears the session down and starts a fresh one.
+        """
+        if not self.detect_only:
+            self.gate.abandon_for_session_rebuild()
+
     def note_activity(self, stamp):
         # Called only for a selected-device known HID press, never host-wide
         # copy counters or a timer. Activity during discovery also counts.
