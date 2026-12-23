@@ -17,9 +17,9 @@
 
 ## 下载与版本
 
-**[下载正式版 1.0.145](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.145/RemoteMicRC003-1.0.145-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.145) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.145) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.145/SHA256SUMS.txt)
+**[下载正式版 1.0.146](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.146/RemoteMicRC003-1.0.146-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.146) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.146) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.146/SHA256SUMS.txt)
 
-当前正式版为 **1.0.145**。新增[本地模型离线转写](#本地模型离线转写)，适配部分单次约 15 秒的谷歌遥控器。打开“教程”可对照图片配对和设置。限时款的按键映射和语音上屏仍待更多实机验证。
+当前正式版为 **1.0.146**。新增[模型转写和智能润色](#模型转写和智能润色)，下载前可选存放位置。选择输入法后，还能查看本机版本和适配情况。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
@@ -30,7 +30,7 @@
 ## 能做什么
 
 - 给遥控器按键设置方向、确认、音量、快捷键、鼠标操作、Quicker、预设文字或打开程序；同一按键可分别设置单击、双击和长按。
-- 把光标放在输入框里，对着遥控器说话，用输入法或本地模型转写成文字。
+- 用输入法或模型把语音转成文字，可以自动输入，也可以先查看模型转写结果。
 - 在“管理按键配置”中复制、应用、重命名和删除配置副本，或导出／导入文件备份；当前映射始终自动保存。
 - 在通知区域保持运行；关闭设置窗口通常会隐藏，结束程序请从通知区域选择“完全退出”。
 
@@ -56,9 +56,14 @@
 3. 第一次建议选“按住型”。**通过快捷键启动**的软件，要核对两边的语音快捷键。点“语音按键”旁的刷新图标，读取失败可手动录入。列表中最后一项由无线麦**直接控制录音**，不用设置快捷键。
 4. 打开记事本，点一下空白处。按住遥控器话筒键说一句，松开后确认文字出现。支持“开关型”的遥控器也可以按一次开始，再按一次结束，切换后要核对对应的快捷键。
 
-#### 本地模型离线转写
+#### 模型转写和智能润色
 
-在“语音”页选“本地模型转写”，点“下载组件”。首次需联网下载约 870 MB 的 Qwen 模型，以后可离线使用，无需输入法或虚拟声卡。
+1. 在“语音”页选“模型转写”。本地识别有三款模型，默认千问 0.6B，首次下载约 870 MB。下载后能离线使用，无需另装输入法或虚拟声卡。
+2. 想把模型放在 D 盘，下载前点模型右侧的“··· → 更改存放位置”。三款识别模型共用一个位置，润色模型可单独选。换盘时会一起移动已有模型和未完成的下载。
+3. 需要整理口述内容时打开“智能润色”。本地千问 2B 首次下载约 1.31 GB。点“编辑指令”可修改润色要求。
+4. 在“录音与输入”里选“自动输入”或“仅显示结果”。前者会把文字填到输入框，后者把文字留在气泡里，方便核对和复制。
+
+选择在线服务需要配置密钥，服务商可能收费。在线识别会上传录音，在线润色会发送识别文字、润色指令和词典中的全部词条。首次选择模型转写时使用本地识别，润色默认关闭。
 
 #### 应用自带语音
 
@@ -98,7 +103,7 @@
 <details>
 <summary>开发与技术资料</summary>
 
-正式版源码和构建说明见 [v1.0.145](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.145)。
+正式版源码和构建说明见 [v1.0.146](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.146)。
 元素导航的独立项目 OrthoFocus 见 [项目说明](apps/windows/orthofocus/README.md)。
 
 </details>
