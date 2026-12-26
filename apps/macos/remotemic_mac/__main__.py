@@ -51,16 +51,17 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_sniff(args: argparse.Namespace) -> int:
-    results = asyncio.run(ble.scan(timeout=args.seconds))
+    results = asyncio.run(ble.scan_all(timeout=args.seconds))
     if not results:
         print("没有扫描到任何 BLE 设备。检查蓝牙权限，或先按一下遥控器唤醒它。")
         return 1
-    results.sort(key=lambda item: not item["supported"])
-    print(f"{'可用':<4} {'RSSI':>5}  {'名称':<28} 地址 / profile")
+    results.sort(key=lambda item: (not item["supported"], not item.get("connected")))
+    print(f"{'可用':<4} {'状态':<6} {'RSSI':>5}  {'名称':<28} 地址 / profile")
     for item in results:
         mark = "★" if item["supported"] else " "
+        state = "[已连接]" if item.get("connected") else ""
         print(
-            f"{mark:<4} {str(item.get('rssi') or '-'):>5}  "
+            f"{mark:<4} {state:<6} {str(item.get('rssi') or '-'):>5}  "
             f"{str(item.get('name') or '(无名)'):<28} {item['address']} {item.get('profile') or ''}"
         )
     return 0
@@ -87,7 +88,7 @@ def cmd_mic_test(args: argparse.Namespace) -> int:
 
     found = audio.find_input_device(args.device)
     if found is None:
-        print(f"\n找不到可录音设备 {args.device!r}。先装 BlackHole：brew install blackhole-2ch")
+        print(f"\n找不到可录音设备 {args.device!r}。先装 BlackHole：brew install --cask blackhole-2ch && sudo killall coreaudiod")
         return 1
     print(f"\n从 {found['name']!r} 录 {args.seconds:.0f} 秒…（按住遥控器语音键说话）")
     result = audio.record_microphone(seconds=args.seconds, device_name=args.device)

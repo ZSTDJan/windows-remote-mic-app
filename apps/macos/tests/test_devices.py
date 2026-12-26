@@ -109,6 +109,32 @@ def test_chromecast_consumer_two_byte_layout():
     assert devices.decode_chromecast_button(bytes((0x24, 0x02))) == "back"
 
 
+def test_chromecast_fw267_short_and_array_reports():
+    # 1 字节单键（固件 26.7）
+    assert devices.decode_chromecast_buttons(b"\x07") == frozenset({"ok"})
+    assert devices.decode_chromecast_buttons(b"\x02") == frozenset({"menu"})
+    assert devices.decode_chromecast_buttons(b"\x0c") == frozenset({"volume_up"})
+    assert devices.decode_chromecast_buttons(b"\x00") == frozenset()
+    assert devices.decode_chromecast_button(b"\x07") == "ok"
+    assert devices.decode_chromecast_button(b"\x00") is None
+
+    # 2 字节数组（含双键并发）与 3 字节带 Report ID
+    assert devices.decode_chromecast_buttons(b"\x07\x00") == frozenset({"ok"})
+    assert devices.decode_chromecast_buttons(b"\x07\x04") == frozenset({"ok", "down"})
+    assert devices.decode_chromecast_buttons(b"\x01\x07\x00") == frozenset({"ok"})
+    assert devices.decode_chromecast_buttons(b"\x01\x07\x04") == frozenset({"ok", "down"})
+    assert devices.decode_chromecast_button(b"\x07\x00") == "ok"
+    assert devices.decode_chromecast_button(b"\x01\x07\x00") == "ok"
+
+    # 语音/搜索键 (0x09 / 0x0221) 与未使用码位 (0x10 / 0x0079) 安全忽略
+    assert devices.decode_chromecast_buttons(b"\x09") == frozenset()
+    assert devices.decode_chromecast_buttons(b"\x10") == frozenset()
+    assert devices.decode_chromecast_buttons(bytes((0x21, 0x02))) == frozenset()
+    assert devices.decode_chromecast_buttons(bytes((0x79, 0x00))) == frozenset()
+    assert devices.decode_chromecast_button(b"\x09") is None
+    assert devices.decode_chromecast_button(bytes((0x21, 0x02))) is None
+
+
 def test_profiles_match_by_hid_ids():
     assert devices.find_profile_by_hid(0x2717, 0x32B8).id == devices.XIAOMI_RC003
     assert devices.find_profile_by_hid(0x18D1, 0x9450).id == devices.CHROMECAST_REMOTE

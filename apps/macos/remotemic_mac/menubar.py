@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 from typing import Optional
 
-from . import actions, daemon as daemon_mod
+from . import actions, btlog, daemon as daemon_mod, transcribe
 
 try:
     import objc  # type: ignore
@@ -45,18 +45,29 @@ STATUS_ICONS = {
 
 _STATUS_ROWS = (
     ("hid", "遥控器: 未连接"),
+    ("btlog", "按键恢复(26.7): 未启用"),
     ("ble", "语音链路: 未连接"),
+    ("bh", "虚拟麦克风: 检测中"),
+    ("mode", "语音模式: 按住说话"),
     ("voice", "麦克风: 空闲"),
     ("caps", "能力: 未协商"),
     ("actions", "已执行动作: 0"),
 )
 
 _ACTION_ROWS = (
-    ("重新连接 HID", "reconnectHid:"),
+    ("断开蓝牙去系统配对（暂停 2 分钟）", "pauseForPairing:"),
+    ("重新连接蓝牙 (HID + 语音)", "reconnectAll:"),
+    ("切换固件 26.7 按键恢复（开/关）", "toggleBtLogRecovery:"),
+    ("安装蓝牙日志描述文件（修复 26.7 单键）", "installLoggingProfile:"),
+    ("切换语音模式（按住 / 开关）", "toggleVoiceMode:"),
+    ("试听最近录音", "playLastVoice:"),
     ("重载配置", "reloadConfig:"),
     ("打开配置文件", "openConfig:"),
     ("打开日志", "openLog:"),
     ("打开录音目录", "openVoice:"),
+    ("声音设置…", "openSound:"),
+    ("蓝牙设置…", "openBluetooth:"),
+    ("输入监控设置…", "openInputMonitoring:"),
     ("辅助功能设置…", "openAccessibility:"),
     ("复制诊断信息", "copyDiag:"),
     ("按住说话说明", "help:"),
@@ -76,8 +87,23 @@ class _MenuTarget(NSObject):
     def tick_(self, _timer):
         self.owner._tick()
 
-    def reconnectHid_(self, sender):
-        self.owner._reconnect_hid(sender)
+    def pauseForPairing_(self, sender):
+        self.owner._pause_for_pairing(sender)
+
+    def reconnectAll_(self, sender):
+        self.owner._reconnect_all(sender)
+
+    def toggleBtLogRecovery_(self, sender):
+        self.owner._toggle_bt_log_recovery(sender)
+
+    def installLoggingProfile_(self, sender):
+        self.owner._install_logging_profile(sender)
+
+    def toggleVoiceMode_(self, sender):
+        self.owner._toggle_voice_mode(sender)
+
+    def playLastVoice_(self, sender):
+        self.owner._play_last_voice(sender)
 
     def reloadConfig_(self, sender):
         self.owner._reload_config(sender)
@@ -90,6 +116,15 @@ class _MenuTarget(NSObject):
 
     def openVoice_(self, sender):
         self.owner._open_voice(sender)
+
+    def openSound_(self, sender):
+        self.owner._open_sound(sender)
+
+    def openBluetooth_(self, sender):
+        self.owner._open_bluetooth(sender)
+
+    def openInputMonitoring_(self, sender):
+        self.owner._open_input_monitoring(sender)
 
     def openAccessibility_(self, sender):
         self.owner._open_accessibility(sender)
@@ -179,23 +214,50 @@ class MenuBarApp:
         except Exception:
             return
         title = STATUS_ICONS["ready"]
-        if status["dry_run"]:
-            title = STATUS_ICONS["dry-run"]
         if status["voice"]["recording"]:
             title = STATUS_ICONS["recording"]
-        elif not status["hid"]["connected"]:
-            title = STATUS_ICONS["no-hid"]
-        elif not status["ble"]["connected"] and status["device"] != "chromecast-remote":
+        elif status["dry_run"]:
+            title = STATUS_ICONS["dry-run"]
+        elif status["ble"]["connected"]:
+            title = STATUS_ICONS["ready"]
+        elif status["hid"]["connected"]:
             title = STATUS_ICONS["ble-off"]
+        else:
+            title = STATUS_ICONS["no-hid"]
         if self.status_item is not None:
             button = self.status_item.button()
             if button is not None:
                 button.setTitle_(title)
 
         hid = status["hid"]
-        self._set("hid", f"遥控器: {hid['name'] or '未连接'}" + (f"（{hid['reports']} 帧）" if hid["connected"] else ""))
+        if hid["connected"]:
+            self._set("hid", f"遥控器: {hid['name'] or '已连接'}（{hid['reports']} 帧）")
+        elif status["ble"]["connected"]:
+            self._set("hid", "遥控器按键(HID): 未配对（请点下方暂停配对）")
+        else:
+            self._set("hid", "遥控器: 未连接")
+        btl = status.get("btlog") or {}
+        if not btl.get("enabled"):
+            self._set("btlog", "按键恢复(26.7): 未启用")
+        elif btl.get("reports", 0) > 0:
+            self._set("btlog", f"按键恢复(26.7): 已生效（已捕获 {btl['reports']} 帧）")
+        elif btl.get("private_masked"):
+            self._set("btlog", "按键恢复(26.7): 需安装描述文件（日志被脱敏）")
+        elif not hid["connected"]:
+            self._set("btlog", "按键恢复(26.7): 等待加密配对（HID未创建）")
+        else:
+            self._set("btlog", "按键恢复(26.7): 监听中（按遥控器键测试）")
         self._set("ble", f"语音链路: {'已连接' if status['ble']['connected'] else '未连接'}")
+        bh = status.get("blackhole") or {}
+        if not bh.get("installed"):
+            self._set("bh", "虚拟麦克风: 未安装 BlackHole 2ch")
+        elif bh.get("is_default"):
+            self._set("bh", f"虚拟麦克风: {bh.get('input_name') or 'BlackHole'}（默认输入）")
+        else:
+            self._set("bh", f"虚拟麦克风: {bh.get('input_name') or 'BlackHole'}（未设默认）")
         voice = status["voice"]
+        mode_text = "点击开关" if voice.get("mode") == "toggle" else "按住说话"
+        self._set("mode", f"语音模式: {mode_text}")
         if voice["recording"]:
             self._set("voice", f"麦克风: 录音中 {voice['elapsed']}s（{voice['sink']}）")
         else:
@@ -212,10 +274,70 @@ class MenuBarApp:
 
     # ------------------------------------------------------------------ 菜单
 
-    def _reconnect_hid(self, _sender=None) -> None:
-        reader = getattr(self.daemon, "_hid_reader", None)
-        if reader is not None:
+    def _pause_for_pairing(self, _sender=None) -> None:
+        pause = getattr(self.daemon.link, "pause_for_pairing", None)
+        if pause is not None:
+            pause(120.0)
+        actions.Executor().open_url("x-apple.systempreferences:com.apple.BluetoothSettings")
+        self._notify("RemoteMic", "已暂停蓝牙 2 分钟", "请在系统设置 → 蓝牙 中完成遥控器配对（按住 主页+返回 3 秒）")
+
+    def _reconnect_all(self, _sender=None) -> None:
+        readers = list(getattr(self.daemon, "_hid_readers", []) or [])
+        if not readers:
+            reader = getattr(self.daemon, "_hid_reader", None)
+            if reader is not None:
+                readers = [reader]
+        for reader in readers:
             threading.Thread(target=reader.stop, daemon=True).start()
+        force_reconnect = getattr(self.daemon.link, "force_reconnect", None)
+        if force_reconnect is not None:
+            force_reconnect()
+        self._notify("RemoteMic", "正在重连", "已触发 HID 与 BLE 语音链路重连")
+
+    def _toggle_bt_log_recovery(self, _sender=None) -> None:
+        current = bool(getattr(self.daemon.config, "bt_log_recovery", False))
+        next_state = not current
+        setter = getattr(self.daemon, "set_bt_log_recovery", None)
+        if setter is not None:
+            setter(next_state)
+        self._notify(
+            "RemoteMic",
+            "固件 26.7 按键恢复已" + ("开启" if next_state else "关闭"),
+            "已启用蓝牙日志恢复（仅限 com.apple.bluetooth）" if next_state else "已停止监听蓝牙调试日志",
+        )
+        self._tick()
+
+    def _install_logging_profile(self, _sender=None) -> None:
+        profile_path = btlog.write_logging_profile()
+        executor = actions.Executor()
+        executor.open_url(str(profile_path))
+        executor.open_url("x-apple.systempreferences:com.apple.Profiles-Settings.extension")
+        self._notify(
+            "RemoteMic",
+            "已打开描述文件",
+            "请在 系统设置 → 通用 → 设备管理 中点击安装「RemoteMic 蓝牙按键兼容日志」",
+        )
+
+    def _toggle_voice_mode(self, _sender=None) -> None:
+        current = self.daemon.config.voice.mode
+        next_mode = "toggle" if current == "hold" else "hold"
+        self.daemon.config.voice.mode = next_mode
+        self.daemon.link.voice_mode = next_mode
+        try:
+            self.daemon.config.save()
+        except Exception:
+            pass
+        label = "点击开关（免按住）" if next_mode == "toggle" else "按住说话"
+        self._notify("RemoteMic", "语音模式已切换", label)
+        self._tick()
+
+    def _play_last_voice(self, _sender=None) -> None:
+        wav_path = getattr(self.daemon.voice, "last_wav_path", None)
+        if wav_path is None or not Path(wav_path).exists():
+            self._notify("RemoteMic", "没有可试听录音", "WAV 仅在未装 BlackHole 或开启转写时保留")
+            return
+        if not transcribe.playback(Path(wav_path)):
+            self._notify("RemoteMic", "播放失败", str(wav_path))
 
     def _reload_config(self, _sender=None) -> None:
         self.daemon.reload_config()
@@ -235,6 +357,17 @@ class MenuBarApp:
     def _open_voice(self, _sender=None) -> None:
         daemon_mod.VOICE_DIR.mkdir(parents=True, exist_ok=True)
         actions.Executor().open_url(str(daemon_mod.VOICE_DIR))
+
+    def _open_sound(self, _sender=None) -> None:
+        actions.Executor().open_url("x-apple.systempreferences:com.apple.Sound-Settings.extension")
+
+    def _open_bluetooth(self, _sender=None) -> None:
+        actions.Executor().open_url("x-apple.systempreferences:com.apple.BluetoothSettings")
+
+    def _open_input_monitoring(self, _sender=None) -> None:
+        actions.Executor().open_url(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent"
+        )
 
     def _open_accessibility(self, _sender=None) -> None:
         actions.Executor().open_url(

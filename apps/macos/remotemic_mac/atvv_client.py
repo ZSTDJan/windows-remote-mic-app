@@ -42,6 +42,10 @@ except Exception:  # pragma: no cover
 EXTEND_SECONDS = 20.0
 # 只有最近这么久之内收到过音频才值得保活（上游 2 秒窗口）
 EXTEND_ACTIVE_WINDOW = 2.0
+# CAPS 尚未协商成功时，在保活循环里周期性重试的间隔
+CAPS_RETRY_SECONDS = 5.0
+# Chromecast toggle（点击开关）模式等待设备回发 04 00 02 00 的超时
+TOGGLE_OPEN_TIMEOUT_SECONDS = 3.0
 
 
 @dataclass
@@ -75,11 +79,16 @@ class AtvvClient:
         events: VoiceEvents,
         gain_db: float = 10.0,
         variant: str = "xiaomi",
+        *,
+        ble_device=None,
+        voice_mode: str = "hold",
     ) -> None:
         self.address = address
         self.events = events
         self.variant = variant
         self.chromecast = variant == "chromecast"
+        self.voice_mode = voice_mode if voice_mode in ("hold", "toggle") else "hold"
+        self._ble_device = ble_device
         self.session = ATVVSession()
         self.session.gain_db = gain_db
         self.caps: Optional[atvv.ATVVCapabilities] = None
@@ -99,7 +108,10 @@ class AtvvClient:
         self._pending_close_id: Optional[int] = None
         self._last_audio_at: float = 0.0
         self._next_extend_at: float = 0.0
+        self._last_caps_retry_at: float = 0.0
         self._keepalive_task: Optional[asyncio.Task] = None
+        self._toggle_opening = False
+        self._toggle_timeout_task: Optional[asyncio.Task] = None
 
     # ------------------------------------------------------------------ 状态
 
@@ -127,7 +139,16 @@ class AtvvClient:
         self._stream = None
         self._active_stream_id = None
         self._pending_close_id = None
-        client = make_client(self.address, disconnected_callback=self._on_disconnected)
+        self._toggle_opening = False
+        if self._ble_device is not None:
+            client = make_client(
+                self.address,
+                disconnected_callback=self._on_disconnected,
+                ble_device=self._ble_device,
+                services=[atvv.VOICE_SERVICE_UUID],
+            )
+        else:
+            client = make_client(self.address, disconnected_callback=self._on_disconnected)
         self._client = client
         self._caps_event.clear()
         await asyncio.wait_for(client.connect(), timeout=timeout)
@@ -139,20 +160,45 @@ class AtvvClient:
 
         if self.chromecast:
             self._next_extend_at = time.monotonic() + EXTEND_SECONDS
+            self._last_caps_retry_at = time.monotonic()
             self._keepalive_task = asyncio.create_task(self._keepalive_loop())
 
-        # 协商能力；失败再试一次 on-request 变体
-        try:
-            await self.request_capabilities(wait=4.0)
-        except asyncio.TimeoutError:
-            self.events.on_log("能力协商超时，改用 on-request 变体重试")
+        # 协商能力；Chromecast 刚唤醒时可能丢首帧，先重试几次再试 on-request 变体
+        if self.chromecast:
+            negotiated = False
+            for attempt in range(3):
+                try:
+                    await self.request_capabilities(wait=3.0)
+                    negotiated = True
+                    break
+                except asyncio.TimeoutError:
+                    if attempt < 2:
+                        self.events.on_log(f"能力协商超时，重试 ({attempt + 2}/3)")
+                        await asyncio.sleep(0.25)
+            if not negotiated:
+                self.events.on_log("能力协商超时，改用 on-request 变体重试")
+                try:
+                    await self.request_capabilities(wait=3.0, on_request=True)
+                except asyncio.TimeoutError:
+                    self.events.on_log("仍未收到能力包：将在后台继续重试，按键仍可用")
+        else:
             try:
-                await self.request_capabilities(wait=4.0, on_request=True)
+                await self.request_capabilities(wait=4.0)
             except asyncio.TimeoutError:
-                self.events.on_log("仍未收到能力包：语音可能不可用，但按键仍可用")
+                self.events.on_log("能力协商超时，改用 on-request 变体重试")
+                try:
+                    await self.request_capabilities(wait=4.0, on_request=True)
+                except asyncio.TimeoutError:
+                    self.events.on_log("仍未收到能力包：语音可能不可用，但按键仍可用")
+
+    def _cancel_toggle_timeout(self) -> None:
+        task, self._toggle_timeout_task = self._toggle_timeout_task, None
+        if task is not None:
+            task.cancel()
 
     async def close(self) -> None:
         self._closed = True
+        self._cancel_toggle_timeout()
         task, self._keepalive_task = self._keepalive_task, None
         if task is not None:
             task.cancel()
@@ -177,10 +223,21 @@ class AtvvClient:
             pass
         self._mic_open = False
         self._stream = None
+        self._active_stream_id = None
+        self._pending_close_id = None
+        self._toggle_opening = False
 
     def _on_disconnected(self, _client) -> None:  # bleak 回调
+        self._closed = True
+        task, self._keepalive_task = self._keepalive_task, None
+        if task is not None:
+            task.cancel()
+        self._cancel_toggle_timeout()
         self._mic_open = False
         self._stream = None
+        self._active_stream_id = None
+        self._pending_close_id = None
+        self._toggle_opening = False
         self.events.on_audio_state("disconnected")
         self.events.on_log("BLE 连接断开")
 
@@ -269,12 +326,14 @@ class AtvvClient:
     async def _close_chromecast_stream(self) -> None:
         """收尾：对刚结束（或被主机叫停）的流写 MIC_CLOSE ``0D <stream>``。"""
 
+        self._cancel_toggle_timeout()
+        self._toggle_opening = False
         if not self.connected:
             self._pending_close_id = None
             return
         if self._pending_close_id is None and self._mic_open:
             # 主机侧主动结束仍在进行的流（例如达到时长上限）
-            self._pending_close_id = self._active_stream_id or 0
+            self._pending_close_id = self._active_stream_id if self._active_stream_id is not None else 0
             try:
                 self.session.handle_control(bytes((atvv.OPCODE_AUDIO_STOP, 0x00)))
             except Exception:
@@ -287,6 +346,61 @@ class AtvvClient:
         stream_id = self._pending_close_id
         self._pending_close_id = None
         await self._send_mic_close(stream_id)
+
+    async def _open_chromecast_toggle(self) -> None:
+        """Chromecast toggle 模式：物理键松开后立即发 MIC_OPEN(0C 00) 接续免按住录音。"""
+
+        if not self.connected or not self._toggle_opening:
+            return
+        try:
+            await self._write(bytes((atvv.OPCODE_MIC_OPEN, 0x00)))
+            self.events.on_log("Chromecast toggle: 已发送 MIC_OPEN (0C 00)")
+        except Exception as exc:
+            self.events.on_log(f"Chromecast toggle: MIC_OPEN 发送失败: {exc}")
+            self._fail_toggle_open()
+            return
+        self._cancel_toggle_timeout()
+        try:
+            loop = asyncio.get_running_loop()
+            self._toggle_timeout_task = loop.create_task(self._wait_toggle_timeout())
+        except RuntimeError:
+            pass
+
+    async def _wait_toggle_timeout(self) -> None:
+        try:
+            await asyncio.sleep(TOGGLE_OPEN_TIMEOUT_SECONDS)
+        except asyncio.CancelledError:
+            return
+        if self._toggle_opening:
+            self.events.on_log("Chromecast toggle: 等待设备响应 04 00 02 00 超时，结束录音")
+            self._fail_toggle_open()
+
+    def _fail_toggle_open(self) -> None:
+        self._cancel_toggle_timeout()
+        self._toggle_opening = False
+        self._mic_open = False
+        self._stream = None
+        self._active_stream_id = None
+        self._pending_close_id = None
+        try:
+            self.session.handle_control(bytes((atvv.OPCODE_AUDIO_STOP, 0x00)))
+        except Exception:
+            pass
+        self._recorded_until = time.monotonic()
+        self.events.on_audio_state("stopped")
+
+    def _stop_chromecast_toggle_stream(self, extra_close_id: Optional[int] = None) -> None:
+        """结束正在进行的 Chromecast toggle 软件流（0, 0）。"""
+
+        self._cancel_toggle_timeout()
+        self._toggle_opening = False
+        self._feed_session(bytes((atvv.OPCODE_AUDIO_STOP, 0x00)))
+        self._schedule_close_if_pending()
+        if extra_close_id is not None and self.connected:
+            try:
+                asyncio.get_running_loop().create_task(self._send_mic_close(extra_close_id))
+            except RuntimeError:
+                pass
 
     async def _send_mic_close(self, stream_id: int) -> None:
         version = self.caps.version if self.caps else 0x0100
@@ -345,9 +459,38 @@ class AtvvClient:
             return
 
         if opcode == atvv.OPCODE_AUDIO_START:
-            if not valid_chromecast_start(payload) or payload[1] != 3:
-                # reason=0 的软件开麦流本客户端从未请求（unsolicited_open）
+            if not valid_chromecast_start(payload):
                 self.events.on_log(f"忽略不受支持的语音流启动: {payload.hex(' ')}")
+                return
+            # reason=0, stream=0 的软件开麦流仅在 toggle 模式下主动发出 MIC_OPEN 后接受
+            if payload[1] == 0 and payload[3] == 0:
+                if self.voice_mode == "toggle" and self._toggle_opening:
+                    self._cancel_toggle_timeout()
+                    self._toggle_opening = False
+                    try:
+                        self.session.handle_control(payload)
+                    except Exception as exc:
+                        self.events.on_log(f"Chromecast toggle AUDIO_START 处理失败: {exc}")
+                        self._fail_toggle_open()
+                        return
+                    self._stream = (0, 0)
+                    self._active_stream_id = 0
+                    self._mic_open = True
+                    now = time.monotonic()
+                    self._last_audio_at = now
+                    self._next_extend_at = now + EXTEND_SECONDS
+                    self.events.on_log("Chromecast 切换至免按住持续录音 stream=0")
+                    return
+                self.events.on_log(f"忽略不受支持的语音流启动: {payload.hex(' ')}")
+                return
+            if payload[1] != 3:
+                self.events.on_log(f"忽略不受支持的语音流启动: {payload.hex(' ')}")
+                return
+            # toggle 模式下第二次按语音键产生的物理流：用来结束当前软件流或等待中的切换
+            if self.voice_mode == "toggle" and (self._toggle_opening or (self._mic_open and self._stream == (0, 0))):
+                new_sid = payload[3]
+                self.events.on_log(f"Chromecast toggle: 收到第二次按键流 sid={new_sid}，结束录音")
+                self._stop_chromecast_toggle_stream(extra_close_id=new_sid)
                 return
             stream = (payload[3], payload[1])
             if stream == self._stream:
@@ -381,18 +524,44 @@ class AtvvClient:
                 payload = bytes((atvv.OPCODE_AUDIO_STOP, 0x00))
             if not self._mic_open:
                 return  # 没在录音时的迟到/重复 STOP
+            # toggle 模式下，物理按住流 (reason=3) 结束时切到软件持续录音流，不触发上层 stop
+            if (
+                self.voice_mode == "toggle"
+                and not self._toggle_opening
+                and self._stream is not None
+                and self._stream[1] == 3
+                and payload[1] == 2
+            ):
+                self._toggle_opening = True
+                self._stream = None
+                self._active_stream_id = 0
+                try:
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self._open_chromecast_toggle())
+                except RuntimeError:
+                    self._fail_toggle_open()
+                return
+            self._cancel_toggle_timeout()
+            self._toggle_opening = False
             self._feed_session(payload)
             # 遥控器松手（或设备自动结束）后，主机必须回 MIC_CLOSE 0D <stream> 确认收尾
             self._schedule_close_if_pending()
             return
 
         if opcode == atvv.OPCODE_MIC_BUTTON:
+            # toggle 模式下软件持续录音期间或等待切换期间收到 0x08：立即结束录音
+            if self.voice_mode == "toggle" and (self._toggle_opening or (self._mic_open and self._stream == (0, 0))):
+                self.events.on_log("Chromecast toggle: 收到语音键事件，结束录音")
+                self._stop_chromecast_toggle_stream()
             # 按住说话模式：能否录音只由 AUDIO_START 决定，不根据按键通知猜测松开
             return
 
         if opcode == atvv.OPCODE_MIC_OPEN:
             # 0x0C 来自设备表示 DEVICE_OPEN_FAILED（软件开麦失败）
             self.events.on_log("设备报告开麦失败 (DEVICE_OPEN_FAILED)")
+            if self._toggle_opening:
+                self._fail_toggle_open()
+                return
             if self._mic_open:
                 self._feed_session(bytes((atvv.OPCODE_AUDIO_STOP, 0x00)))
                 self._schedule_close_if_pending()
@@ -420,15 +589,28 @@ class AtvvClient:
         loop.create_task(self._send_mic_close(stream_id))
 
     async def _keepalive_loop(self) -> None:
-        """Chromecast 长按保活：录音中且最近 2 秒仍有音频时每 20 秒发 ``0E <stream>``。"""
+        """Chromecast 长按保活：录音中且最近 2 秒仍有音频时每 20 秒发 ``0E <stream>``。
+
+        同时，如果连接建立后尚未协商成功 CAPS，则每 5 秒重试一次 GET_CAPABILITIES，
+        避免遥控器刚唤醒丢包后一直忽略 AUDIO_START。
+        """
 
         try:
             tick = min(1.0, max(0.01, EXTEND_SECONDS / 4.0))
             while not self._closed:
                 await asyncio.sleep(tick)
+                now = time.monotonic()
+                if self.caps is None and self.connected and now - self._last_caps_retry_at >= CAPS_RETRY_SECONDS:
+                    self._last_caps_retry_at = now
+                    try:
+                        await self._write(atvv.GET_CAPABILITIES_CHROMECAST_V10)
+                        self.events.on_log("后台重试能力协商 (GET_CAPABILITIES)")
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        self.events.on_log(f"后台重试能力协商失败: {exc}")
                 if not self._mic_open or self._stream is None:
                     continue
-                now = time.monotonic()
                 if now < self._next_extend_at:
                     continue
                 if not (0.0 < now - self._last_audio_at < EXTEND_ACTIVE_WINDOW):

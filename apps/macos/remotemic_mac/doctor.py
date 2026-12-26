@@ -96,15 +96,32 @@ def _check_platform(report: Report) -> None:
 def _check_permissions(report: Report) -> None:
     if not actions.HAS_QUARTZ:
         report.add("辅助功能权限", FAIL, "pyobjc(Quartz) 未安装", "pip install pyobjc-framework-Quartz")
-        return
-    trusted = actions.accessibility_trusted()
-    report.add(
-        "辅助功能权限",
-        OK if trusted else FAIL,
-        "已授权，可注入按键" if trusted else "未授权：按键会被系统静默丢弃",
-        "" if trusted else
-        "系统设置 → 隐私与安全性 → 辅助功能：勾选本程序（或运行它的终端/iTerm），然后重启本程序",
-    )
+    else:
+        trusted = actions.accessibility_trusted()
+        report.add(
+            "辅助功能权限",
+            OK if trusted else FAIL,
+            "已授权，可注入按键" if trusted else "未授权：按键会被系统静默丢弃",
+            "" if trusted else
+            "系统设置 → 隐私与安全性 → 辅助功能：勾选本程序（或运行它的终端/iTerm），然后重启本程序",
+        )
+    im = hid.input_monitoring_status()
+    if im is True:
+        report.add("输入监控权限", OK, "已授权，可读取遥控器按键")
+    elif im is False:
+        report.add(
+            "输入监控权限",
+            FAIL,
+            "已拒绝：无法读取遥控器 HID 按键",
+            "系统设置 → 隐私与安全性 → 输入监控：勾选 RemoteMic（或运行它的终端），然后重启本程序",
+        )
+    else:
+        report.add(
+            "输入监控权限",
+            WARN,
+            "尚未授权或未确定（若读不到按键请开启）",
+            "系统设置 → 隐私与安全性 → 输入监控：勾选 RemoteMic（或运行它的终端）",
+        )
 
 
 def _check_hid(report: Report, device_id: str) -> Optional[hid.HidDeviceInfo]:
@@ -162,7 +179,10 @@ def _check_ble(report: Report, device_id: str, do_scan: bool = True, timeout: fl
             "按一下遥控器按键唤醒；确认没有被手机占用",
         )
         return
-    report.add("蓝牙(BLE)", OK, f"{target.get('name') or '?'} @ {target.get('address')} rssi={target.get('rssi')}")
+    conn_tag = "已连接" if target.get("connected") else "广播中"
+    rssi = target.get("rssi")
+    rssi_text = f" rssi={rssi}" if rssi is not None else ""
+    report.add("蓝牙(BLE)", OK, f"{target.get('name') or '?'} [{conn_tag}] @ {target.get('address')}{rssi_text}")
 
 
 def _check_audio(report: Report, blackhole_name: str) -> None:
@@ -177,7 +197,7 @@ def _check_audio(report: Report, blackhole_name: str) -> None:
             "麦克风输入",
             WARN,
             "系统里没有任何可录音设备（这台 Mac mini 没有内置麦克风）",
-            "装 BlackHole 后系统就有一个可录音的虚拟输入：brew install blackhole-2ch",
+            "装 BlackHole 后系统就有一个可录音的虚拟输入：brew install --cask blackhole-2ch",
         )
 
     found = audio.find_output_device(blackhole_name)
@@ -186,9 +206,9 @@ def _check_audio(report: Report, blackhole_name: str) -> None:
             f"BlackHole({blackhole_name})",
             FAIL,
             "未安装：语音没法送进别的应用",
-            "brew install blackhole-2ch\n"
-            "装好后重启（或 killall coreaudiod）让系统识别；"
-            "然后在目标应用里把麦克风选成 BlackHole 2ch",
+            "brew install --cask blackhole-2ch\n"
+            "装好后重启（或 sudo killall coreaudiod）让系统识别；"
+            "然后在 系统设置 → 声音 → 输入 里选 BlackHole 2ch",
         )
         return
     report.add(
@@ -199,8 +219,19 @@ def _check_audio(report: Report, blackhole_name: str) -> None:
     mic = audio.find_input_device(blackhole_name)
     if mic is None:
         report.add("BlackHole 回环", WARN, "只看到输出侧，录音侧缺失（可能被重命名）")
+        return
+    report.add("BlackHole 回环", OK, f"可录音 device#{mic['index']}")
+    default_in = audio.default_input_device()
+    if default_in is None or blackhole_name.casefold() not in default_in["name"].casefold():
+        current = default_in["name"] if default_in else "无"
+        report.add(
+            "默认输入设备",
+            WARN,
+            f"当前为 {current}，不是 {blackhole_name}",
+            "到 系统设置 → 声音 → 输入 选择 BlackHole 2ch，或在目标应用里单独选它作为麦克风",
+        )
     else:
-        report.add("BlackHole 回环", OK, f"可录音 device#{mic['index']}")
+        report.add("默认输入设备", OK, f"已设为 {default_in['name']}")
 
 
 def _check_asr(report: Report, cfg: mapping.VoiceConfig) -> None:
@@ -252,6 +283,21 @@ def run(config_path: Optional[Path] = None, do_scan: bool = True, scan_timeout: 
 
     config = _check_config(report, config_path)
     _check_hid(report, config.device)
+    if config.device == devices.CHROMECAST_REMOTE:
+        if config.bt_log_recovery:
+            report.add(
+                "固件26.7按键恢复",
+                OK,
+                "已开启（options.bt_log_recovery=true）",
+                "若仍无单键响应，请确保：1) 忘记设备→重置遥控器→重新加密配对；2) 安装描述文件 RemoteMic-BluetoothLogging.mobileconfig",
+            )
+        else:
+            report.add(
+                "固件26.7按键恢复",
+                WARN,
+                "未开启（options.bt_log_recovery=false）",
+                "固件 26.7 单键短包会被 macOS BTLEServer 丢弃：可开启 options.bt_log_recovery 并安装仅限 com.apple.bluetooth 的描述文件",
+            )
     _check_ble(report, config.device, do_scan=do_scan, timeout=scan_timeout)
     _check_audio(report, config.voice.blackhole_name)
     _check_asr(report, config.voice)

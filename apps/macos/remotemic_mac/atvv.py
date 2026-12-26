@@ -237,7 +237,7 @@ class DCHighPassFilter:
 
 
 def postprocess(samples: Sequence[int], gain_db: float = 10.0) -> List[int]:
-    """3 抽头平滑 + 增益，与上游 PCMPostprocessor 行为一致。"""
+    """3 抽头平滑 + 增益 + 软限幅（tanh），与上游 PCMPostprocessor 行为一致且避免硬削波爆音。"""
 
     if not samples:
         return []
@@ -253,9 +253,17 @@ def postprocess(samples: Sequence[int], gain_db: float = 10.0) -> List[int]:
     safe_gain_db = min(24.0, max(-24.0, finite_gain_db))
     gain = 10.0 ** (safe_gain_db / 20.0)
 
+    knee = 27852.0  # ~85% full scale
+    headroom = 32767.0 - knee
+
     result: List[int] = []
     for value in filtered:
-        scaled = int(round(value * gain))
+        raw = value * gain
+        abs_raw = abs(raw)
+        if abs_raw > knee:
+            limited = knee + headroom * math.tanh((abs_raw - knee) / headroom)
+            raw = limited if raw >= 0.0 else -limited
+        scaled = int(round(raw))
         result.append(min(32767, max(-32768, scaled)))
     return result
 

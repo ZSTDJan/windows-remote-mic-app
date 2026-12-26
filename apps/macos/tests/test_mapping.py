@@ -23,7 +23,10 @@ def test_default_config_is_for_chromecast_remote(tmp_config):
         assert button in config.bindings, button
     # Chromecast 的语音键只走 ATVV（遥控器发起），不产生 HID 报告，因此没有 mic 绑定
     assert "mic" not in config.bindings
-    assert config.bindings["ok"].single.kind == "return"
+    assert config.bindings["ok"].single.kind == "space"
+    assert config.bindings["ok"].long is not None
+    assert config.bindings["ok"].long.kind == "media"
+    assert config.bindings["ok"].long.value == "play_pause"
     assert config.bindings["home"].single.kind == "key_combo"
 
 
@@ -45,6 +48,8 @@ def test_xiaomi_config_still_has_all_buttons_and_hold_to_talk(tmp_config):
 
 def test_save_load_roundtrip(tmp_config):
     config = mapping.MappingConfig.load(tmp_config)
+    assert config.bt_log_recovery is False
+    config.bt_log_recovery = True
     config.voice.transcribe = True
     config.voice.gain_db = 6.0
     config.bindings["tv"].single.kind = "open_url"
@@ -54,8 +59,10 @@ def test_save_load_roundtrip(tmp_config):
 
     raw = json.loads(path.read_text(encoding="utf-8"))
     assert raw["voice"]["transcribe"] is True
+    assert raw["options"]["bt_log_recovery"] is True
 
     reloaded = mapping.MappingConfig.load(path)
+    assert reloaded.bt_log_recovery is True
     assert reloaded.voice.transcribe is True
     assert reloaded.voice.gain_db == 6.0
     assert reloaded.bindings["tv"].single.kind == "open_url"
@@ -65,7 +72,7 @@ def test_save_load_roundtrip(tmp_config):
 def test_bad_config_falls_back_to_defaults(tmp_config):
     tmp_config.write_text("{ this is not json", encoding="utf-8")
     config = mapping.MappingConfig.load(tmp_config)
-    assert config.bindings["ok"].single.kind == "return"
+    assert config.bindings["ok"].single.kind == "space"
 
 
 def test_plans_skip_mic_and_disable_repeat_for_secondary_actions(tmp_config):

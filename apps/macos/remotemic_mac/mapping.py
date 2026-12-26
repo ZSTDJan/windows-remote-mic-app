@@ -148,6 +148,10 @@ class VoiceConfig:
     )
     transcribe_model: str = "~/models/ggml-base.bin"
     type_text: bool = True
+    type_method: str = "clipboard"  # clipboard | unicode
+    hotkey: List[str] = field(default_factory=list)
+    hotkey_mode: str = "toggle"     # toggle | hold | start_only
+    keep_wav_count: int = 30        # 0 = 不自动清理
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -160,6 +164,10 @@ class VoiceConfig:
             "transcribe_command": self.transcribe_command,
             "transcribe_model": self.transcribe_model,
             "type_text": self.type_text,
+            "type_method": self.type_method,
+            "hotkey": list(self.hotkey),
+            "hotkey_mode": self.hotkey_mode,
+            "keep_wav_count": self.keep_wav_count,
         }
 
     @classmethod
@@ -182,6 +190,22 @@ class VoiceConfig:
         cfg.transcribe_command = str(raw.get("transcribe_command", cfg.transcribe_command))
         cfg.transcribe_model = str(raw.get("transcribe_model", cfg.transcribe_model))
         cfg.type_text = bool(raw.get("type_text", cfg.type_text))
+        type_method = raw.get("type_method", cfg.type_method)
+        if type_method in ("clipboard", "unicode"):
+            cfg.type_method = type_method
+        raw_hotkey = raw.get("hotkey")
+        if isinstance(raw_hotkey, str):
+            cfg.hotkey = [part.strip() for part in raw_hotkey.replace("+", " ").split() if part.strip()]
+        elif isinstance(raw_hotkey, list):
+            cfg.hotkey = [str(part).strip() for part in raw_hotkey if str(part).strip()]
+        hotkey_mode = raw.get("hotkey_mode", cfg.hotkey_mode)
+        if hotkey_mode in ("toggle", "hold", "start_only"):
+            cfg.hotkey_mode = hotkey_mode
+        try:
+            keep = int(raw.get("keep_wav_count", cfg.keep_wav_count))
+            cfg.keep_wav_count = max(0, keep)
+        except (TypeError, ValueError):
+            pass
         return cfg
 
 
@@ -214,6 +238,12 @@ def _default_chromecast() -> Dict[str, ButtonBinding]:
     base.pop("mic", None)
     base.update(
         {
+            # 看剧默认：中间 OK 键单击空格（播放/暂停，兼容网页与本地播放器），
+            # 长按触发系统媒体播放/暂停（后台播放器也生效）。
+            "ok": ButtonBinding(
+                single=Action("space"),
+                long=Action("media", value="play_pause"),
+            ),
             "youtube": press_none(),
             "netflix": press_none(),
             "input_source": press_none(),
@@ -242,6 +272,7 @@ class MappingConfig:
     long_press_seconds: float = 0.550
     repeat: bool = True
     suppress_system_keys: bool = True
+    bt_log_recovery: bool = False
     path: Path = DEFAULT_CONFIG_PATH
 
     # ------------------------------------------------------------ 载入/保存
@@ -274,6 +305,7 @@ class MappingConfig:
         config.double_click_seconds = _as_float(options.get("double_click_seconds"), config.double_click_seconds)
         config.long_press_seconds = _as_float(options.get("long_press_seconds"), config.long_press_seconds)
         config.repeat = bool(options.get("repeat", config.repeat))
+        config.bt_log_recovery = bool(options.get("bt_log_recovery", config.bt_log_recovery))
         suppress = raw.get("suppress") if isinstance(raw.get("suppress"), dict) else {}
         config.suppress_system_keys = bool(suppress.get("system_keys", config.suppress_system_keys))
 
@@ -302,6 +334,7 @@ class MappingConfig:
                 "double_click_seconds": self.double_click_seconds,
                 "long_press_seconds": self.long_press_seconds,
                 "repeat": self.repeat,
+                "bt_log_recovery": self.bt_log_recovery,
             },
             "suppress": {"system_keys": self.suppress_system_keys},
             "voice": self.voice.to_json(),

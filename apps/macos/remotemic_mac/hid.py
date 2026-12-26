@@ -10,6 +10,8 @@ tap 采集，但完全在用户态、无需注入。
 
 from __future__ import annotations
 
+import ctypes
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -25,6 +27,44 @@ except Exception:  # pragma: no cover
 
 REPORT_READ_SIZE = 64
 READ_TIMEOUT_MS = 120
+_open_lock = threading.Lock()
+
+
+def _set_darwin_open_exclusive(exclusive: bool) -> bool:
+    """设置 macOS hidapi 是否独占打开设备（用于抑制系统默认按键处理）。"""
+
+    if sys.platform != "darwin" or hid is None or not getattr(hid, "__file__", None):
+        return False
+    try:
+        lib = ctypes.CDLL(hid.__file__)
+        fn = getattr(lib, "hid_darwin_set_open_exclusive", None)
+        if fn is None:
+            return False
+        fn.argtypes = [ctypes.c_int]
+        fn(1 if exclusive else 0)
+        return True
+    except Exception:
+        return False
+
+
+def input_monitoring_status() -> Optional[bool]:
+    """查询 macOS 输入监控权限：True=已授权，False=已拒绝，None=未决定或不可用。"""
+
+    if sys.platform != "darwin":
+        return None
+    try:
+        iokit = ctypes.cdll.LoadLibrary("/System/Library/Frameworks/IOKit.framework/IOKit")
+        iokit.IOHIDCheckAccess.argtypes = [ctypes.c_uint32]
+        iokit.IOHIDCheckAccess.restype = ctypes.c_uint32
+        # kIOHIDRequestTypeListenEvent = 1; Granted=0, Denied=1, Unknown=2
+        status = int(iokit.IOHIDCheckAccess(1))
+        if status == 0:
+            return True
+        if status == 1:
+            return False
+        return None
+    except Exception:
+        return None
 
 
 @dataclass
@@ -81,14 +121,14 @@ def enumerate_remotes() -> List[HidDeviceInfo]:
     return found
 
 
-def pick_device(device_id: Optional[str] = None) -> Optional[HidDeviceInfo]:
-    """挑一个设备。优先带按钮输入的报告集合（usage_page 0x0001/0x000C）。"""
+def pick_devices(device_id: Optional[str] = None) -> List[HidDeviceInfo]:
+    """返回所有匹配的 HID 接口，按按钮输入集合优先级排序。"""
 
     candidates = enumerate_remotes()
     if device_id:
         candidates = [item for item in candidates if item.profile_id == device_id]
     if not candidates:
-        return None
+        return []
 
     def score(info: HidDeviceInfo) -> tuple:
         preferred = 0 if info.usage_page in (0x0001, 0x000C, 0x0007) else 1
@@ -96,7 +136,14 @@ def pick_device(device_id: Optional[str] = None) -> Optional[HidDeviceInfo]:
         return (preferred, named)
 
     candidates.sort(key=score)
-    return candidates[0]
+    return candidates
+
+
+def pick_device(device_id: Optional[str] = None) -> Optional[HidDeviceInfo]:
+    """挑一个设备。优先带按钮输入的报告集合（usage_page 0x0001/0x000C）。"""
+
+    candidates = pick_devices(device_id)
+    return candidates[0] if candidates else None
 
 
 class HidReader:
@@ -108,11 +155,15 @@ class HidReader:
         on_buttons: Callable[[FrozenSet[str]], None],
         on_error: Callable[[str], None] = lambda message: None,
         on_report: Optional[Callable[[bytes], None]] = None,
+        suppress_system_keys: bool = True,
+        on_unknown_report: Optional[Callable[[bytes], None]] = None,
     ) -> None:
         self.info = info
         self.on_buttons = on_buttons
         self.on_error = on_error
         self.on_report = on_report
+        self.suppress_system_keys = suppress_system_keys
+        self.on_unknown_report = on_unknown_report
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._handle = None
@@ -141,8 +192,18 @@ class HidReader:
     # ------------------------------------------------------------------ 内部
 
     def _open(self) -> None:
-        handle = hid.device()
-        handle.open_path(self.info.path)
+        with _open_lock:
+            _set_darwin_open_exclusive(self.suppress_system_keys)
+            handle = hid.device()
+            try:
+                handle.open_path(self.info.path)
+            except Exception as exc:
+                if not self.suppress_system_keys:
+                    raise
+                self.on_error(f"独占打开 HID 设备失败（{exc}），改为非独占模式重试")
+                _set_darwin_open_exclusive(False)
+                handle = hid.device()
+                handle.open_path(self.info.path)
         handle.set_nonblocking(False)
         self._handle = handle
 
@@ -179,11 +240,19 @@ class HidReader:
                     self.on_report(data)
                 buttons = decode_buttons(kind, data)
                 if buttons is None:
+                    if self.on_unknown_report is not None:
+                        self.on_unknown_report(data)
                     continue
                 if buttons != self._last:
                     self._last = buttons
                     self.on_buttons(buttons)
         finally:
+            if self._last:
+                self._last = frozenset()
+                try:
+                    self.on_buttons(frozenset())
+                except Exception:
+                    pass
             self._close()
 
 
@@ -193,8 +262,7 @@ def decode_buttons(kind: str, report: bytes) -> Optional[FrozenSet[str]]:
     try:
         if kind == "rc003":
             return devices.decode_rc003_buttons(report)
-        button = devices.decode_chromecast_button(report)
-        return frozenset({button}) if button else frozenset()
+        return devices.decode_chromecast_buttons(report)
     except devices.ReportDecodeError:
         return None
 

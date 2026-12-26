@@ -65,10 +65,22 @@ KEYCODES = {
 
 MODIFIER_NAMES = {
     "cmd": "command", "command": "command", "⌘": "command", "super": "command",
+    "lcmd": "command", "rcmd": "command",
     "ctrl": "control", "control": "control", "⌃": "control",
+    "lctrl": "control", "rctrl": "control",
     "alt": "option", "option": "option", "opt": "option", "⌥": "option",
+    "lalt": "option", "ralt": "option", "roption": "option",
     "shift": "shift", "⇧": "shift",
+    "lshift": "shift", "rshift": "shift",
     "fn": "fn",
+}
+
+MODIFIER_KEYCODES = {
+    "fn": 63,
+    "cmd": 55, "command": 55, "⌘": 55, "super": 55, "lcmd": 55, "rcmd": 54,
+    "shift": 56, "⇧": 56, "lshift": 56, "rshift": 60,
+    "alt": 58, "option": 58, "opt": 58, "⌥": 58, "lalt": 58, "ralt": 61, "roption": 61,
+    "ctrl": 59, "control": 59, "⌃": 59, "lctrl": 59, "rctrl": 62,
 }
 
 # NX_KEYTYPE_* （系统定义事件里的功能键）
@@ -157,16 +169,61 @@ class Executor:
                 modifiers.append(part)
             else:
                 main_keys.append(part)
-        if not main_keys:
-            raise ActionError("组合键缺少主键")
 
         flag = _flags(modifiers) if HAS_QUARTZ else 0
+        if not main_keys:
+            # 独立修饰键（如单独按 Fn / Option / Command）需用 FlagsChanged 事件
+            for mod in modifiers:
+                code = MODIFIER_KEYCODES[mod.lower()]
+                self._modifier_event(code, True, flag)
+            time.sleep(hold if hold else 0.04)
+            for mod in reversed(modifiers):
+                code = MODIFIER_KEYCODES[mod.lower()]
+                self._modifier_event(code, False, 0)
+            return
+
         for name in main_keys:
             code = keycode_for(name)
             self._key_event(code, True, flag)
             if hold:
                 time.sleep(hold)
             self._key_event(code, False, flag)
+
+    def key_hold(self, keys: Iterable[str], down: bool) -> None:
+        """按住或松开组合键（用于 voice.hotkey_mode == 'hold' 与第三方语音输入法同步）。"""
+
+        parts = [str(item) for item in keys if str(item).strip()]
+        if not parts:
+            raise ActionError("组合键为空")
+        modifiers, main_keys = [], []
+        for part in parts:
+            if MODIFIER_NAMES.get(part.lower()):
+                modifiers.append(part)
+            else:
+                main_keys.append(part)
+
+        flag = _flags(modifiers) if HAS_QUARTZ else 0
+        if not main_keys:
+            for mod in modifiers:
+                code = MODIFIER_KEYCODES[mod.lower()]
+                self._modifier_event(code, down, flag)
+            return
+
+        for name in main_keys:
+            code = keycode_for(name)
+            self._key_event(code, down, flag)
+
+    def _modifier_event(self, keycode: int, down: bool, flags: int) -> None:
+        if self.dry_run or not HAS_QUARTZ:
+            if self.verbose:
+                print(f"[dry-run] mod {keycode} {'down' if down else 'up'} flags={flags}")
+            return
+        event = Quartz.CGEventCreateKeyboardEvent(None, keycode, down)
+        if event is None:
+            raise ActionError("创建修饰键事件失败（缺少辅助功能权限？）")
+        Quartz.CGEventSetType(event, Quartz.kCGEventFlagsChanged)
+        Quartz.CGEventSetFlags(event, flags if down else 0)
+        Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
 
     def _key_event(self, keycode: int, down: bool, flags: int) -> None:
         if self.dry_run or not HAS_QUARTZ:
@@ -179,6 +236,69 @@ class Executor:
         if flags:
             Quartz.CGEventSetFlags(event, flags)
         Quartz.CGEventPost(Quartz.kCGHIDEventTap, event)
+
+    def paste_text(self, text: str, restore_delay: float = 0.25) -> None:
+        """通过剪贴板 + ⌘V 上屏（对中文/Electron/终端比逐字 Unicode 注入更稳），随后自动还原原剪贴板。"""
+
+        if not text:
+            return
+        if self.dry_run or not HAS_QUARTZ:
+            if self.verbose:
+                print(f"[dry-run] paste {text!r}")
+            return
+
+        saved: Optional[bytes] = None
+        try:
+            proc = subprocess.run(
+                ["pbpaste"],
+                capture_output=True,
+                check=False,
+                timeout=2,
+            )
+            if proc.returncode == 0:
+                saved = proc.stdout
+        except Exception:
+            saved = None
+
+        payload = text.encode("utf-8")
+        try:
+            subprocess.run(
+                ["pbcopy"],
+                input=payload,
+                check=True,
+                timeout=2,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except Exception as exc:
+            raise ActionError(f"写入剪贴板失败: {exc}") from exc
+
+        self.post_key_combo(["cmd", "v"])
+
+        if saved is not None and restore_delay > 0:
+            def _restore() -> None:
+                try:
+                    cur = subprocess.run(
+                        ["pbpaste"],
+                        capture_output=True,
+                        check=False,
+                        timeout=2,
+                    )
+                    if cur.returncode == 0 and cur.stdout == payload:
+                        subprocess.run(
+                            ["pbcopy"],
+                            input=saved,
+                            check=False,
+                            timeout=2,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                        )
+                except Exception:
+                    pass
+
+            timer = threading.Timer(restore_delay, _restore)
+            timer.daemon = True
+            timer.start()
 
     def type_text(self, text: str, interval: float = 0.0) -> None:
         if not text:

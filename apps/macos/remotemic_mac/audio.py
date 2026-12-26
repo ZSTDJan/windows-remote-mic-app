@@ -33,6 +33,18 @@ def audio_available() -> bool:
     return sd is not None
 
 
+def refresh_devices() -> None:
+    """重新初始化 PortAudio 设备列表（新装 BlackHole / 切换声卡后可立即感知）。"""
+
+    if sd is None:
+        return
+    try:
+        sd._terminate()
+        sd._initialize()
+    except Exception:
+        pass
+
+
 def list_devices() -> List[dict]:
     if sd is None:
         return []
@@ -50,8 +62,36 @@ def list_devices() -> List[dict]:
     return devices
 
 
+def default_input_device() -> Optional[dict]:
+    """返回系统当前默认输入设备信息；没有可用麦克风时返回 None。"""
+
+    if sd is None:
+        return None
+    try:
+        pair = sd.default.device
+        idx = pair[0] if isinstance(pair, (tuple, list)) else pair
+        if idx is None or int(idx) < 0:
+            return None
+        info = sd.query_devices(int(idx))
+        if info["max_input_channels"] <= 0:
+            return None
+        return {
+            "index": int(idx),
+            "name": info["name"],
+            "inputs": info["max_input_channels"],
+            "outputs": info["max_output_channels"],
+            "rate": info["default_samplerate"],
+        }
+    except Exception:
+        return None
+
+
 def find_output_device(name_substring: str) -> Optional[dict]:
     needle = name_substring.casefold()
+    for device in list_devices():
+        if device["outputs"] > 0 and needle in device["name"].casefold():
+            return device
+    refresh_devices()
     for device in list_devices():
         if device["outputs"] > 0 and needle in device["name"].casefold():
             return device
@@ -60,6 +100,10 @@ def find_output_device(name_substring: str) -> Optional[dict]:
 
 def find_input_device(name_substring: str) -> Optional[dict]:
     needle = name_substring.casefold()
+    for device in list_devices():
+        if device["inputs"] > 0 and needle in device["name"].casefold():
+            return device
+    refresh_devices()
     for device in list_devices():
         if device["inputs"] > 0 and needle in device["name"].casefold():
             return device
@@ -147,64 +191,223 @@ class WavSink(Sink):
             self._wave = None
 
 
+class _StreamingResampler:
+    """跨帧有状态的流式重采样器：消除块边界咔哒声并抑制镜像高频。
+
+    * 整数倍上采样（如 16k -> 48k / 32k）：Hann 窗 sinc 低通多相 FIR 滤波器（每相 DC 增益=1.0）；
+    * 非整数倍（如 16k -> 44.1k）：相位连续线性插值；
+    * 等采样率：直通。
+    """
+
+    def __init__(self, source_rate: int, target_rate: int, taps_per_phase: int = 8) -> None:
+        self.source_rate = int(source_rate)
+        self.target_rate = int(target_rate)
+        ratio = self.target_rate / self.source_rate if self.source_rate > 0 else 1.0
+        self._ratio = ratio
+        self._mode = "linear"
+        self._factor = 1
+        self._taps_per_phase = int(taps_per_phase)
+        self._phases: Optional[np.ndarray] = None
+        self._history: Optional[np.ndarray] = None
+        self._step = self.source_rate / self.target_rate if self.target_rate > 0 else 1.0
+        self._phase = 0.0
+        self._prev_sample: Optional[float] = None
+
+        if abs(ratio - 1.0) < 1e-6:
+            self._mode = "identity"
+        elif ratio >= 2.0 and abs(ratio - round(ratio)) < 1e-6:
+            factor = int(round(ratio))
+            self._mode = "polyphase"
+            self._factor = factor
+            total_taps = self._taps_per_phase * factor
+            center = (total_taps - 1) / 2.0
+            cutoff = 0.45 / factor
+            n = np.arange(total_taps, dtype=np.float64)
+            # np.sinc(x) == sin(pi*x)/(pi*x)
+            h = np.sinc(2.0 * cutoff * (n - center)) * np.hanning(total_taps)
+            phases = np.zeros((factor, self._taps_per_phase), dtype=np.float64)
+            for p in range(factor):
+                taps = h[p::factor]
+                s = float(taps.sum())
+                if s != 0.0:
+                    taps = taps / s
+                # 反转以对齐 [x[n-(T-1)], ..., x[n]] 的滑窗顺序
+                phases[p] = taps[::-1]
+            self._phases = phases
+            self._history = np.zeros(self._taps_per_phase - 1, dtype=np.float64)
+
+    def reset(self) -> None:
+        if self._history is not None:
+            self._history.fill(0.0)
+        self._phase = 0.0
+        self._prev_sample = None
+
+    def process(self, samples: np.ndarray) -> np.ndarray:
+        if samples.size == 0:
+            return np.zeros(0, dtype=np.int16)
+        if self._mode == "identity":
+            return samples.astype(np.int16, copy=False)
+        if self._mode == "polyphase":
+            assert self._phases is not None and self._history is not None
+            x = samples.astype(np.float64, copy=False)
+            ext = np.concatenate((self._history, x))
+            # (len(x), taps_per_phase)
+            windows = np.lib.stride_tricks.sliding_window_view(ext, self._taps_per_phase)
+            # (len(x), factor) -> 按时间交错展开
+            out = windows @ self._phases.T
+            self._history = ext[-(self._taps_per_phase - 1):].copy()
+            return np.clip(np.rint(out.reshape(-1)), -32768, 32767).astype(np.int16)
+
+        # 相位连续线性插值（非整数倍率，如 44100/16000）
+        x = samples.astype(np.float64, copy=False)
+        if self._prev_sample is None:
+            self._prev_sample = float(x[0])
+            self._phase = 1.0
+        ext = np.concatenate(([self._prev_sample], x))
+        n = x.size
+        pos = self._phase
+        if pos >= n:
+            self._phase = pos - n
+            self._prev_sample = float(x[-1])
+            return np.zeros(0, dtype=np.int16)
+        count = int(np.floor((n - pos - 1e-12) / self._step)) + 1
+        positions = pos + np.arange(count, dtype=np.float64) * self._step
+        # 防止浮点误差越界
+        positions = positions[positions < n]
+        if positions.size == 0:
+            self._phase = pos - n
+            self._prev_sample = float(x[-1])
+            return np.zeros(0, dtype=np.int16)
+        idx = positions.astype(np.int64)
+        frac = positions - idx
+        vals = ext[idx] * (1.0 - frac) + ext[idx + 1] * frac
+        next_pos = positions[-1] + self._step
+        self._phase = float(next_pos - n)
+        self._prev_sample = float(x[-1])
+        return np.clip(np.rint(vals), -32768, 32767).astype(np.int16)
+
+
 class BlackHoleSink(Sink):
-    """把 16 kHz 语音重采样后写入 BlackHole（或任意输出设备）。"""
+    """把 16 kHz 语音流式重采样后经无锁感环形缓冲写入 BlackHole（或任意输出设备）。"""
 
     def __init__(self, device_name: str = "BlackHole", device_index: Optional[int] = None) -> None:
         self.device_name = device_name
         self.device_index = device_index
         self._stream = None
-        self._queue: "queue.Queue[np.ndarray]" = queue.Queue(maxsize=64)
         self._target_rate = 48000
+        self._channels = 1
         self._ratio = 3.0
+        self._resampler = _StreamingResampler(SOURCE_RATE, 48000)
         self._lock = threading.Lock()
+        self._ring = np.zeros(48000, dtype=np.int16)
+        self._capacity = 48000
+        self._read_pos = 0
+        self._write_pos = 0
+        self._buffered = 0
+        self._wrote_any = False
+        self._fade_in_done = False
         self.name = device_name
+
+    def _ring_write(self, chunk: np.ndarray) -> None:
+        n = int(chunk.size)
+        if n <= 0:
+            return
+        cap = self._capacity
+        if n >= cap:
+            chunk = chunk[-cap:]
+            n = cap
+            self._ring[:] = chunk
+            self._read_pos = 0
+            self._write_pos = 0
+            self._buffered = cap
+            return
+        overflow = (self._buffered + n) - cap
+        if overflow > 0:
+            self._read_pos = (self._read_pos + overflow) % cap
+            self._buffered -= overflow
+        end = self._write_pos + n
+        if end <= cap:
+            self._ring[self._write_pos:end] = chunk
+        else:
+            first = cap - self._write_pos
+            self._ring[self._write_pos:cap] = chunk[:first]
+            self._ring[0:n - first] = chunk[first:]
+        self._write_pos = end % cap
+        self._buffered += n
+
+    def _ring_read(self, out_mono: np.ndarray) -> int:
+        needed = int(out_mono.size)
+        take = min(needed, self._buffered)
+        if take <= 0:
+            return 0
+        cap = self._capacity
+        end = self._read_pos + take
+        if end <= cap:
+            out_mono[:take] = self._ring[self._read_pos:end]
+        else:
+            first = cap - self._read_pos
+            out_mono[:first] = self._ring[self._read_pos:cap]
+            out_mono[first:take] = self._ring[0:take - first]
+        self._read_pos = end % cap
+        self._buffered -= take
+        return take
 
     def open(self) -> None:
         if sd is None:
             raise RuntimeError("缺少 sounddevice（pip install sounddevice）")
 
-        device = None
         if self.device_index is not None:
             device = sd.query_devices(self.device_index)
             index = self.device_index
+            max_out = int(device.get("max_output_channels") or 1)
+            default_rate = device.get("default_samplerate")
         else:
             found = find_output_device(self.device_name)
             if found is None:
                 raise RuntimeError(
                     f"找不到输出设备 {self.device_name!r}。请先安装 BlackHole 2ch："
-                    "brew install blackhole-2ch，或在配置里改 voice.blackhole_name"
+                    "brew install --cask blackhole-2ch，装完执行 sudo killall coreaudiod，"
+                    "或在配置里改 voice.blackhole_name"
                 )
-            device = found
             index = found["index"]
+            max_out = int(found.get("outputs") or 1)
+            default_rate = found.get("rate")
 
-        self._target_rate = int(device["default_samplerate"] or 48000)
+        self._target_rate = int(default_rate or 48000)
+        self._channels = 2 if max_out >= 2 else 1
         self._ratio = self._target_rate / SOURCE_RATE
-
-        def callback(outdata, frames, time_info, status):  # noqa: ANN001
-            needed = frames
-            written = 0
-            while written < needed:
-                try:
-                    chunk = self._pending.popleft()
-                except IndexError:
-                    break
-                take = min(len(chunk), needed - written)
-                outdata[written:written + take, 0] = chunk[:take]
-                written += take
-                if take < len(chunk):
-                    self._pending.appendleft(chunk[take:])
-            if written < needed:
-                outdata[written:, 0] = 0
+        self._resampler = _StreamingResampler(SOURCE_RATE, self._target_rate)
+        self._capacity = max(self._target_rate, 48000)
+        blocksize = min(512, max(128, self._target_rate // 100))
 
         with self._lock:
-            self._pending = __import__("collections").deque()
+            self._ring = np.zeros(self._capacity, dtype=np.int16)
+            self._read_pos = 0
+            self._write_pos = 0
+            self._buffered = 0
+            self._wrote_any = False
+            self._fade_in_done = False
+
+        tmp_mono = np.zeros(max(blocksize, 4096), dtype=np.int16)
+
+        def callback(outdata, frames, time_info, status):  # noqa: ANN001
+            nonlocal tmp_mono
+            if tmp_mono.size < frames:
+                tmp_mono = np.zeros(frames, dtype=np.int16)
+            buf = tmp_mono[:frames]
+            with self._lock:
+                taken = self._ring_read(buf)
+            if taken > 0:
+                outdata[:taken, :] = buf[:taken, None]
+            if taken < frames:
+                outdata[taken:, :] = 0
+
         self._stream = sd.OutputStream(
             samplerate=self._target_rate,
-            channels=1,
+            channels=self._channels,
             dtype="int16",
             device=index,
-            blocksize=0,
+            blocksize=blocksize,
             callback=callback,
         )
         self._stream.start()
@@ -213,37 +416,54 @@ class BlackHoleSink(Sink):
         if samples.size == 0:
             return
         resampled = self._resample(samples)
+        if resampled.size == 0:
+            return
         with self._lock:
-            pending = getattr(self, "_pending", None)
-            if pending is None:
-                return
-            # 控制缓冲上限，避免长按后延迟越来越大
-            while sum(len(item) for item in pending) > self._target_rate:
-                try:
-                    pending.popleft()
-                except IndexError:
-                    break
-            pending.append(resampled)
+            if not self._fade_in_done:
+                fade_len = min(resampled.size, max(1, int(self._target_rate * 0.004)))
+                ramp = np.linspace(0.0, 1.0, fade_len, dtype=np.float64)
+                resampled = resampled.copy()
+                resampled[:fade_len] = np.clip(
+                    np.rint(resampled[:fade_len].astype(np.float64) * ramp), -32768, 32767
+                ).astype(np.int16)
+                self._fade_in_done = True
+            self._ring_write(resampled)
+            self._wrote_any = True
 
     def _resample(self, samples: np.ndarray) -> np.ndarray:
-        if abs(self._ratio - 1.0) < 1e-6:
-            return samples.astype(np.int16)
-        out_len = int(round(samples.size * self._ratio))
-        if out_len <= 0:
-            return np.zeros(0, dtype=np.int16)
-        x_old = np.arange(samples.size, dtype=np.float64)
-        x_new = np.linspace(0, samples.size - 1, out_len, dtype=np.float64)
-        values = np.interp(x_new, x_old, samples.astype(np.float64))
-        return np.clip(values, -32768, 32767).astype(np.int16)
+        return self._resampler.process(samples)
 
     def close(self) -> None:
         stream, self._stream = self._stream, None
-        if stream is not None:
-            try:
-                stream.stop()
-                stream.close()
-            except Exception:
-                pass
+        if stream is None:
+            return
+        try:
+            with self._lock:
+                should_drain = self._wrote_any
+                if should_drain:
+                    fade_len = max(1, int(self._target_rate * 0.005))
+                    tail_silence = max(1, int(self._target_rate * 0.060))
+                    # 对尾部极短一段做线性淡出，避免硬切产生咔哒声
+                    fade_take = min(fade_len, self._buffered)
+                    if fade_take > 0:
+                        start = (self._write_pos - fade_take) % self._capacity
+                        ramp = np.linspace(1.0, 0.0, fade_take, dtype=np.float64)
+                        for offset in range(fade_take):
+                            idx = (start + offset) % self._capacity
+                            self._ring[idx] = int(round(float(self._ring[idx]) * ramp[offset]))
+                    self._ring_write(np.zeros(tail_silence, dtype=np.int16))
+            if should_drain:
+                deadline = time.monotonic() + 0.45
+                while time.monotonic() < deadline:
+                    with self._lock:
+                        remaining = self._buffered
+                    if remaining <= 0:
+                        break
+                    time.sleep(0.01)
+            stream.stop()
+            stream.close()
+        except Exception:
+            pass
 
 
 def make_sink(kind: str, blackhole_name: str = "BlackHole", wav_path: Optional[Path] = None) -> Sink:

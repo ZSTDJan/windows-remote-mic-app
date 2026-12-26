@@ -64,13 +64,23 @@ def transcribe(
 
     with tempfile.TemporaryDirectory(prefix="remotemic-asr-") as tmp:
         stub = str(Path(tmp) / "out")
-        rendered = (
-            command_template.replace("{model}", _expand(model_path))
-            .replace("{wav}", str(wav))
-            .replace("{stub}", stub)
-            .replace("{lang}", language)
-        )
-        argv = shlex.split(rendered)
+        replacements = {
+            "{model}": _expand(model_path),
+            "{wav}": str(wav),
+            "{stub}": stub,
+            "{lang}": language,
+        }
+        try:
+            raw_argv = shlex.split(command_template)
+        except ValueError as exc:
+            return TranscribeResult(error=f"命令模板无法解析: {exc}", command=command_template)
+        argv = []
+        for token in raw_argv:
+            for key, value in replacements.items():
+                if key in token:
+                    token = token.replace(key, value)
+            argv.append(token)
+        rendered = shlex.join(argv)
         try:
             completed = subprocess.run(
                 argv,
