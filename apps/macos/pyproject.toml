@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "remotemic-mac"
+version = "0.2.0"
+description = "macOS port of windows-remote-mic-app: BT voice remote → HID buttons, ATVV mic → BlackHole, optional local whisper transcription"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "GPL-3.0-only" }
+dependencies = [
+    "bleak>=0.22",
+    "hidapi>=0.14",
+    "sounddevice>=0.4.6",
+    "numpy>=1.26",
+    "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+remotemic = "remotemic_mac.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["remotemic_mac*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

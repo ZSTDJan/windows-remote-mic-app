@@ -27,6 +27,12 @@
 
 完整解压 ZIP 后运行其中的 `无线麦 win版 <版本号>.exe`，不要只取出 EXE。程序未签名，Windows 可能弹出安全提示；请从本仓库下载。
 
+## macOS 版（源码）
+
+macOS 版位于 [`apps/macos`](apps/macos)，默认适配谷歌 Chromecast Remote，也支持小米蓝牙语音遥控器 2 Pro（RC003）。它用原生菜单栏替代 Windows 设置窗口，语音经 BlackHole 2ch 虚拟麦克风输出，可选 whisper.cpp 本地转写。安装、权限、配对、构建 `.app` 与测试说明见 [`apps/macos/README.md`](apps/macos/README.md)。
+
+该目录提供源码，需在 Mac 上自行安装依赖并构建；仓库不附带签名的 macOS 安装包。真机语音验证情况以 macOS README 的“已知限制”为准。
+
 ## 能做什么
 
 - 给遥控器按键设置方向、确认、音量、快捷键、鼠标操作、Quicker、预设文字或打开程序；同一按键可分别设置单击、双击和长按。
