@@ -6,7 +6,7 @@
 
 ## 下载与升级
 
-[正式版 1.0.146](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.146) · [对应源码与构建说明](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.146/apps/windows/rc003/README.md#从源码构建)
+[正式版 1.0.148](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.148) · [对应源码与构建说明](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.148/apps/windows/rc003/README.md#从源码构建)
 
 - **最低系统要求为 x64 Windows 10 1809 或更新版本。** 软件主要在 Windows 11 上验证。Windows 10 的蓝牙兼容性仍在验证，部分谷歌遥控器与蓝牙驱动组合可能出现服务启动失败、按键无响应或断线。
 - 使用免安装 ZIP，完整解压到新文件夹，再运行文件夹顶层的无线麦 EXE；不要只把 EXE 单独取出来。
@@ -189,6 +189,10 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 
 按方向键唤醒遥控器，核对 Windows 蓝牙和无线麦“设备”页的连接状态。设备不在列表时点“刷新”。部分 USB 蓝牙适配器会在开麦后断连，可换用内置蓝牙或另一只适配器对照。如果仍有问题，请导出日志并注明出错时间。
 
+### 提示结束 Chatterfly 录音
+
+谷歌遥控器仍显示已连接时，普通按键可以继续用。请在 Chatterfly 中结束上一段录音并关闭录音浮窗。提示消失后就能再按话筒键，无需重新配对。重启接收服务也会等上一段录音结束后才允许再次送音。
+
 ### 提示语音资源清理未完成
 
 从通知区域“完全退出”后重新打开，再点“连接遥控”。
@@ -205,9 +209,9 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 
 检查“按键接收”状态。使用小米遥控器 2 Pro 时，按键页需开启“增强按键”才能使用返回、音量加减等自定义映射。
 
-### 谷歌遥控器按键没反应
+### 谷歌按键没反应或提示“按键数据不完整”
 
-先停止录音，保持连接，到“支持”页试用“备用按键驱动”。更换驱动后按系统提示操作。如果只提示重启服务，回到设备页重新连接即可。
+保持遥控器连接，先结束录音和按键测试。到“支持”页，在“备用按键驱动”一栏点“安装驱动”。按系统提示操作后，到“按键”页点“测试遥控器按键”。如果已启用备用驱动仍收不到按键，请按下方“反馈问题”说明导出日志。
 
 ### 语音排查
 

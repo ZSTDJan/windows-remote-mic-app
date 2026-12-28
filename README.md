@@ -17,9 +17,9 @@
 
 ## 下载与版本
 
-**[下载正式版 1.0.146](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.146/RemoteMicRC003-1.0.146-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.146) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.146) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.146/SHA256SUMS.txt)
+**[下载正式版 1.0.148](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.148/RemoteMicRC003-1.0.148-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.148) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.148) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.148/SHA256SUMS.txt)
 
-当前正式版为 **1.0.146**。新增[模型转写和智能润色](#模型转写和智能润色)，下载前可选存放位置。选择输入法后，还能查看本机版本和适配情况。
+当前正式版为 **1.0.148**。修复谷歌遥控器等待 Chatterfly 关麦时可能无法重连的问题，更新豆包和微信输入法的语音适配。按键没反应时，可按提示到“支持”页安装备用按键驱动。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
@@ -74,7 +74,7 @@
 ### 三、常见问题
 
 - **连不上**　按方向键唤醒，在“选择设备”里点“刷新”。部分 USB 蓝牙适配器会在开麦后断连，可换用内置蓝牙或另一只适配器对照。
-- **谷歌按键没反应**　先停止录音，保持连接，在“支持”页试用“备用按键驱动”。更换驱动后按系统提示操作。
+- **谷歌按键没反应或提示“按键数据不完整”**　保持连接，先结束录音和按键测试。到“支持”页，在“备用按键驱动”一栏点“安装驱动”。按系统提示操作后，到“按键”页点“测试遥控器按键”。
 - **说话没出字**　在“设备”页找到“话筒测试”，点“开始测试”，按住话筒键说一句。未通过先查连接。通过后再用记事本试说。输入法转写请核对麦克风权限和两处音频端点，点“检查虚拟声卡”。使用本地模型时可点“检查修复”，气泡里有文字可点“复制全文”。
 - **需要反馈**　在“支持”页开启“诊断日志”，再试一次，点“导出日志”。请附上 ZIP、出错时间和操作步骤。
 
@@ -103,7 +103,7 @@
 <details>
 <summary>开发与技术资料</summary>
 
-正式版源码和构建说明见 [v1.0.146](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.146)。
+正式版源码和构建说明见 [v1.0.148](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.148)。
 元素导航的独立项目 OrthoFocus 见 [项目说明](apps/windows/orthofocus/README.md)。
 
 </details>
@@ -120,4 +120,4 @@
 
 ## 开源与安全
 
-代码按 [GPL-3.0-only](LICENSE.md) 发布；第三方组件和素材按各自的许可与授权使用，见 [第三方说明](THIRD_PARTY_LICENSES/README.md) 和 [素材授权](ASSET_LICENSES.md)。普通问题与建议见 [参与说明](CONTRIBUTING.md)，安全漏洞请通过 [私密报告入口](SECURITY.md) 提交。
+代码按 [GPL-3.0-only](LICENSE.md) 发布；第三方组件和素材按各自的许可与授权使用，见 [第三方说明](THIRD_PARTY_LICENSES/README.md) 和 [素材授权](ASSET_LICENSES.md)。普通问题与建议见 [参与说明](CONTRIBUTING.md)，安全问题请按[安全政策](SECURITY.md)联系维护者。

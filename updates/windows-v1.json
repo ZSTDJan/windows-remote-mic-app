@@ -3,25 +3,25 @@
   "repository": "ZSTDJan/windows-remote-mic-app",
   "releases": [
     {
-      "tag_name": "v1.0.146",
-      "html_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.146",
+      "tag_name": "v1.0.148",
+      "html_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.148",
       "draft": false,
       "prerelease": false,
-      "body": "1. 新增【语音】模型转写可选三款本地识别模型，也可配置在线识别，转写结果可直接输入或只显示在气泡里。\n2. 新增【语音】智能润色可用本地千问 2B 或在线服务，支持编辑润色指令和添加专业词条。\n3. 新增【语音】下载前可在模型右侧点“···”更改存放位置，换盘时会一起移动已有模型和未完成的下载。\n4. 优化【语音】选择输入法后可查看本机版本和语音组件的适配情况。\n5. 修复【语音】Chatterfly 更新后语音后台未启动，按遥控器话筒键没有反应的问题。\n\n在线识别会上传录音，在线润色会发送文字、指令和词条，服务商可能收费。默认不开启润色。在线服务和部分遥控器的实际录音、上屏仍待更多验证。\n\n免安装包未签名。升级前请完全退出旧版，备份配置，再将 ZIP 完整解压到新文件夹运行。回退旧版前请保留配置和自选目录中的模型。\n\n[对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/archive/refs/tags/v1.0.146.zip)\n",
+      "body": "1. 优化【设备】谷歌遥控器按键没反应或提示“按键数据不完整”时，会引导你到“支持”页安装备用按键驱动，教程补充了操作和测试步骤。\n2. 优化【语音】遇到暂时无法启动语音的豆包输入法版本时，会提示可改用其他输入法或“模型转写”。\n3. 修复【语音】谷歌遥控器使用 Chatterfly 时，如果关麦迟迟没有完成，遥控器可能无法重新连接的问题。\n4. 修复【语音】豆包输入法 1.2.1.9 和 1.2.1.12 更新后，无线麦无法启动语音输入的问题。\n5. 修复【语音】微信输入法 3.0.4.44 和 3.0.5.10 使用开关型录音时，无线麦无法自动关麦的问题。\n\n新版输入法的实际录音、关麦和文字上屏，以及遥控器连续重连仍待更多实测。\n\n免安装包未签名。升级前请完全退出旧版，备份配置，再将 ZIP 完整解压到新文件夹运行。\n\n[对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/archive/refs/tags/v1.0.148.zip)\n",
       "assets": [
         {
-          "name": "RemoteMicRC003-1.0.146-portable-unsigned.zip",
+          "name": "RemoteMicRC003-1.0.148-portable-unsigned.zip",
           "state": "uploaded",
-          "size": 140767202,
-          "digest": "sha256:e438652cb14bceecdd5def76d89d33733a246f28025165ff57f6552a24389688",
-          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.146/RemoteMicRC003-1.0.146-portable-unsigned.zip"
+          "size": 140788205,
+          "digest": "sha256:f662ce6c3457b49b2d1af2ec65ce50befc0f7cb5d2f665ee5098f0c4be939219",
+          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.148/RemoteMicRC003-1.0.148-portable-unsigned.zip"
         },
         {
           "name": "SHA256SUMS.txt",
           "state": "uploaded",
           "size": 111,
-          "digest": "sha256:407045402d3192b213955fe1bd5a399d2d7308827da101a32cc4fdf302209c71",
-          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.146/SHA256SUMS.txt"
+          "digest": "sha256:46ad225ebf60f2031fa302a2582bb57c75e0ee297c8fe28cc3ae35c08c552852",
+          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.148/SHA256SUMS.txt"
         }
       ]
     }
