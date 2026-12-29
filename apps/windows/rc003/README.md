@@ -6,7 +6,7 @@
 
 ## 下载与升级
 
-[正式版 1.0.148](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.148) · [对应源码与构建说明](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.148/apps/windows/rc003/README.md#从源码构建)
+[正式版 1.0.150](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.150) · [对应源码与构建说明](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.150/apps/windows/rc003/README.md#从源码构建)
 
 - **最低系统要求为 x64 Windows 10 1809 或更新版本。** 软件主要在 Windows 11 上验证。Windows 10 的蓝牙兼容性仍在验证，部分谷歌遥控器与蓝牙驱动组合可能出现服务启动失败、按键无响应或断线。
 - 使用免安装 ZIP，完整解压到新文件夹，再运行文件夹顶层的无线麦 EXE；不要只把 EXE 单独取出来。
@@ -139,10 +139,12 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 
 按住型录音期间，语音快捷键会保持按下。请避开 Windows 和其它软件已占用的组合键。
 
-**最后一项是英文名称，由无线麦直接控制录音**
+谷歌遥控器使用微信输入法 3.0.4.47 或 3.0.5.49 时，选择“开关型”后，到了设置的时长，无线麦会自动关麦。
+
+**Chatterfly 由无线麦直接控制录音**
 
 1. 确认转文字软件正在运行，麦克风已选 `CABLE Output`，并且没有其它录音正在进行。
-2. “语音按键”供键盘操作时对照。即使显示“待录入”，也可以跳过快捷键设置，直接用遥控器试说。
+2. 使用遥控器无需设置快捷键。“键盘对照”可以留空，读取失败也不用手动录入。可以保留屏幕底部的常驻语音条，等它进入录音状态再说话。
 
 #### 在记事本里试说
 
@@ -191,7 +193,7 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 
 ### 提示结束 Chatterfly 录音
 
-谷歌遥控器仍显示已连接时，普通按键可以继续用。请在 Chatterfly 中结束上一段录音并关闭录音浮窗。提示消失后就能再按话筒键，无需重新配对。重启接收服务也会等上一段录音结束后才允许再次送音。
+谷歌遥控器仍显示已连接时，普通按键可以继续用。如果 Chatterfly 还在录音，请先结束这一段。提示消失后就能再按话筒键，无需关闭常驻语音条或重新配对。重启接收服务也会等上一段录音结束后才允许再次送音。
 
 ### 提示语音资源清理未完成
 

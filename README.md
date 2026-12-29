@@ -17,9 +17,9 @@
 
 ## 下载与版本
 
-**[下载正式版 1.0.148](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.148/RemoteMicRC003-1.0.148-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.148) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.148) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.148/SHA256SUMS.txt)
+**[下载正式版 1.0.150](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.150/RemoteMicRC003-1.0.150-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.150) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.150) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.150/SHA256SUMS.txt)
 
-当前正式版为 **1.0.148**。修复谷歌遥控器等待 Chatterfly 关麦时可能无法重连的问题，更新豆包和微信输入法的语音适配。按键没反应时，可按提示到“支持”页安装备用按键驱动。
+当前正式版为 **1.0.150**。修复 Chatterfly 关麦后可能无法再次录音的问题，使用遥控器无需设置快捷键。谷歌遥控器的开关型录音已适配微信输入法 3.0.4.47、3.0.5.49 的自动关麦。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
@@ -53,7 +53,7 @@
 
 1. 到“语音”页选择“输入法转写”，点“安装音频”。首次安装 VB-CABLE 后**重启电脑**，重新打开无线麦并连上遥控器。
 2. 在无线麦里点“选推荐端点”，确认输出端点为 **`CABLE Input`**。在“选择程序”中选中已安装的转文字软件，打开它，把里面的麦克风设为 **`CABLE Output`**。
-3. 第一次建议选“按住型”。**通过快捷键启动**的软件，要核对两边的语音快捷键。点“语音按键”旁的刷新图标，读取失败可手动录入。列表中最后一项由无线麦**直接控制录音**，不用设置快捷键。
+3. 第一次建议选“按住型”。**通过快捷键启动**的软件，要核对两边的语音快捷键。点“语音按键”旁的刷新图标，读取失败可手动录入。Chatterfly 由无线麦**直接控制录音**，不用设置快捷键。
 4. 打开记事本，点一下空白处。按住遥控器话筒键说一句，松开后确认文字出现。支持“开关型”的遥控器也可以按一次开始，再按一次结束，切换后要核对对应的快捷键。
 
 #### 模型转写和智能润色
@@ -103,7 +103,7 @@
 <details>
 <summary>开发与技术资料</summary>
 
-正式版源码和构建说明见 [v1.0.148](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.148)。
+正式版源码和构建说明见 [v1.0.150](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.150)。
 元素导航的独立项目 OrthoFocus 见 [项目说明](apps/windows/orthofocus/README.md)。
 
 </details>
