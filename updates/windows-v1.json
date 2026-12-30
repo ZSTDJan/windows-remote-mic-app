@@ -3,25 +3,25 @@
   "repository": "ZSTDJan/windows-remote-mic-app",
   "releases": [
     {
-      "tag_name": "v1.0.150",
-      "html_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.150",
+      "tag_name": "v1.0.152",
+      "html_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.152",
       "draft": false,
       "prerelease": false,
-      "body": "1. 修复【语音】Chatterfly 语音条停留在屏幕上或后台时，可能无法开始录音，或关麦后无法再次启动录音的问题。\n2. 优化【语音】遥控器直接控制 Chatterfly 录音。快捷键仅供键盘对照，读取失败时不再要求手动录入。\n3. 修复【语音】谷歌遥控器使用微信输入法 3.0.4.47、3.0.5.49 开关型录音时，自动关麦无法识别新版本的问题。\n\nChatterfly 和新版微信输入法的连续录音、关麦和文字上屏仍待更多实机验证。\n\n免安装包未签名。升级前请完全退出旧版，备份配置，再将 ZIP 完整解压到新文件夹运行。\n\n[对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/archive/refs/tags/v1.0.150.zip)\n",
+      "body": "1. 优化【按键】更新谷歌遥控器正面图，校准音量键的位置。\n2. 修复【按键】谷歌遥控器长按后松手，有时会误触单击的问题。\n3. 修复【语音】部分谷歌遥控器使用开关型录音时，关麦后再次按话筒键没有反应的问题。\n4. 修复【语音】豆包输入法 1.2.2.16 无法启动语音输入，以及微信输入法 3.0.4.51、3.0.5.21 开关型录音无法自动关麦的问题。\n5. 修复【语音】搜狗语音已运行时仍提示退出重开的情况，并说明管理员启动选项的生效时间。\n\n为减少松手消息延迟导致的误触，谷歌遥控器持续按住时，长按动作最多晚 0.125 秒触发。使用鼠标拖动时，请等鼠标按下后再移动。\n\n实体遥控器长按、连续录音和新版输入法的文字上屏仍待更多实机验证。\n\n免安装包未签名。升级前请完全退出旧版，备份配置，再将 ZIP 完整解压到新文件夹运行。\n\n[对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/archive/refs/tags/v1.0.152.zip)\n",
       "assets": [
         {
-          "name": "RemoteMicRC003-1.0.150-portable-unsigned.zip",
+          "name": "RemoteMicRC003-1.0.152-portable-unsigned.zip",
           "state": "uploaded",
-          "size": 140789384,
-          "digest": "sha256:d74c2651c6406791ce2fc453b842cd1cd2dd44ebb14a9497bd6af01e81b9af62",
-          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.150/RemoteMicRC003-1.0.150-portable-unsigned.zip"
+          "size": 142733362,
+          "digest": "sha256:f3bc0bf8992789acce78176dbaad1773f4248d0f7000a82f1d20df9691d8acd5",
+          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.152/RemoteMicRC003-1.0.152-portable-unsigned.zip"
         },
         {
           "name": "SHA256SUMS.txt",
           "state": "uploaded",
           "size": 111,
-          "digest": "sha256:a0243b334573d98e20a2a921fbd6e13552392dcc219bef1b0fb255b80849c8e4",
-          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.150/SHA256SUMS.txt"
+          "digest": "sha256:e641a7f1354e7054670b86a04b9fba807470548f316aa15d8349b350118db3d0",
+          "browser_download_url": "https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.152/SHA256SUMS.txt"
         }
       ]
     }

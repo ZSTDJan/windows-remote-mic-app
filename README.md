@@ -17,9 +17,9 @@
 
 ## 下载与版本
 
-**[下载正式版 1.0.150](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.150/RemoteMicRC003-1.0.150-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.150) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.150) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.150/SHA256SUMS.txt)
+**[下载正式版 1.0.152](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.152/RemoteMicRC003-1.0.152-portable-unsigned.zip)** · [版本说明](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.152) · [对应源码](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.152) · [SHA256SUMS.txt](https://github.com/ZSTDJan/windows-remote-mic-app/releases/download/v1.0.152/SHA256SUMS.txt)
 
-当前正式版为 **1.0.150**。修复 Chatterfly 关麦后可能无法再次录音的问题，使用遥控器无需设置快捷键。谷歌遥控器的开关型录音已适配微信输入法 3.0.4.47、3.0.5.49 的自动关麦。
+当前正式版为 **1.0.152**。修复部分谷歌遥控器关麦后无法再次录音、长按误触单击的问题。新增豆包输入法 1.2.2.16 语音适配，以及微信输入法 3.0.4.51、3.0.5.21 的开关型自动关麦适配。
 
 旧版可在 [历史版本](https://github.com/ZSTDJan/windows-remote-mic-app/releases) 中下载。
 
@@ -103,7 +103,7 @@
 <details>
 <summary>开发与技术资料</summary>
 
-正式版源码和构建说明见 [v1.0.150](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.150)。
+正式版源码和构建说明见 [v1.0.152](https://github.com/ZSTDJan/windows-remote-mic-app/tree/v1.0.152)。
 元素导航的独立项目 OrthoFocus 见 [项目说明](apps/windows/orthofocus/README.md)。
 
 </details>

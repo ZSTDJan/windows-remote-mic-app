@@ -6,7 +6,7 @@
 
 ## 下载与升级
 
-[正式版 1.0.150](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.150) · [对应源码与构建说明](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.150/apps/windows/rc003/README.md#从源码构建)
+[正式版 1.0.152](https://github.com/ZSTDJan/windows-remote-mic-app/releases/tag/v1.0.152) · [对应源码与构建说明](https://github.com/ZSTDJan/windows-remote-mic-app/blob/v1.0.152/apps/windows/rc003/README.md#从源码构建)
 
 - **最低系统要求为 x64 Windows 10 1809 或更新版本。** 软件主要在 Windows 11 上验证。Windows 10 的蓝牙兼容性仍在验证，部分谷歌遥控器与蓝牙驱动组合可能出现服务启动失败、按键无响应或断线。
 - 使用免安装 ZIP，完整解压到新文件夹，再运行文件夹顶层的无线麦 EXE；不要只把 EXE 单独取出来。
@@ -50,6 +50,7 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 在“按键”页选择实体按键，分别设置单击、双击和长按动作，点击“完成”保存。
 
 - 可设置方向、确认、返回、音量、翻页、快捷键、鼠标操作、Quicker、预设文字或打开程序。
+- 按住满 0.55 秒算长按。谷歌遥控器会给松手消息最多留出 0.125 秒，减少短按误触长按。已经收到松手消息时，直接按实际按住的时间判断。
 - 普通长按动作触发一次；允许连续执行的动作会在持续按住时重复。
 - 只有实体话筒键能传送遥控器声音，其它按键不能改成语音键。
 - 双击无线麦时按 Windows 管理员授权（UAC）提示操作。取消授权会结束这次启动。
@@ -73,7 +74,7 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 
 #### 鼠标长按
 
-“长按”栏可选鼠标左键、右键、X1、X2 长按。按住约 0.55 秒后保持鼠标按下，松开遥控器按键即释放。持续按住满 60 秒会自动释放，避免漏收松手时鼠标一直按下。需要继续拖动时，松开再按住。
+“长按”栏可选鼠标左键、右键、X1、X2 长按。持续按住遥控器按键，等鼠标按下后再拖动，松开即释放。谷歌遥控器在等待松手消息期间不会开始拖动。持续按住满 60 秒会自动释放，避免漏收松手时鼠标一直按下。需要继续拖动时，松开再按住。
 
 #### 保存和切换按键方案
 
@@ -139,7 +140,7 @@ Get-FileHash -Algorithm SHA256 .\RemoteMicRC003-<版本号>-portable-unsigned.zi
 
 按住型录音期间，语音快捷键会保持按下。请避开 Windows 和其它软件已占用的组合键。
 
-谷歌遥控器使用微信输入法 3.0.4.47 或 3.0.5.49 时，选择“开关型”后，到了设置的时长，无线麦会自动关麦。
+本版更新了豆包输入法 1.2.2.16 的语音适配。谷歌遥控器使用微信输入法 3.0.4.47、3.0.4.51、3.0.5.21 或 3.0.5.49 时，选择“开关型”后，到了设置的时长，无线麦会自动关麦。
 
 **Chatterfly 由无线麦直接控制录音**
 
