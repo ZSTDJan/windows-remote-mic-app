@@ -25,8 +25,13 @@ VERSION = 32
 MAX_MESSAGE_BYTES = 2048
 HEARTBEAT_TIMEOUT = 10.0
 RECOVERY_DELAYS = (1.0, 3.0, 5.0)
+# A fail-closed voice cleanup left the ATVV session stuck: the remote firmware
+# no longer emits AUDIO_START and no in-session path can safely recover. Rebuild
+# the receiver session through the normal retry chain.
+VOICE_SESSION_STALLED = "voice_session_stalled"
 RECOVERABLE_RECEIVE_REASONS = frozenset({
     "capture_lost", "hid_source_unconfirmed", "hid_capture_failed", "peer_lost", "radio_ambiguous",
+    VOICE_SESSION_STALLED,
 })
 _BUTTONS = frozenset(remote_layout.CHROMECAST_REPORT_CODES)
 _BASE = frozenset({"version", "entity", "generation", "token", "seq", "type"})
@@ -36,7 +41,8 @@ _REASONS = frozenset({"source_unconfirmed", "unsupported_layout", "radio_ambiguo
     "peer_lost", "stopped", "connection_changed", "input_payload_unavailable",
     "hid_source_unconfirmed", "hid_symbol_unavailable", "hid_capture_failed", "invalid_message",
     WORK_DIRECTORY_FAILED})
-DIAGNOSTIC_REASONS = _REASONS | STOP_REASONS | frozenset({"cleanup_unconfirmed", "cleanup_failed"})
+DIAGNOSTIC_REASONS = (_REASONS | STOP_REASONS
+                      | frozenset({"cleanup_unconfirmed", "cleanup_failed", VOICE_SESSION_STALLED}))
 DIAGNOSTIC_STAGES = frozenset({"start", "selection", "logging", "device_open", "source_probe",
     "capture", "receive", "working_directory", "voice_open", "voice_tick", "voice_stop", "voice_close",
     "capture_stop", "device_close",
