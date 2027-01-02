@@ -4,7 +4,9 @@
 
 **把蓝牙语音遥控器当作电脑上的无线麦克风。** 在 Windows 上点进输入框，按住话筒键，像聊天一样说话打字。无线麦免费开源，支持谷歌 Chromecast 遥控器和小米遥控器2 Pro。
 
-给 AI 提修改意见，写全了动辄几百字，想写短点又得琢磨怎么概括。等第一句捋顺了，下一条却忘了。不妨边看边说，先把想法说完整，再让本地模型整理成清单。
+[在 B 站观看完整演示（02:56）](https://www.bilibili.com/video/BV18B2hz6Ek2/)
+
+<a href="docs/screenshots/intro/cover.png"><img src="docs/screenshots/intro/cover.webp" alt="把想法轻松说完整。用蓝牙语音遥控器，在电脑上说话打字。" width="100%"></a>
 
 <details>
 <summary>English overview · Wireless voice typing for Windows</summary>
@@ -14,15 +16,6 @@ Use a compatible Chromecast Voice Remote or Xiaomi Remote 2 Pro to dictate into 
 [Download for Windows](https://github.com/ZSTDJan/windows-remote-mic-app/releases/latest) · [Watch the demo in Chinese](https://www.bilibili.com/video/BV18B2hz6Ek2/) · [Setup guide in Chinese](apps/windows/rc003/README.md)
 
 </details>
-
-<p><a href="https://www.bilibili.com/video/BV18B2hz6Ek2/"><img src="docs/screenshots/intro/cover.webp" width="26%" align="middle" alt="无线麦宣传片封面，点击前往哔哩哔哩"></a>&nbsp; <strong><a href="https://www.bilibili.com/video/BV18B2hz6Ek2/">▶ 在 B 站看演示</a></strong> <sub>02:56 · <a href="docs/screenshots/intro/cover.png">高清封面</a></sub></p>
-
-<table>
-<tr>
-<td width="50%"><a href="docs/screenshots/intro/feedback.png"><img src="docs/screenshots/intro/feedback.webp" alt="给 AI 提修改意见，边看初稿边说，保留临时补充的细节" width="480"></a><br>把没来得及打出来的细节说完</td>
-<td width="50%"><a href="docs/screenshots/intro/voice.png"><img src="docs/screenshots/intro/voice.webp" alt="点进输入框，按住遥控器的话筒键说话，用无线麦转写" width="480"></a><br>按住说话，松手结束录音</td>
-</tr>
-</table>
 
 ## 下载与版本
 
@@ -40,11 +33,24 @@ Use a compatible Chromecast Voice Remote or Xiaomi Remote 2 Pro to dictate into 
 
 ## 能做什么
 
+### 边看边说，把细节说完整
+
+给 AI 提修改意见，写全了动辄几百字，想写短点又得琢磨怎么概括。等第一句捋顺了，下一条却忘了。不妨边看边说，先把想法说完整，再让本地模型整理成清单。
+
+<a href="docs/screenshots/intro/voice.png"><img src="docs/screenshots/intro/voice.webp" alt="按住话筒键口述，使用本地模型、输入法或适配应用的语音功能转写" width="100%"></a>
+
+<details>
+<summary>展开语音设置原图</summary>
+
+![语音设置，识别模型、智能润色和文字输入方式](docs/screenshots/intro/transcription.png)
+
+</details>
+
 ### 把一段口述整理成清单
 
 “那个新手教程的入口放到页尾吧，哦不对，还是放在视频旁边吧。”说到一半改了口，整理后只保留最后的安排。下图用本地模型把 233 字口述整理成了 5 条修改意见，点击可查看原图。
 
-<a href="docs/screenshots/intro/polish.png"><img src="docs/screenshots/intro/polish.webp" alt="233 字口述整理成 5 条修改意见，保留改口后的新手教程位置和只隐藏不删除的要求" width="960"></a>
+<a href="docs/screenshots/intro/polish.png"><img src="docs/screenshots/intro/polish.webp" alt="233 字口述在本机整理成 5 条修改意见，保留改口后的安排" width="100%"></a>
 
 想沿用输入法的语音功能，可以选「输入法转写」。想离线使用，可以下载识别模型，再按需开启「智能润色」。**多行清单会留在结果气泡里**，核对后点「复制全文」，再粘贴到输入框。
 
@@ -52,18 +58,27 @@ Use a compatible Chromecast Voice Remote or Xiaomi Remote 2 Pro to dictate into 
 
 在「按键」页，给同一颗键分别设置单击、双击和长按。例如单击确定键填入“先说说你打算怎么改”，看过文字后再决定是否发送。还可以用其他键切换窗口、翻页、调音量、操作鼠标、打开程序或触发 Quicker 动作。
 
-<a href="docs/screenshots/intro/buttons.png"><img src="docs/screenshots/intro/buttons.webp" alt="谷歌遥控器的确定键可设置为单击填常用语、双击回车、长按 Esc" width="960"></a>
+<a href="docs/screenshots/intro/buttons.png"><img src="docs/screenshots/intro/buttons.webp" alt="谷歌遥控器的 14 个可自定义按键和一键三种用法示例" width="100%"></a>
+
+<details>
+<summary>展开谷歌 Chromecast 按键设置原图</summary>
+
+![谷歌遥控器的按键映射与单击、双击、长按设置](docs/screenshots/intro/google-keys.png)
+
+</details>
+
+<details>
+<summary>展开小米遥控器 2 Pro 按键设置原图</summary>
+
+![小米遥控器 2 Pro 的增强按键开关与按键映射](docs/screenshots/intro/xiaomi-keys.png)
+
+</details>
 
 当前按键映射会自动保存。可以在「管理按键配置」里为写作和审稿各存一套，按需切换，也可以导出备份。
 
 ## 支持的设备
 
-<table>
-<tr>
-<td width="50%"><a href="docs/screenshots/intro/remotes.png"><img src="docs/screenshots/intro/remotes.webp" alt="谷歌 Chromecast 语音遥控器和小米遥控器 2 Pro 的录音方式与版本差异" width="480"></a><br>两款遥控器怎么选</td>
-<td width="50%"><a href="docs/screenshots/intro/connect.png"><img src="docs/screenshots/intro/connect.webp" alt="第一次使用，配对、连接测试、选择转写方式后在记事本试说" width="480"></a><br>连接后在记事本试说第一句</td>
-</tr>
-</table>
+<a href="docs/screenshots/intro/remotes.png"><img src="docs/screenshots/intro/remotes.webp" alt="对比两款遥控器、辨别谷歌电池仓版本，再按三步完成首次连接" width="100%"></a>
 
 - **谷歌 Chromecast 语音遥控器**　想长段口述，推荐下方电池仓实拍图最左边的 A 款。按住说话时，遥控器本身不限时。也可以选开关型，按一下开始，再按一下结束。开关型可在软件里设置自动停麦时间。使用谷歌款时，Windows 只能有一个可用的蓝牙适配器。
 - **小米遥控器 2 Pro**　按住说话，松手结束，单次最长 60 秒。需要自定义映射时，在「按键」页开启「增强按键」，按提示安装驱动。
@@ -90,7 +105,7 @@ Use a compatible Chromecast Voice Remote or Xiaomi Remote 2 Pro to dictate into 
 3. 点“连接遥控”。使用谷歌遥控器时，如提示开启蓝牙详细事件，请按提示允许。出现未就绪提示，按页面说明处理。
 4. 连接后到“按键”页点“测试遥控器按键”，按几个键检查是否有响应。点“停止测试”后，选中要修改的键，设置单击、双击或长按动作，点“完成”保存。
 
-![无线麦设备选择与连接状态](docs/screenshots/device-ready-status.jpg)
+![设备页示例，已选择演示遥控器，尚未连接。可在这里连接遥控器、检查按键和测试话筒。](docs/screenshots/intro/device.png)
 
 关闭设置窗口后，无线麦通常会在通知区域继续运行。需要退出时，请从通知区域选择“完全退出”。
 
@@ -133,17 +148,6 @@ Use a compatible Chromecast Voice Remote or Xiaomi Remote 2 Pro to dictate into 
 - 打不开时请检查安全软件的拦截或隔离记录，并核对下载页提供的 SHA-256。公司电脑若限制安装驱动，请联系管理员。
 - 游戏反作弊软件可能限制模拟按键，存在封号风险。请遵守游戏规则。
 - 转文字软件更新后，遥控语音可能暂时不可用。出现兼容性提醒时，请核对所用版本。
-
-## 界面介绍
-
-<details>
-<summary>查看设备页和两款遥控器的按键设置截图</summary>
-
-| 1. 设备连接与状态 | 2. 谷歌按键映射 | 3. 小米按键映射 |
-| --- | --- | --- |
-| ![无线麦设备界面](docs/screenshots/device-overview.jpg) | ![谷歌遥控器按键设置界面](docs/screenshots/google-buttons.jpg) | ![小米遥控器按键设置界面](docs/screenshots/xiaomi-buttons.jpg) |
-
-</details>
 
 ## 交流与反馈
 
